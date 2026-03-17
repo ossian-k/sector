@@ -20,6 +20,8 @@ struct TripMetrics {
     int seconds_over_100;
     int moving_seconds;
     int stationary_seconds;
+    float peak_jerk;                // Peak rate of change of G magnitude, G/s — car-agnostic driver style metric
+    float peak_throttle_aggression; // Peak acceleration rate in mph/s during active acceleration runs
 };
 
 // Initialise metrics for a new day

@@ -376,8 +376,9 @@ Records with `gps_valid=0` are excluded from route, distance, and speed calculat
 ```
 total_distance_miles, top_speed_mph, zero_to_60_sec, zero_to_100_sec,
 quarter_mile_sec, quarter_trap_mph, peak_accel_g, peak_braking_g,
-peak_lateral_g, seconds_under_30, seconds_30_to_60, seconds_60_to_100,
-seconds_over_100, moving_seconds, stationary_seconds
+peak_lateral_g, peak_jerk, peak_throttle_aggression, seconds_under_30,
+seconds_30_to_60, seconds_60_to_100, seconds_over_100, moving_seconds,
+stationary_seconds
 ```
 
 ### 4.3 Storage Budget
@@ -513,6 +514,8 @@ CREATE TABLE trip_metrics (
   seconds_over_100  INTEGER,
   moving_seconds    INTEGER,
   stationary_seconds INTEGER,
+  -- peak_jerk            REAL,     -- G/s — to be applied
+  -- peak_throttle_aggression REAL, -- mph/s — to be applied
   UNIQUE (device_id, date)
 );
 ```
@@ -534,18 +537,20 @@ CREATE TABLE devices (
 
 ### 7.1 On-Device Metrics
 
-| Metric                  | Method                                                    | Accuracy       |
-|-------------------------|-----------------------------------------------------------|----------------|
-| 0–60 mph                | Speed threshold crossing from standstill, timestamp delta | ±0.05s at 10Hz |
-| 0–100 mph               | Same approach, 100mph threshold                           | ±0.05s         |
-| Quarter mile time       | Haversine distance from launch reaching 402.3m            | ±0.05s         |
-| Quarter mile trap speed | GPS speed (mph) at 402.3m                                 | ±1 mph         |
-| Top speed               | Running max of gps_valid=1 records                        | ±1 mph         |
-| Peak braking G          | Max G-force during deceleration events                    | ±0.01G         |
-| Peak acceleration G     | Max longitudinal G during acceleration                    | ±0.01G         |
-| Peak lateral G          | Max lateral G across all records                          | ±0.01G         |
-| Trip distance           | Cumulative Haversine (miles) — gps_valid=1 only           | ±0.1%          |
-| Speed band time         | Seconds accumulated per mph range                         | ±1s            |
+| Metric                      | Method                                                                             | Accuracy       |
+|-----------------------------|------------------------------------------------------------------------------------|----------------|
+| 0–60 mph                    | Speed threshold crossing from standstill, timestamp delta                          | ±0.05s at 10Hz |
+| 0–100 mph                   | Same approach, 100mph threshold                                                    | ±0.05s         |
+| Quarter mile time           | Haversine distance from launch reaching 402.3m                                     | ±0.05s         |
+| Quarter mile trap speed     | GPS speed (mph) at 402.3m                                                          | ±1 mph         |
+| Top speed                   | Running max of gps_valid=1 records                                                 | ±1 mph         |
+| Peak braking G              | Max G-force during deceleration events                                             | ±0.01G         |
+| Peak acceleration G         | Max longitudinal G during acceleration                                             | ±0.01G         |
+| Peak lateral G              | Max lateral G across all records                                                   | ±0.01G         |
+| Trip distance               | Cumulative Haversine (miles) — gps_valid=1 only                                    | ±0.1%          |
+| Speed band time             | Seconds accumulated per mph range                                                  | ±1s            |
+| Peak jerk                   | Max `\|ΔG\| × ACCEL_SAMPLE_RATE_HZ` across consecutive IMU sample pairs at 50Hz    | ±1 G/s         |
+| Peak throttle aggression    | Max `(currentSpeed − prevSpeed) / 0.1` in mph/s during active acceleration runs    | ±2 mph/s       |
 
 ### 7.2 Server-Side Metrics
 
@@ -555,6 +560,8 @@ CREATE TABLE devices (
 - **Corner speed analysis:** GPS speed through detected cornering events
 
 > **Note:** The leaderboard query joins `gps_logs` to compute `smoothness_score`, scanning all valid records per device per day. For a small friend group this is fine. If scaling beyond ~10 devices, consider pre-computing smoothness into the `trip_metrics` table.
+
+> **Jerk vs throttle aggression:** `peak_jerk` (G/s from the IMU) is the recommended cross-car leaderboard metric for driver style — it is independent of vehicle mass, power, and tyre grip, capturing only how abruptly the driver loads the chassis. `peak_throttle_aggression` (mph/s from GPS) is an absolute intensity stat that reflects the combined effect of driver input *and* car performance; it is most meaningful when compared within the same car.
 
 ### 7.3 Leaderboard Query
 

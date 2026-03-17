@@ -17,6 +17,7 @@ struct AccelSummary {
     float avg_y;            // Average raw lateral axis G over the sample window
     float avg_z;            // Average raw vertical axis G over the sample window
     bool valid;             // Summary has been computed
+    float peak_jerk;        // Peak rate of change of G magnitude between consecutive samples, G/s
 };
 
 // Initialise BMI160 over I2C, configure +/-4G range, enable FIFO at 50Hz
