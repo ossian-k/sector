@@ -61,6 +61,9 @@ AccelSummary computeAccelSummary() {
     float sumG = 0;
     float sumDevSq = 0;
     float sumX = 0, sumY = 0, sumZ = 0;
+    float maxJerk = 0;
+    bool hasPrevG = false;
+    float prevTotalG = 0;
 
     for (int i = 0; i < sampleCount; i++) {
         float gx = sampleBuffer[i].x;
@@ -82,6 +85,13 @@ AccelSummary computeAccelSummary() {
         sumX += gx;
         sumY += gy;
         sumZ += gz;
+
+        if (hasPrevG) {
+            float jerk = fabsf(totalG - prevTotalG) / (1.0f / ACCEL_SAMPLE_RATE_HZ);
+            if (jerk > maxJerk) maxJerk = jerk;
+        }
+        prevTotalG = totalG;
+        hasPrevG = true;
     }
 
     summary.max_g_force = maxG;
@@ -91,6 +101,7 @@ AccelSummary computeAccelSummary() {
     summary.avg_x = sumX / sampleCount;
     summary.avg_y = sumY / sampleCount;
     summary.avg_z = sumZ / sampleCount;
+    summary.peak_jerk = maxJerk;
     summary.valid = true;
 
     return summary;

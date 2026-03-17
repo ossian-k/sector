@@ -213,6 +213,32 @@ void test_metrics_reset_on_init() {
     TEST_ASSERT_EQUAL(0, m.moving_seconds);
 }
 
+void test_peak_throttle_aggression() {
+    // Accelerate from standstill (speed=0) to 20 mph in one 100ms step.
+    // Expected: (20.0 - 0.0) / 0.1 = 200.0 mph/s
+    _mock_millis_val = 0;
+    updateMetrics(makeGPS(0.0, 0.0, 0.0f), NO_ACCEL);   // stationary → run starts, prevSpeed = 0
+    updateMetrics(makeGPS(0.0, 0.0, 20.0f), NO_ACCEL);  // run active: (20 - 0) / 0.1 = 200
+    TEST_ASSERT_FLOAT_WITHIN(0.1f, 200.0f, getCurrentMetrics().peak_throttle_aggression);
+}
+
+void test_peak_throttle_aggression_no_run() {
+    // Speed never drops to standstill — accel run never starts.
+    updateMetrics(makeGPS(0.0, 0.0, 30.0f), NO_ACCEL);
+    updateMetrics(makeGPS(0.0, 0.0, 50.0f), NO_ACCEL);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, getCurrentMetrics().peak_throttle_aggression);
+}
+
+void test_peak_jerk_propagated_from_accel() {
+    // Two calls: first with peak_jerk=100, second with peak_jerk=50.
+    // Metrics must retain the maximum (100).
+    AccelSummary highJerk = {1.0f, 0.5f, 0.1f, 1.0f, 0.0f, 0.0f, 0.0f, true, 100.0f};
+    AccelSummary lowJerk  = {1.0f, 0.5f, 0.1f, 1.0f, 0.0f, 0.0f, 0.0f, true,  50.0f};
+    updateMetrics(makeGPS(0.0, 0.0, 0.0f, /*valid=*/false), highJerk);
+    updateMetrics(makeGPS(0.0, 0.0, 0.0f, /*valid=*/false), lowJerk);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 100.0f, getCurrentMetrics().peak_jerk);
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -230,5 +256,8 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_accel_peak_tracking);
     RUN_TEST(test_speed_bands);
     RUN_TEST(test_metrics_reset_on_init);
+    RUN_TEST(test_peak_throttle_aggression);
+    RUN_TEST(test_peak_throttle_aggression_no_run);
+    RUN_TEST(test_peak_jerk_propagated_from_accel);
     return UNITY_END();
 }

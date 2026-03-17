@@ -134,6 +134,34 @@ void test_write_record_invalid_accel() {
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, extractField(line, 14));
 }
 
+void test_peak_jerk_known_step() {
+    // Two samples at totalG=1.0, then two at totalG=2.0.
+    // Step at i=2: |2.0 - 1.0| / (1/50) = 1.0 * 50 = 50.0 G/s
+    AccelSample samples[4] = {
+        { 1.0f, 0.0f, 0.0f },  // totalG = 1.0
+        { 1.0f, 0.0f, 0.0f },  // totalG = 1.0
+        { 2.0f, 0.0f, 0.0f },  // totalG = 2.0 — jerk = 50.0 G/s
+        { 2.0f, 0.0f, 0.0f },  // totalG = 2.0 — jerk = 0
+    };
+    loadSamples(samples, 4);
+
+    AccelSummary s = computeAccelSummary();
+
+    TEST_ASSERT_TRUE(s.valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 50.0f, s.peak_jerk);
+}
+
+void test_peak_jerk_single_sample() {
+    // Single sample — no consecutive pair to diff, so peak_jerk must be 0.
+    AccelSample samples[1] = { { 1.0f, 0.0f, 0.0f } };
+    loadSamples(samples, 1);
+
+    AccelSummary s = computeAccelSummary();
+
+    TEST_ASSERT_TRUE(s.valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, s.peak_jerk);
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -142,5 +170,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_compute_summary_zero_samples);
     RUN_TEST(test_write_record_column_count);
     RUN_TEST(test_write_record_invalid_accel);
+    RUN_TEST(test_peak_jerk_known_step);
+    RUN_TEST(test_peak_jerk_single_sample);
     return UNITY_END();
 }

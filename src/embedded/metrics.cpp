@@ -23,6 +23,9 @@ static double prevLat = 0;
 static double prevLon = 0;
 static bool hasPrevPos = false;
 
+// Previous speed for throttle aggression calculation
+static float prevSpeed = 0.0f;
+
 // Current date for file naming
 static int metricsYear = 0;
 static uint8_t metricsMonth = 0, metricsDay = 0;
@@ -43,6 +46,7 @@ void initMetrics() {
     memset(&metrics, 0, sizeof(metrics));
     loggingStartMs = millis();
     hasPrevPos = false;
+    prevSpeed = 0.0f;
     accelRunActive = false;
     zero60Captured = false;
     zero100Captured = false;
@@ -63,6 +67,9 @@ void updateMetrics(const GPSRecord &gps, const AccelSummary &accel) {
         }
         if (accel.max_lateral_g > metrics.peak_lateral_g) {
             metrics.peak_lateral_g = accel.max_lateral_g;
+        }
+        if (accel.peak_jerk > metrics.peak_jerk) {
+            metrics.peak_jerk = accel.peak_jerk;
         }
         // Braking detection: negative longitudinal G (deceleration)
         // Using max_g_force as proxy — in a more refined implementation
@@ -109,6 +116,12 @@ void updateMetrics(const GPSRecord &gps, const AccelSummary &accel) {
     }
 
     if (accelRunActive) {
+        // Throttle aggression: peak acceleration rate in mph/s
+        float throttleRate = (speed - prevSpeed) / 0.1f;
+        if (throttleRate > metrics.peak_throttle_aggression) {
+            metrics.peak_throttle_aggression = throttleRate;
+        }
+
         // Accumulate distance for quarter mile — reuse dist_m computed above.
         // (Previously this called haversineMetres again after prevLat/prevLon
         // had already been updated, so it always computed distance = 0.)
@@ -143,6 +156,8 @@ void updateMetrics(const GPSRecord &gps, const AccelSummary &accel) {
             accelRunActive = false;
         }
     }
+
+    prevSpeed = speed;
 }
 
 void updateSpeedBands(float currentSpeedMph) {
@@ -169,7 +184,7 @@ void saveMetrics() {
     File file = SD.open(path, FILE_WRITE);
     if (!file) return;
 
-    file.printf("%.2f,%.1f,%.2f,%.2f,%.2f,%.1f,%.3f,%.3f,%.3f,%d,%d,%d,%d,%d,%d\n",
+    file.printf("%.2f,%.1f,%.2f,%.2f,%.2f,%.1f,%.3f,%.3f,%.3f,%.2f,%.2f,%d,%d,%d,%d,%d,%d\n",
                 metrics.total_distance_miles,
                 metrics.top_speed_mph,
                 metrics.zero_to_60_sec,
@@ -179,6 +194,8 @@ void saveMetrics() {
                 metrics.peak_accel_g,
                 metrics.peak_braking_g,
                 metrics.peak_lateral_g,
+                metrics.peak_jerk,
+                metrics.peak_throttle_aggression,
                 metrics.seconds_under_30,
                 metrics.seconds_30_to_60,
                 metrics.seconds_60_to_100,
