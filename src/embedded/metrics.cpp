@@ -77,9 +77,12 @@ void updateMetrics(const GPSRecord &gps, const AccelSummary &accel) {
         metrics.top_speed_mph = gps.speed_mph;
     }
 
-    // Distance accumulation via Haversine
+    // Distance accumulation via Haversine.
+    // dist_m is hoisted out of the if-block so the accel-run section can
+    // reuse it without recomputing haversine against already-updated coords.
+    double dist_m = 0.0;
     if (hasPrevPos) {
-        double dist_m = haversineMetres(prevLat, prevLon, gps.latitude, gps.longitude);
+        dist_m = haversineMetres(prevLat, prevLon, gps.latitude, gps.longitude);
         // Sanity check: ignore jumps > 500m in 100ms (impossible at any speed)
         if (dist_m < 500.0) {
             metrics.total_distance_miles += (float)(dist_m / 1609.344);
@@ -106,12 +109,11 @@ void updateMetrics(const GPSRecord &gps, const AccelSummary &accel) {
     }
 
     if (accelRunActive) {
-        // Accumulate distance for quarter mile
-        if (hasPrevPos) {
-            double segDist = haversineMetres(prevLat, prevLon, gps.latitude, gps.longitude);
-            if (segDist < 500.0) {
-                accelRunDistance_m += (float)segDist;
-            }
+        // Accumulate distance for quarter mile — reuse dist_m computed above.
+        // (Previously this called haversineMetres again after prevLat/prevLon
+        // had already been updated, so it always computed distance = 0.)
+        if (dist_m > 0.0 && dist_m < 500.0) {
+            accelRunDistance_m += (float)dist_m;
         }
 
         float elapsed = (millis() - accelRunStartMs) / 1000.0f;

@@ -39,13 +39,14 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     }
 
     // CSV: timestamp, lat, lon, alt_m, speed_mph, heading_deg,
-    //      satellites, max_g, max_lat_g, rms_vib, avg_g, gps_valid
+    //      satellites, max_g, max_lat_g, rms_vib, avg_g, gps_valid,
+    //      avg_x, avg_y, avg_z
     char timestamp[32];
     snprintf(timestamp, sizeof(timestamp), "%04d-%02d-%02dT%02d:%02d:%02d.%02dZ",
              gps.year, gps.month, gps.day,
              gps.hour, gps.minute, gps.second, gps.centisecond);
 
-    file.printf("%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.3f,%.3f,%.4f,%.3f,%d\n",
+    file.printf("%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.3f,%.3f,%.4f,%.3f,%d,%.4f,%.4f,%.4f\n",
                 timestamp,
                 gps.latitude, gps.longitude,
                 gps.altitude_m, gps.speed_mph, gps.heading_deg,
@@ -54,7 +55,10 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
                 accel.valid ? accel.max_lateral_g : 0.0f,
                 accel.valid ? accel.rms_vibration : 0.0f,
                 accel.valid ? accel.avg_g_force : 0.0f,
-                gps.gps_valid ? 1 : 0);
+                gps.gps_valid ? 1 : 0,
+                accel.valid ? accel.avg_x : 0.0f,
+                accel.valid ? accel.avg_y : 0.0f,
+                accel.valid ? accel.avg_z : 0.0f);
 
     file.close();  // Close after every write
     return true;

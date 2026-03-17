@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(\"C:/Users/ossia/.platformio/penv/Scripts/pio.exe\" system:*)"
+    ]
+  }
+}
