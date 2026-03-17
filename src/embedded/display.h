@@ -1,0 +1,42 @@
+#pragma once
+
+#include <Arduino.h>
+#include "gps.h"
+#include "accel.h"
+#include "metrics.h"
+
+enum DisplayState {
+    DISPLAY_MAIN,           // State 1: Normal logging
+    DISPLAY_BOOT_SYNC,      // State 2: WiFi sync in progress
+    DISPLAY_WAITING_FIX,    // State 3: Waiting for GPS fix
+    DISPLAY_NO_FIX,         // State 4: No fix, logging with gps_valid=0
+    DISPLAY_ERROR           // State 5: Error screen
+};
+
+// Initialise SSD1315 OLED display
+// Returns false on failure (non-critical — continue without display)
+bool initDisplay();
+
+// Show boot splash screen
+void displayBootSplash();
+
+// State 1 — Main screen: satellites, REC, sync status, SD free space, speed, distance
+void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
+                       int syncedCount, int pendingCount, float sdFreeGB,
+                       float speedMph, float distanceMiles);
+
+// State 2 — Boot sync screen: WiFi status, current file, progress
+void displayBootSync(const char *wifiStatus, const char *currentFile,
+                     int currentFileNum, int totalFiles);
+
+// State 3 — Waiting for GPS fix: live satellite count
+void displayWaitingForFix(int satellites);
+
+// State 4 — No fix screen: NO FIX + REC indicator
+void displayNoFix(int satellites);
+
+// State 5 — Error screen: error message
+void displayError(const char *errorMsg);
+
+// Check if display is available
+bool isDisplayAvailable();

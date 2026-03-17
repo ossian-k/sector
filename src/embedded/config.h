@@ -1,0 +1,66 @@
+#pragma once
+
+// ── Pin Assignments ──────────────────────────────────────────────────
+#define GPS_RX_PIN          20      // UART0 RX — connect to NEO-M8N TX
+#define GPS_TX_PIN          21      // UART0 TX — connect to NEO-M8N RX
+
+#define SD_CS_PIN           7       // SPI Chip Select
+#define SD_CLK_PIN          4       // SPI CLK
+#define SD_MOSI_PIN         6       // SPI MOSI
+#define SD_MISO_PIN         5       // SPI MISO
+
+#define I2C_SDA_PIN         0       // Shared I2C SDA (BMI160 + OLED)
+#define I2C_SCL_PIN         1       // Shared I2C SCL (BMI160 + OLED)
+
+#define POWER_MONITOR_PIN   3       // Voltage divider ADC input (FALLING edge)
+#define LED_PIN             8       // Onboard blue LED (active LOW)
+
+// ── GPS Configuration ────────────────────────────────────────────────
+#define GPS_BAUD            9600    // NEO-M8N default baud rate
+#define GPS_NAV_RATE_HZ     10      // Navigation update rate
+#define GPS_FIX_TIMEOUT_MS  300000  // 5 minute GPS fix timeout
+#define MIN_SATELLITES      4       // Minimum satellites for valid fix
+#define KNOTS_TO_MPH        1.15078 // Conversion factor
+
+// ── IMU Configuration ────────────────────────────────────────────────
+#define BMI160_I2C_ADDR     0x68
+#define ACCEL_SAMPLE_RATE_HZ 50     // BMI160 internal ODR
+#define ACCEL_FULL_SCALE_G  4       // +/-4G range
+#define ACCEL_SAMPLES_PER_READ 5    // ~5 samples per 100ms FIFO read
+#define ACCEL_SAMPLES_PER_SEC 50    // ~50 samples per second (10 reads)
+
+// ── OLED Configuration ──────────────────────────────────────────────
+#define OLED_I2C_ADDR       0x3C
+#define OLED_WIDTH          128
+#define OLED_HEIGHT         64
+
+// ── Sync Configuration ──────────────────────────────────────────────
+#define UPLOAD_BATCH_SIZE   500     // Records per HTTP batch
+#define BATCH_DELAY_MS      200     // Delay between batches
+#define YIELD_EVERY_RECORDS 100     // yield() interval during upload
+#define WIFI_CONNECT_TIMEOUT_MS 10000 // 10s WiFi connection timeout
+
+// ── Timing ──────────────────────────────────────────────────────────
+#define LOOP_INTERVAL_MS    100     // 10Hz main loop
+#define DISPLAY_UPDATE_INTERVAL 10  // Update display every 10th iteration (1Hz)
+
+// ── Storage ─────────────────────────────────────────────────────────
+#define LOG_DIR             "/logs"
+#define LOG_EXTENSION       ".log"
+#define SYNCED_EXTENSION    ".log.synced"
+#define METRICS_EXTENSION   ".metrics"
+
+// ── Sync endpoint (update with your Cloudflare Worker URL) ──────────
+#define SYNC_ENDPOINT       "https://your-worker.workers.dev/sync"
+#define METRICS_ENDPOINT    "https://your-worker.workers.dev/metrics"
+
+// ── NVS Namespace ───────────────────────────────────────────────────
+#define NVS_NAMESPACE       "gpslogger"
+#define NVS_KEY_DEVICE_ID   "device_id"
+#define NVS_KEY_WIFI_SSID   "wifi_ssid"
+#define NVS_KEY_WIFI_PASS   "wifi_pass"
+
+// ── Performance Metrics ─────────────────────────────────────────────
+#define QUARTER_MILE_METRES 402.336 // 1/4 mile in metres
+#define SPEED_DROP_RESET_MPH 10.0   // Speed drop that resets acceleration run
+#define STATIONARY_SPEED_MPH 1.0    // Below this = stationary

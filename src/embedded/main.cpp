@@ -1,0 +1,359 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Preferences.h>
+#include <time.h>
+
+#include "config.h"
+#include "power.h"
+#include "gps.h"
+#include "accel.h"
+#include "storage.h"
+#include "metrics.h"
+#include "display.h"
+#include "sync.h"
+
+// ── Global State ─────────────────────────────────────────────────────
+static Preferences preferences;
+static String deviceId;
+static String wifiSSID;
+static String wifiPassword;
+
+static bool gpsFixAcquired = false;
+static bool displayAvailable = false;
+static int loopCounter = 0;
+static String currentLogPath;
+static AccelSummary lastAccelSummary = {0, 0, 0, 0, false};
+
+// Current date tracking for day rollover
+static int currentYear = 0;
+static uint8_t currentMonth = 0, currentDay = 0;
+
+// ── Boot Error Handler ───────────────────────────────────────────────
+static void bootError(const char *msg, int flashCount) {
+    Serial.printf("BOOT ERROR: %s\n", msg);
+    if (displayAvailable) {
+        displayError(msg);
+    }
+    // Flash LED pattern and halt
+    while (true) {
+        ledFlashPattern(flashCount);
+    }
+}
+
+// ── Device Provisioning (Section 3.3) ────────────────────────────────
+static void runProvisioning() {
+    Serial.println("\n=== GPS Logger Device Provisioning ===");
+    Serial.println("No device configuration found. Please enter the following:\n");
+
+    // Device ID
+    Serial.print("Device ID (e.g. example-car): ");
+    while (!Serial.available()) { delay(10); }
+    deviceId = Serial.readStringUntil('\n');
+    deviceId.trim();
+    Serial.println(deviceId);
+
+    // WiFi SSID
+    Serial.print("WiFi SSID (phone hotspot name): ");
+    while (!Serial.available()) { delay(10); }
+    wifiSSID = Serial.readStringUntil('\n');
+    wifiSSID.trim();
+    Serial.println(wifiSSID);
+
+    // WiFi Password
+    Serial.print("WiFi Password: ");
+    while (!Serial.available()) { delay(10); }
+    wifiPassword = Serial.readStringUntil('\n');
+    wifiPassword.trim();
+    Serial.println("********");
+
+    // Save to NVS
+    preferences.begin(NVS_NAMESPACE, false);
+    preferences.putString(NVS_KEY_DEVICE_ID, deviceId);
+    preferences.putString(NVS_KEY_WIFI_SSID, wifiSSID);
+    preferences.putString(NVS_KEY_WIFI_PASS, wifiPassword);
+    preferences.end();
+
+    Serial.println("\nConfiguration saved to NVS. Continuing boot...\n");
+}
+
+// ── Sync display callback ────────────────────────────────────────────
+static void syncDisplayCallback(const char *filename, int current, int total) {
+    displayBootSync("connected", filename, current, total);
+}
+
+// ── Satellite update callback for fix wait ───────────────────────────
+static void satUpdateCallback(int satCount) {
+    displayWaitingForFix(satCount);
+    // Slow flash LED while waiting
+    ledOn();
+    delay(50);
+    ledOff();
+}
+
+// ── Day rollover check ──────────────────────────────────────────────
+static bool isNewDay(const GPSRecord &gps) {
+    if (!gps.gps_valid || gps.year == 0) return false;
+    if (currentYear == 0) return false;  // Not initialised yet
+    return (gps.day != currentDay || gps.month != currentMonth || gps.year != currentYear);
+}
+
+// ── Sync RTC from GPS UTC time ──────────────────────────────────────
+static void syncRTCFromGPS(const GPSRecord &gps) {
+    struct tm timeinfo;
+    timeinfo.tm_year = gps.year - 1900;
+    timeinfo.tm_mon = gps.month - 1;
+    timeinfo.tm_mday = gps.day;
+    timeinfo.tm_hour = gps.hour;
+    timeinfo.tm_min = gps.minute;
+    timeinfo.tm_sec = gps.second;
+    timeinfo.tm_isdst = 0;
+
+    time_t epoch = mktime(&timeinfo);
+    struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+
+    Serial.printf("RTC synced: %04d-%02d-%02d %02d:%02d:%02d UTC\n",
+                  gps.year, gps.month, gps.day, gps.hour, gps.minute, gps.second);
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  SETUP — Boot Sequence (Section 3.4)
+// ══════════════════════════════════════════════════════════════════════
+void setup() {
+    Serial.begin(115200);
+    delay(500);  // Allow USB CDC to enumerate
+    Serial.println("GPS Data Logger v2.1 — Booting...");
+
+    // ── Step 1: Check NVS for device provisioning ────────────────────
+    preferences.begin(NVS_NAMESPACE, true);  // Read-only
+    deviceId = preferences.getString(NVS_KEY_DEVICE_ID, "");
+    wifiSSID = preferences.getString(NVS_KEY_WIFI_SSID, "");
+    wifiPassword = preferences.getString(NVS_KEY_WIFI_PASS, "");
+    preferences.end();
+
+    if (deviceId.length() == 0 || wifiSSID.length() == 0 || wifiPassword.length() == 0) {
+        runProvisioning();
+    }
+    Serial.printf("Device: %s\n", deviceId.c_str());
+
+    // ── Step 2: Initialise power monitor ─────────────────────────────
+    if (!initPower()) {
+        bootError("POWER MONITOR FAIL", 6);
+    }
+    Serial.println("Power monitor OK");
+
+    // ── Step 3: Initialise SD card ───────────────────────────────────
+    if (!initSD()) {
+        bootError("SD CARD FAILED", 1);
+    }
+    Serial.println("SD card OK");
+
+    // ── Step 4: Create /logs directory ───────────────────────────────
+    if (!initLogsDir()) {
+        bootError("MKDIR FAILED", 2);
+    }
+    Serial.println("/logs directory OK");
+
+    // ── Step 5: Initialise BMI160 ────────────────────────────────────
+    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    if (!initAccel()) {
+        bootError("IMU ERROR", 5);
+    }
+    Serial.println("BMI160 OK");
+
+    // ── Step 6: Initialise OLED display ──────────────────────────────
+    displayAvailable = initDisplay();
+    if (displayAvailable) {
+        displayBootSplash();
+        Serial.println("OLED OK");
+    } else {
+        Serial.println("WARNING: OLED not detected, continuing without display");
+    }
+
+    // ── Step 7: Attempt WiFi connection ──────────────────────────────
+    Serial.printf("Connecting to WiFi: %s\n", wifiSSID.c_str());
+    bool wifiConnected = connectWiFi(wifiSSID, wifiPassword);
+
+    if (wifiConnected) {
+        Serial.println("WiFi connected");
+
+        // ── Step 8: Batch sync unsynced files ────────────────────────
+        if (displayAvailable) {
+            displayBootSync("connected", "", 0, 0);
+        }
+        int synced = syncLogFiles(deviceId, displayAvailable ? syncDisplayCallback : nullptr);
+        Serial.printf("Synced %d log files\n", synced);
+
+        // Also sync metrics files
+        int metricsSynced = syncMetricsFiles(deviceId);
+        Serial.printf("Synced %d metrics files\n", metricsSynced);
+
+        if (displayAvailable && synced > 0) {
+            displayBootSync("connected", "SYNC COMPLETE", synced, synced);
+            delay(1500);
+        }
+
+        disconnectWiFi();
+        Serial.println("WiFi off");
+    } else {
+        Serial.println("WiFi: no hotspot found, skipping sync");
+        if (displayAvailable) {
+            displayBootSync("no hotspot found", "", 0, 0);
+            delay(1500);
+        }
+    }
+
+    // ── Step 9: Initialise GPS ───────────────────────────────────────
+    if (!initGPS()) {
+        bootError("GPS ERROR", 3);
+    }
+    Serial.println("GPS UART OK");
+
+    // ── Step 10: Wait for GPS fix ────────────────────────────────────
+    Serial.println("Waiting for GPS fix...");
+    if (displayAvailable) {
+        displayWaitingForFix(0);
+    }
+
+    gpsFixAcquired = waitForFix(GPS_FIX_TIMEOUT_MS, satUpdateCallback);
+
+    if (gpsFixAcquired) {
+        Serial.println("GPS fix acquired");
+        ledOn();  // Solid on = fix acquired, logging active
+
+        // ── Step 11: Sync RTC from GPS ───────────────────────────────
+        GPSRecord initialRecord;
+        readGPS(initialRecord);
+        if (initialRecord.year > 2000) {
+            syncRTCFromGPS(initialRecord);
+            currentYear = initialRecord.year;
+            currentMonth = initialRecord.month;
+            currentDay = initialRecord.day;
+        }
+    } else {
+        Serial.println("GPS fix timeout — logging with gps_valid=0");
+        ledFlashPattern(4);  // 4 flashes = fix timeout
+
+        // Use RTC time if available, otherwise fallback
+        struct tm timeinfo;
+        if (getLocalTime(&timeinfo, 0)) {
+            currentYear = timeinfo.tm_year + 1900;
+            currentMonth = timeinfo.tm_mon + 1;
+            currentDay = timeinfo.tm_mday;
+        } else {
+            // Fallback: use a placeholder date — will correct when fix acquired
+            currentYear = 2026;
+            currentMonth = 1;
+            currentDay = 1;
+        }
+
+        if (displayAvailable) {
+            displayNoFix(0);
+        }
+    }
+
+    // ── Step 12: Configure GPS 10Hz ──────────────────────────────────
+    configureGPS10Hz();
+    Serial.println("GPS configured for 10Hz");
+
+    // ── Step 13: Begin logging ───────────────────────────────────────
+    initMetrics();
+    setMetricsDate(currentYear, currentMonth, currentDay);
+    currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
+
+    if (gpsFixAcquired) {
+        ledOn();  // Solid LED = logging active with fix
+    }
+
+    Serial.printf("Logging to: %s\n", currentLogPath.c_str());
+    Serial.println("=== Main loop starting ===");
+}
+
+// ══════════════════════════════════════════════════════════════════════
+//  MAIN LOOP — 10Hz (Section 3.5)
+// ══════════════════════════════════════════════════════════════════════
+void loop() {
+    unsigned long loopStart = millis();
+
+    // ── Check shutdown flag ──────────────────────────────────────────
+    if (shutdownRequired) {
+        Serial.println("Power loss detected — shutting down");
+        saveMetrics();
+        executeShutdown();
+        // Never returns
+    }
+
+    // ── Read GPS ─────────────────────────────────────────────────────
+    GPSRecord gpsRecord;
+    readGPS(gpsRecord);
+
+    // Check if GPS fix was acquired after initial timeout
+    if (!gpsFixAcquired && gpsRecord.gps_valid) {
+        gpsFixAcquired = true;
+        ledOn();
+        syncRTCFromGPS(gpsRecord);
+        Serial.println("GPS fix acquired (post-timeout)");
+    }
+
+    // Update date tracking from GPS
+    if (gpsRecord.gps_valid && gpsRecord.year > 2000) {
+        // ── Day rollover check ───────────────────────────────────────
+        if (isNewDay(gpsRecord)) {
+            Serial.println("Day rollover detected");
+            saveMetrics();
+            resetDailyMetrics();
+            currentYear = gpsRecord.year;
+            currentMonth = gpsRecord.month;
+            currentDay = gpsRecord.day;
+            setMetricsDate(currentYear, currentMonth, currentDay);
+            currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
+        }
+    }
+
+    // ── Read BMI160 FIFO ─────────────────────────────────────────────
+    readAccelFIFO();  // ~5 samples accumulated
+
+    // ── Update metrics ───────────────────────────────────────────────
+    updateMetrics(gpsRecord, lastAccelSummary);
+
+    // ── Write record to SD card ──────────────────────────────────────
+    writeRecord(currentLogPath, gpsRecord, lastAccelSummary);
+
+    // ── Per-second processing (every 10th iteration) ─────────────────
+    loopCounter++;
+    if (loopCounter >= DISPLAY_UPDATE_INTERVAL) {
+        // Compute accel summary from ~50 accumulated samples
+        lastAccelSummary = computeAccelSummary();
+        resetAccelBuffer();
+
+        // Update speed bands (1-second resolution)
+        updateSpeedBands(gpsRecord.speed_mph);
+
+        // Update OLED display
+        if (displayAvailable) {
+            if (gpsFixAcquired || gpsRecord.gps_valid) {
+                const TripMetrics &m = getCurrentMetrics();
+                displayMainScreen(
+                    gpsRecord.satellites,
+                    gpsRecord.fix_type,
+                    getLoggingElapsedSec(),
+                    countSyncedFiles(),
+                    countUnsyncedFiles(),
+                    getSDFreeSpaceGB(),
+                    gpsRecord.speed_mph,
+                    m.total_distance_miles
+                );
+            } else {
+                displayNoFix(gpsRecord.satellites);
+            }
+        }
+
+        loopCounter = 0;
+    }
+
+    // ── Maintain 10Hz loop timing ────────────────────────────────────
+    unsigned long elapsed = millis() - loopStart;
+    if (elapsed < LOOP_INTERVAL_MS) {
+        delay(LOOP_INTERVAL_MS - elapsed);
+    }
+}
