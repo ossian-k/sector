@@ -1,0 +1,657 @@
+# GPS Data Logger
+### Technical Specification & Implementation Guide
+*ESP32-C3 + Cloud Architecture for Sports Car Road Trip Logging*
+
+**Version 2.1 | March 2026**
+
+---
+
+## 1. Project Overview
+
+This document defines the complete architecture for a GPS data logger designed to track driving on a road trip. The system logs location, speed, altitude, accelerometer data, and derived performance metrics to a local SD card, with periodic batch synchronisation to a cloud backend via phone hotspot tethering.
+
+The system is designed for use in sports cars within a friend group and includes competitive leaderboard functionality allowing drivers to compare performance metrics across trips.
+
+A 0.96″ OLED display shows live telemetry (speed, satellites, G-force, trip distance) so the driver can confirm the logger is working without checking a phone.
+
+---
+
+## 2. Hardware Architecture
+
+### 2.1 Component List
+
+| Component             | Part                                      | Connection             | Approx. Cost |
+|-----------------------|-------------------------------------------|------------------------|--------------|
+| Microcontroller       | ESP32-C3 Super Mini                       | —                      | £2–3         |
+| GPS Module            | u-blox NEO-M8N (integrated patch antenna) | UART                   | £15–25       |
+| SD Card Module        | Micro SD breakout (SPI) + 8GB card        | SPI                    | £2–4         |
+| IMU                   | BMI160 (GY-BMI160 breakout)               | I2C                    | £2–3         |
+| OLED Display          | 0.96″ SSD1315 128×64 I2C                  | I2C (shared bus)       | £2–3         |
+| Supercapacitor        | 0.68F 5.5V                                | 5V/GND pins            | £1–2         |
+| Capacitor (transient) | 100µF 16V Electrolytic                    | Parallel with supercap | <£1          |
+| Capacitor (filter)    | 100nF ceramic                             | Across R2              | <£1          |
+| Resistor R1           | 10kΩ                                      | Voltage divider top    | <£1          |
+| Resistor R2           | 4.7kΩ                                     | Voltage divider bottom | <£1          |
+| Power Source          | Car USB adapter (5V)                      | USB-C                  | £2–5         |
+
+> **IMPORTANT:** The ESP32-C3 Super Mini uses the native USB Serial/JTAG interface — no CH340 or CP2102 chip. Both hardware UARTs are free for application use. The onboard blue LED is on GPIO 8 (active LOW).
+
+### 2.2 Pin Assignments
+
+| Signal        | ESP32-C3 Pin | Notes                            |
+|---------------|--------------|----------------------------------|
+| GPS RX        | GPIO 20      | UART0 RX — connect to NEO-M8N TX |
+| GPS TX        | GPIO 21      | UART0 TX — connect to NEO-M8N RX |
+| SD CS         | GPIO 7       | SPI Chip Select                  |
+| SD CLK        | GPIO 4       | SPI CLK                          |
+| SD MOSI       | GPIO 6       | SPI MOSI                         |
+| SD MISO       | GPIO 5       | SPI MISO                         |
+| BMI160 SDA    | GPIO 0       | I2C SDA (shared with OLED)       |
+| BMI160 SCL    | GPIO 1       | I2C SCL (shared with OLED)       |
+| OLED SDA      | GPIO 0       | I2C SDA — addr 0x3C (shared bus) |
+| OLED SCL      | GPIO 1       | I2C SCL (shared bus)             |
+| Power Monitor | GPIO 3       | ADC input                        |
+| Status LED    | GPIO 8       | Onboard blue LED (active LOW)    |
+
+> **I2C bus sharing:** The BMI160 (address 0x68) and SSD1315 OLED (address 0x3C) share GPIO 0/1. No conflict — different addresses on the same bus.
+>
+> **Spare GPIOs:** GPIO 2 and GPIO 10 are unused and available for future expansion.
+
+### 2.3 Power Circuit
+
+Power is supplied via the ESP32-C3 Super Mini's USB-C port from a car USB adapter. A dual-layer power loss protection approach is used. Layer 1 is a 0.68F supercapacitor on the 5V rail providing seconds of hold-up energy. Layer 2 is file-close-after-every-write, limiting worst-case data loss to a single record.
+
+**Supercapacitor hold-up circuit:**
+
+```
+Car USB adapter → ESP32-C3 USB-C port → 5V/GND pins
+                                              |
+                          0.68F 5.5V supercap + 100µF electrolytic (parallel)
+                                              |
+                          R1 (10kΩ) ── GPIO 3 ── R2 (4.7kΩ) ── GND
+                                              |
+                                          100nF (to GND)
+```
+
+The supercapacitor and 100µF electrolytic are soldered between the board's 5V and GND pins. The supercap provides bulk energy storage; the electrolytic handles fast current transients (SD card write spikes) that the supercap's higher ESR cannot supply instantly.
+
+> **Backfeed note:** When USB power is removed, the supercap will briefly backfeed current through the USB cable into the dead car adapter. This is harmless — car USB adapters are designed to handle ampere-level currents and a few seconds of ~120mA backfeed will not damage them.
+
+**Power budget:**
+
+| Component        | Current Draw | Condition                       |
+|------------------|--------------|---------------------------------|
+| ESP32-C3         | ~50mA        | Active, WiFi off                |
+| u-blox NEO-M8N   | ~25mA        | Actively tracking               |
+| BMI160           | ~1mA         | Active 50Hz sampling            |
+| SSD1315 OLED     | ~15mA        | Display active, typical content |
+| SD Card          | ~100mA       | During write spike              |
+| SD Card          | ~1mA         | Idle between writes             |
+| Total worst case | ~191mA       | Write in progress at power loss |
+| Total typical    | ~92mA        | Between writes                  |
+
+**Voltage divider calculations:**
+
+```
+GPIO voltage at 5.00V rail = 5.00 × (4.7k / 14.7k) = 1.60V — HIGH ✓
+GPIO voltage at 4.75V rail = 4.75 × (4.7k / 14.7k) = 1.52V — HIGH ✓
+GPIO voltage at 4.38V rail = 4.38 × (4.7k / 14.7k) = 1.40V — threshold crossing
+
+Trigger fires at approximately 4.4V on the 5V rail
+```
+
+**100nF filter capacitor across R2:**
+
+```
+R_parallel = (10k × 4.7k) / (10k + 4.7k) = 3.2kΩ
+RC time constant = 3.2kΩ × 100nF = 0.32ms
+```
+
+Filters USB switching noise faster than 0.32ms while responding instantly to real power loss.
+
+**Hold-up time from supercapacitor:**
+
+```
+t = C × ΔV / I
+
+From trigger (4.4V) to regulator dropout (~3.5V):
+  Worst case: 0.68 × (4.4 - 3.5) / 0.191 = ~3.2 seconds
+  Typical:    0.68 × (4.4 - 3.5) / 0.092 = ~6.7 seconds
+```
+
+**Shutdown sequence timing:**
+
+```
+1. ISR fires, sets shutdownRequired flag          ~1µs
+2. Main loop detects flag (within 100ms)          0–100ms
+3. saveMetrics() — write .metrics file            ~15ms
+4. esp_deep_sleep_start()                         ~1ms
+
+Total:                                            ~116ms worst case
+Available hold-up from trigger:                   ~3200ms worst case
+Margin:                                           ~3084ms
+```
+
+> **Note:** With 10Hz logging, the shutdown flag is checked every 100ms — giving over 2 seconds of margin. The .log file is already closed (close-after-every-write pattern), so no `file.close()` is needed in the shutdown path.
+
+### 2.4 GPS Module Notes
+
+The u-blox NEO-M8N provides multi-constellation support (GPS, GLONASS, Galileo, BeiDou) with -167dBm tracking sensitivity and typical 2.0m CEP accuracy. The integrated patch antenna is sufficient for dashboard or windscreen mounting.
+
+The NEO-M8N outputs 3.3V logic directly compatible with ESP32-C3 GPIO. No level shifting required. Default baud rate 9600. On boot, the firmware sends a UBX-CFG-RATE command to set the navigation update rate to 10Hz (100ms measurement period). At 10Hz with concurrent GPS+GLONASS, the M8N maintains full multi-constellation tracking.
+
+On boot, firmware waits up to 5 minutes for a valid fix with minimum 4 satellites. After timeout, logging begins with `gps_valid=0` in each record until a fix is subsequently acquired.
+
+### 2.5 IMU Notes
+
+The BMI160 replaces the MPU6050 from earlier revisions. Key advantages: built-in 1024-byte FIFO buffer, lower power consumption (950µA vs 3.9mA), and smaller footprint.
+
+Configured to ±4G full scale range at 50Hz. The BMI160's internal FIFO accumulates samples automatically. The main loop reads the FIFO every 100ms (10Hz), extracting ~5 samples per read. Per-second summaries (max G, max lateral G, RMS vibration, average G) are computed from all ~50 samples accumulated over the preceding 10 loop iterations, then reset.
+
+### 2.6 OLED Display Notes
+
+The SSD1315 0.96″ 128×64 OLED display provides at-a-glance status. It shares the I2C bus with the BMI160 (address 0x3C vs 0x68). The display is updated once per second (every 10th loop iteration at 10Hz). Five display states are defined below.
+
+**State 1 — Main screen (normal logging)**
+
+Default screen during active logging. All four rows are always visible.
+
+```
+┌────────────────────────────┐
+│ 12 SAT [3D]                │  Row 1: satellite count (large) + fix badge
+│ ● REC  01:42:15            │  Row 2: recording dot + elapsed time
+│ SYNC  2 done  3 left       │  Row 3: synced + pending file counts
+│ SD 6.2GB  54mph  38mi      │  Row 4: SD free space, speed, distance
+└────────────────────────────┘
+```
+
+- **Row 1:** Satellite count in the largest font. Fix badge shows `3D`, `2D`, or `--` (no fix).
+- **Row 2:** Recording dot blinks on each SD write (appears solid at 10Hz). Elapsed time since logging started.
+- **Row 3:** Sync status showing count of `.log.synced` files (done) and `.log` files (left). "0 left" = fully synced.
+- **Row 4:** SD card free space. Speed and trip distance shown dimmer as bonus info.
+
+**State 2 — Boot sync screen**
+
+Shown during boot step 8 when WiFi sync is in progress.
+
+```
+┌────────────────────────────┐
+│ WiFi: connected            │  Connection result
+│ SYNCING                    │
+│ 2026-03-17.log             │  Current file
+│ 2 / 5 files                │  Progress counter
+└────────────────────────────┘
+```
+
+- WiFi line shows "connected" or "no hotspot found".
+- File name and progress advance as each upload completes.
+- Shows "SYNC COMPLETE" briefly when all files are uploaded, then transitions to GPS fix screen.
+
+**State 3 — Waiting for GPS fix**
+
+Shown during boot step 10 while waiting for satellite acquisition.
+
+```
+┌────────────────────────────┐
+│ WAITING FOR FIX            │
+│ 3 SAT...  need 4           │  Live count ticking up
+└────────────────────────────┘
+```
+
+- Satellite count updates live as satellites are found.
+- Transitions to main screen when fix is acquired (min 4 satellites).
+- After 5-minute timeout, transitions to State 4.
+
+**State 4 — No fix (logging with gps_valid=0)**
+
+Shown after GPS fix timeout. Logging continues for accelerometer data.
+
+```
+┌────────────────────────────┐
+│ 0 SAT  NO FIX  ● REC       │  Still recording accel data
+└────────────────────────────┘
+```
+
+- REC dot still blinks to confirm accelerometer data is being captured.
+- Transitions to main screen if GPS fix is acquired later.
+
+**State 5 — Error screen**
+
+Shown when a critical error is detected during boot or runtime.
+
+```
+┌────────────────────────────┐
+│ [ERROR]                    │  Inverted badge
+│ SD CARD FAILED             │  Plain-text error message
+└────────────────────────────┘
+```
+
+- Replaces LED flash patterns with readable text: `SD CARD FAILED`, `IMU ERROR`, `GPS ERROR`, `MKDIR FAILED`.
+- Error message persists on screen until device is power-cycled.
+- LED patterns still flash in parallel as fallback if the OLED itself has failed.
+
+---
+
+## 3. Firmware Architecture
+
+### 3.1 Project Structure
+
+```
+project/
+├── platformio.ini          — Build config and library dependencies
+└── src/
+    ├── main.cpp            — Setup, main loop, boot sequence
+    ├── config.h            — All constants and pin definitions
+    ├── gps.cpp / .h        — GPS parsing via TinyGPSPlus
+    ├── storage.cpp / .h    — SD card, file management
+    ├── sync.cpp / .h       — WiFi connection, chunked batch upload
+    ├── power.cpp / .h      — ISR, supercapacitor shutdown, LED signals
+    ├── accel.cpp / .h      — BMI160 FIFO polling, per-second summaries
+    ├── metrics.cpp / .h    — Derived metrics, performance events
+    └── display.cpp / .h    — SSD1315 OLED rendering
+```
+
+### 3.2 Key config.h Values
+
+| Constant             | Value   | Purpose                          |
+|----------------------|---------|----------------------------------|
+| `GPS_BAUD`           | 9600    | NEO-M8N default baud rate        |
+| `GPS_NAV_RATE_HZ`    | 10      | NEO-M8N navigation update rate   |
+| `GPS_RX_PIN`         | 20      | UART0 RX                         |
+| `GPS_TX_PIN`         | 21      | UART0 TX                         |
+| `SD_CS_PIN`          | 7       | SD card chip select              |
+| `SD_CLK_PIN`         | 4       | SPI CLK                          |
+| `SD_MOSI_PIN`        | 6       | SPI MOSI                         |
+| `SD_MISO_PIN`        | 5       | SPI MISO                         |
+| `I2C_SDA_PIN`        | 0       | Shared I2C SDA (BMI160 + OLED)   |
+| `I2C_SCL_PIN`        | 1       | Shared I2C SCL (BMI160 + OLED)   |
+| `ACCEL_SAMPLE_RATE_HZ` | 50    | BMI160 internal ODR              |
+| `POWER_MONITOR_PIN`  | 3       | Voltage divider ADC input        |
+| `LED_PIN`            | 8       | Onboard blue LED (active LOW)    |
+| `GPS_FIX_TIMEOUT_MS` | 300000  | 5 minute GPS fix timeout         |
+| `UPLOAD_BATCH_SIZE`  | 500     | Records per HTTP batch           |
+| `MIN_SATELLITES`     | 4       | Minimum satellites for valid fix |
+| `ACCEL_FULL_SCALE_G` | 4       | BMI160 ±4G range                 |
+| `BMI160_I2C_ADDR`    | 0x68    | BMI160 I2C address               |
+| `OLED_I2C_ADDR`      | 0x3C    | SSD1315 I2C address              |
+| `OLED_WIDTH`         | 128     | Display width pixels             |
+| `OLED_HEIGHT`        | 64      | Display height pixels            |
+
+### 3.3 Device Provisioning
+
+On first boot (or when no `device_id` is found in NVS), the firmware enters a serial provisioning mode via the USB-C serial console at 115200 baud. The user is prompted to enter:
+
+- `device_id` — a short unique identifier (e.g. `ossian-gt86`)
+- WiFi SSID — phone hotspot network name
+- WiFi password
+
+These values are stored in ESP32-C3 NVS using the Preferences library and persist across reboots and reflashes.
+
+### 3.4 Boot Sequence
+
+| Step | Action                                                                         | On Failure                            |
+|------|--------------------------------------------------------------------------------|---------------------------------------|
+| 1    | Check NVS for device_id, SSID, password. Enter serial provisioning if missing. | Block until configured                |
+| 2    | Initialise power monitor — attach FALLING interrupt on GPIO 3                  | Halt — 6 flash pattern                |
+| 3    | Initialise SD card — `SD.begin()`                                              | Halt — 1 flash pattern                |
+| 4    | Create `/logs` directory if missing                                            | Halt — 2 flash pattern                |
+| 5    | Initialise BMI160 over I2C, configure ±4G range, enable FIFO at 50Hz           | Halt — 5 flash pattern                |
+| 6    | Initialise SSD1315 OLED, show boot splash                                      | Log warning, continue without display |
+| 7    | Attempt WiFi connection to configured hotspot (10s timeout)                    | Skip sync, continue                   |
+| 8    | If connected: batch sync all unsynced `.log` files, then `WiFi.mode(WIFI_OFF)` | Log failure, continue                 |
+| 9    | Initialise NEO-M8N on UART0 at 9600 baud                                       | Halt — 3 flash pattern                |
+| 10   | Wait up to 5 minutes for valid fix (min 4 satellites)                          | Continue — log with `gps_valid=0`     |
+| 11   | If fix acquired: sync ESP32-C3 RTC from GPS UTC time                           | —                                     |
+| 12   | Configure NEO-M8N to 10Hz navigation rate via UBX command                      | —                                     |
+| 13   | Begin 10Hz main logging loop                                                   | —                                     |
+
+> **Note:** The BMI160's FIFO begins accumulating samples as soon as it is initialised in step 5. No separate timer setup is needed — the sensor runs autonomously at 50Hz.
+
+### 3.5 Main Loop (10Hz)
+
+```
+loopCounter = 0
+
+loop():
+  if (shutdownRequired) → saveMetrics() → executeShutdown()
+  if (isNewDay())       → saveMetrics() → resetDailyMetrics()
+
+  readGPS()         → GPSRecord
+  readBMI160FIFO()  → accumulate into AccelBuffer (~5 samples per read)
+  updateMetrics(gps, accel)
+
+  file = SD.open(logPath, FILE_APPEND)
+  writeRecord(file, gps, accel)   — always write regardless of gps_valid
+  file.close()                    — close after every write
+
+  loopCounter++
+
+  if (loopCounter >= 10):         — once per second
+    computeAccelSummary(AccelBuffer)      — max G, RMS, etc. from ~50 samples
+    updateDisplay(gps, accel, metrics)    — refresh OLED
+    resetAccelBuffer()
+    loopCounter = 0
+
+  delay(100)
+```
+
+> **Note:** GPS records are written at 10Hz (every 100ms). The BMI160 FIFO is read each iteration (~5 samples), accumulated across 10 iterations, then summarised once per second. The OLED updates once per second to avoid wasting I2C bandwidth. The supercapacitor provides ~3.2 seconds of worst-case hold-up, so even with the flag checked every 100ms, there is ample margin.
+
+### 3.6 Power Loss Handling
+
+Two complementary layers:
+
+- **Layer 1 — File close after every write:** SD file opened in append mode, one record written, immediately closed. Worst-case loss is a single in-progress record. No file handle is left open between loop iterations.
+
+- **Layer 2 — Supercapacitor hold-up with interrupt:** The 0.68F supercapacitor on the 5V rail provides ~3–7 seconds of hold-up energy after USB power is removed. A FALLING edge interrupt on GPIO 3 fires when the 5V rail drops to ~4.4V. ISR sets `volatile bool shutdownRequired` only — no file I/O in ISR. Main loop detects the flag, calls `saveMetrics()`, and enters deep sleep.
+
+ISR is `IRAM_ATTR` decorated to ensure execution from RAM during power instability.
+
+---
+
+## 4. Data Architecture
+
+### 4.1 Log File Format
+
+```
+Active:  /logs/YYYY-MM-DD.log
+Synced:  /logs/YYYY-MM-DD.log.synced
+Metrics: /logs/YYYY-MM-DD.metrics
+```
+
+CSV record format — one line per 100ms (10Hz):
+
+```
+timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
+satellites, max_g_force, max_lateral_g, rms_vibration, avg_g_force, gps_valid
+```
+
+> **Note:** All speed values throughout the system are stored and transmitted in mph. The NEO-M8N outputs speed in knots; the firmware converts to mph (multiply by 1.15078) immediately on read.
+
+Records with `gps_valid=0` are excluded from route, distance, and speed calculations but retained for G-force and vibration analysis.
+
+### 4.2 Metrics File Format
+
+```
+total_distance_miles, top_speed_mph, zero_to_60_sec, zero_to_100_sec,
+quarter_mile_sec, quarter_trap_mph, peak_accel_g, peak_braking_g,
+peak_lateral_g, seconds_under_30, seconds_30_to_60, seconds_60_to_100,
+seconds_over_100, moving_seconds, stationary_seconds
+```
+
+### 4.3 Storage Budget
+
+| Data Type                         | Per Record       | Per Hour | Per 10 Days |
+|-----------------------------------|------------------|----------|-------------|
+| GPS + Accel record (gps_valid=1)  | ~130 bytes       | ~4.6 MB  | ~1.1 GB     |
+| GPS + Accel record (gps_valid=0)  | ~80 bytes        | —        | —           |
+| Daily metrics file                | ~200 bytes total | —        | ~2 KB       |
+| SD card capacity (8GB)            | —                | —        | 8,000 MB    |
+| Headroom at 10 days continuous    | —                | —        | >86%        |
+
+> **Storage note:** 130 bytes × 36,000 records/hour (10Hz) = 4,680,000 bytes ≈ 4.6 MB/hour. 10 days continuous = ~1.1 GB, well within 8GB capacity.
+
+---
+
+## 5. Sync Architecture
+
+### 5.1 Sync Flow
+
+```
+Boot → Attempt hotspot (10s timeout)
+     → Walk /logs for .log files
+     → For each .log file:
+         Upload in 500-record batches via chunked HTTP
+         On HTTP 200:  rename .log → .log.synced
+         On failure:   leave as .log, retry next boot
+     → Upload unsynced .metrics files
+     → WiFi.mode(WIFI_OFF)
+     → Continue boot
+```
+
+### 5.2 Chunked Upload
+
+Records stream directly from SD card to WiFi socket in 500-record batches using chunked HTTP transfer encoding. Full payload is never held in memory — peak RAM usage under 1KB. A 200ms delay between batches keeps each Cloudflare Worker invocation within the 10ms free tier CPU limit. `yield()` is called every 100 records to maintain WiFi connection and prevent watchdog resets.
+
+### 5.3 Sync Safety Rules
+
+- Files only renamed to `.synced` after confirmed HTTP 200
+- No files are ever deleted from the SD card — storage capacity is not a concern at 8GB
+- Supabase upsert with ignore-duplicates on `(device_id, timestamp)` prevents duplicates on retry
+
+---
+
+## 6. Cloud Architecture
+
+### 6.1 Stack
+
+| Layer         | Service             | Tier                | Cost |
+|---------------|---------------------|---------------------|------|
+| Ingest API    | Cloudflare Workers  | Free (100k req/day) | £0   |
+| Database      | Supabase PostgreSQL | Free (500MB)        | £0   |
+| Visualisation | Grafana Cloud       | Free tier           | £0   |
+| Route Replay  | Kepler.gl           | Free, browser-based | £0   |
+
+### 6.2 Data Flow
+
+```
+ESP32-C3 → Cloudflare Worker (/sync)    → Supabase gps_logs
+ESP32-C3 → Cloudflare Worker (/metrics) → Supabase trip_metrics
+                                                    |
+                                   Grafana / Kepler.gl / Leaderboard
+```
+
+### 6.3 Free Tier Usage
+
+| Limit                | Free Tier | This Project (per day)          |
+|----------------------|-----------|---------------------------------|
+| Requests per day     | 100,000   | ~175                            |
+| CPU time per request | 10ms      | Well within — 500 record insert |
+| Request body size    | 100MB     | ~60KB per batch                 |
+
+### 6.4 Supabase Schema
+
+**gps_logs**
+
+```sql
+CREATE TABLE gps_logs (
+  id            BIGSERIAL PRIMARY KEY,
+  device_id     TEXT NOT NULL,
+  timestamp     TIMESTAMPTZ NOT NULL,
+  latitude      DOUBLE PRECISION,
+  longitude     DOUBLE PRECISION,
+  altitude      REAL,       -- metres
+  speed         REAL,       -- mph
+  heading       REAL,       -- degrees
+  satellites    INTEGER,
+  max_g_force   REAL,
+  max_lateral_g REAL,
+  rms_vibration REAL,
+  avg_g_force   REAL,
+  gps_valid     BOOLEAN NOT NULL DEFAULT true,
+  UNIQUE (device_id, timestamp)
+);
+
+CREATE INDEX idx_gps_device_time ON gps_logs (device_id, timestamp);
+CREATE INDEX idx_gps_valid ON gps_logs (device_id, gps_valid, timestamp);
+```
+
+**trip_metrics**
+
+```sql
+CREATE TABLE trip_metrics (
+  id                BIGSERIAL PRIMARY KEY,
+  device_id         TEXT NOT NULL,
+  date              DATE NOT NULL,
+  total_distance    REAL,     -- miles
+  top_speed         REAL,     -- mph
+  zero_to_60        REAL,     -- seconds
+  zero_to_100       REAL,     -- seconds
+  quarter_mile      REAL,     -- seconds
+  quarter_trap      REAL,     -- mph
+  peak_accel_g      REAL,
+  peak_braking_g    REAL,
+  peak_lateral_g    REAL,
+  seconds_under_30  INTEGER,  -- mph bands
+  seconds_30_to_60  INTEGER,
+  seconds_60_to_100 INTEGER,
+  seconds_over_100  INTEGER,
+  moving_seconds    INTEGER,
+  stationary_seconds INTEGER,
+  UNIQUE (device_id, date)
+);
+```
+
+**devices**
+
+```sql
+CREATE TABLE devices (
+  device_id  TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  car        TEXT,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+```
+
+---
+
+## 7. Performance Metrics & Leaderboard
+
+### 7.1 On-Device Metrics
+
+| Metric                  | Method                                                    | Accuracy       |
+|-------------------------|-----------------------------------------------------------|----------------|
+| 0–60 mph                | Speed threshold crossing from standstill, timestamp delta | ±0.05s at 10Hz |
+| 0–100 mph               | Same approach, 100mph threshold                           | ±0.05s         |
+| Quarter mile time       | Haversine distance from launch reaching 402.3m            | ±0.05s         |
+| Quarter mile trap speed | GPS speed (mph) at 402.3m                                 | ±1 mph         |
+| Top speed               | Running max of gps_valid=1 records                        | ±1 mph         |
+| Peak braking G          | Max G-force during deceleration events                    | ±0.01G         |
+| Peak acceleration G     | Max longitudinal G during acceleration                    | ±0.01G         |
+| Peak lateral G          | Max lateral G across all records                          | ±0.01G         |
+| Trip distance           | Cumulative Haversine (miles) — gps_valid=1 only           | ±0.1%          |
+| Speed band time         | Seconds accumulated per mph range                         | ±1s            |
+
+### 7.2 Server-Side Metrics
+
+- **Smoothness score (0–100):** normalised RMS vibration across all drivers for a given date
+- **Aggression score:** frequency and magnitude of high-G events per mile driven
+- **G-G diagram:** scatter of lateral vs longitudinal G for motorsport-style grip analysis
+- **Corner speed analysis:** GPS speed through detected cornering events
+
+> **Note:** The leaderboard query joins `gps_logs` to compute `smoothness_score`, scanning all valid records per device per day. For a small friend group this is fine. If scaling beyond ~10 devices, consider pre-computing smoothness into the `trip_metrics` table.
+
+### 7.3 Leaderboard Query
+
+```sql
+SELECT
+  d.name AS driver, d.car, tm.date,
+  tm.zero_to_60, tm.top_speed, tm.peak_lateral_g, tm.quarter_mile,
+  ROUND(100 - (AVG(gl.rms_vibration) * 100), 1) AS smoothness_score
+FROM trip_metrics tm
+JOIN devices d  ON d.device_id = tm.device_id
+JOIN gps_logs gl ON gl.device_id = tm.device_id
+  AND gl.timestamp::date = tm.date AND gl.gps_valid = true
+GROUP BY d.name, d.car, tm.date, tm.zero_to_60,
+         tm.top_speed, tm.peak_lateral_g, tm.quarter_mile
+ORDER BY tm.zero_to_60 ASC NULLS LAST;
+```
+
+---
+
+## 8. Known Issues & Mitigations
+
+| Issue                                | Mitigation                                                                                                  |
+|--------------------------------------|-------------------------------------------------------------------------------------------------------------|
+| GPS cold start (30s–3min)            | Wait up to 5 min for fix. Slow LED flash during wait. Log `gps_valid=0` after timeout.                      |
+| No RTC before GPS fix                | RTC synced from GPS UTC on first valid fix. Pre-fix records may have incorrect date.                        |
+| SD card missing on boot              | Explicit `SD.begin()` check. Halt with 1-flash error pattern.                                               |
+| /logs missing on first boot          | `SD.mkdir('/logs')` called in `initStorage()`. Halt with 2-flash if mkdir fails.                            |
+| Duplicate records on sync retry      | Supabase upsert ignore-duplicates on `UNIQUE(device_id, timestamp)`.                                        |
+| Cloudflare Worker CPU limit          | 500 records per batch. Well within 10ms CPU limit per invocation.                                           |
+| ESP32-C3 RAM during upload           | Chunked HTTP streaming. Max ~1KB in memory regardless of file size.                                         |
+| Watchdog reset during upload         | `yield()` every 100 records. Watchdog reset at start of each batch.                                         |
+| 0–60 accuracy ±0.05s at 10Hz         | Sufficient precision for competitive comparison between friends.                                            |
+| Aborted acceleration run             | Speed drop >10mph during measurement resets run timer.                                                      |
+| gps_valid=0 in calculations          | All Haversine and speed calculations filter to `gps_valid=1` only.                                          |
+| Single-core I2C contention           | BMI160 uses FIFO polling (not ISR), OLED updates in main loop. No contention.                               |
+| Supercap backfeed on power loss      | Harmless — ~92mA for a few seconds into dead car USB adapter.                                               |
+| Supercap charge time on first boot   | Charges to full in ~1s via USB 500mA. Brief vulnerability on very first power-on.                           |
+| GPIO 3 ADC input                     | No internal pullup needed — external voltage divider provides bias.                                         |
+| Voltage divider noise                | 100nF ceramic capacitor across R2 filters USB switching noise above 0.32ms.                                 |
+| saveMetrics() corruption on shutdown | Metrics derived from raw `.log` file — corruption of `.metrics` file is non-critical.                       |
+| Device provisioning not set          | Firmware blocks at serial prompt until `device_id`, SSID, and password are entered.                         |
+| OLED failure on boot                 | Non-critical. Firmware continues without display. Data logging unaffected.                                  |
+| BMI160 FIFO overflow                 | 1024-byte FIFO holds ~73 samples at 14 bytes each. At 50Hz, 100ms = ~5 samples. Read every 100ms. No risk. |
+
+---
+
+## 9. LED Status Codes
+
+> **Note:** GPIO 8 onboard LED is active LOW. Patterns use inverted logic in firmware.
+
+| Pattern                        | Meaning                                             |
+|--------------------------------|-----------------------------------------------------|
+| Slow flash — 500ms on/off      | Waiting for GPS fix                                 |
+| Solid on                       | GPS fix acquired — logging active                   |
+| 1 flash + 1s pause, repeat     | ERROR — SD card not detected                        |
+| 2 flashes + 1s pause, repeat   | ERROR — Failed to create /logs directory            |
+| 3 flashes + 1s pause, repeat   | ERROR — GPS module not responding                   |
+| 4 flashes + 1s pause, repeat   | INFO — GPS fix timed out, logging with gps_valid=0  |
+| 5 flashes + 1s pause, repeat   | ERROR — BMI160 not detected                         |
+| 6 flashes + 1s pause, repeat   | ERROR — Power monitor initialisation failed         |
+| Rapid flash then off           | Clean shutdown complete — safe to remove power      |
+
+---
+
+## 10. Claude Code Implementation Prompt
+
+Implement a complete ESP32-C3 Arduino/PlatformIO project for a GPS data logger based on the attached technical specification. Target the ESP32-C3 Super Mini board. Create all source files defined in section 3.1, placing source files under `src/`.
+
+Use TinyGPSPlus for GPS parsing on UART0 (GPIO 20 RX, GPIO 21 TX). Configure the NEO-M8N for 10Hz navigation rate using UBX-CFG-RATE command on boot (`measRate=100ms`). Use the DFRobot BMI160 library (or register-level I2C) for the accelerometer on I2C (GPIO 0 SDA, GPIO 1 SCL, address 0x68). Configure the BMI160 FIFO at 50Hz and read it every 100ms in the main loop (~5 samples per read). Accumulate samples across 10 iterations, compute per-second summaries, then reset. No timer ISR. Use the U8g2 library for the SSD1315 OLED (address 0x3C, same I2C bus) — update display once per second (every 10th loop iteration). Use the SD library for micro SD card storage via SPI (CS=GPIO 7, CLK=GPIO 4, MOSI=GPIO 6, MISO=GPIO 5).
+
+Follow the boot sequence in section 3.4 exactly, including the device provisioning check in step 1 and the `gps_valid` flag logic from section 4.1. Implement chunked HTTP upload with 500-record batches as described in section 5.2. Use GPIO 8 (onboard blue LED, active LOW) for all status indications per section 9.
+
+The OLED display has five states as defined in section 2.6: main screen (satellite count, recording indicator, sync status with done/pending counts, SD free space), boot sync screen (WiFi status, file progress), waiting for fix screen (live satellite count), no-fix screen (NO FIX + REC indicator), and error screen (plain-text error message replacing LED patterns). Error messages display on the OLED AND flash the LED pattern in parallel. The display updates once per second (every 10th loop iteration). On boot errors, show the error on screen and halt.
+
+Power loss detection uses a FALLING edge interrupt on GPIO 3 with a voltage divider (R1=10kΩ, R2=4.7kΩ, 100nF filter across R2) monitoring the 5V rail. The 0.68F supercapacitor provides ~3 seconds of hold-up. The 10Hz main loop checks `shutdownRequired` every 100ms. The shutdown path calls `saveMetrics()` then `esp_deep_sleep_start()`. The `.log` file is already closed by the close-after-every-write pattern.
+
+All speed values are in mph. The GPS module outputs knots; convert to mph immediately on read (multiply by 1.15078). Distance values are in miles. Altitude is in metres.
+
+Device provisioning (`device_id`, WiFi SSID, WiFi password) uses the Preferences library for NVS storage, with a serial console prompt on first boot as described in section 3.3. USB CDC on Boot must be enabled for serial communication.
+
+Also create the Cloudflare Worker JavaScript for `/sync` and `/metrics` endpoints and the complete Supabase SQL migration file per section 6.4. Include a `platformio.ini` configured for `board = esp32-c3-devkitm-1` (or `lolin_c3_mini`) with all required library dependencies declared. Set `board_build.mcu = esp32c3` and `monitor_speed = 115200`.
+
+---
+
+## Appendix A: Required Libraries
+
+| Library        | PlatformIO ID               | Purpose                          |
+|----------------|-----------------------------|----------------------------------|
+| TinyGPSPlus    | `mikalhart/TinyGPSPlus`     | NMEA GPS sentence parsing        |
+| DFRobot BMI160 | `dfrobot/DFRobot_BMI160`    | BMI160 accelerometer/gyro driver |
+| U8g2           | `olikraus/U8g2`             | SSD1315 OLED display driver      |
+| SD             | Built-in ESP32 Arduino core | Micro SD card via SPI            |
+| WiFi           | Built-in ESP32 Arduino core | Hotspot connection               |
+| HTTPClient     | Built-in ESP32 Arduino core | HTTP POST to Cloudflare Worker   |
+| Wire           | Built-in ESP32 Arduino core | I2C bus for BMI160 + OLED        |
+| Preferences    | Built-in ESP32 Arduino core | NVS storage for device config    |
+| time.h         | Built-in ESP32 Arduino core | RTC and UTC timestamp management |
+
+## Appendix B: Recommended Visualisation Tools
+
+| Tool            | Use Case                                            | URL              |
+|-----------------|-----------------------------------------------------|------------------|
+| Grafana Cloud   | Speed, altitude, G-force time series dashboards     | grafana.com      |
+| Kepler.gl       | Route replay with colour coding by speed or G-force | kepler.gl        |
+| Supabase Studio | Raw data browsing and leaderboard SQL queries       | app.supabase.com |
+| Observable Plot | Custom G-G diagram scatter plot                     | observablehq.com |
+
+## Appendix C: Revision History
+
+| Version | Date       | Changes                                                                                                                                                                                                                                                                                                                                                                                              |
+|---------|------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| 1.3     | March 2026 | Initial complete specification (ESP32-WROOM-32, MPU6050)                                                                                                                                                                                                                                                                                                                                             |
+| 1.4     | March 2026 | Standardised units to mph/miles. Supercapacitor power design. Removed shutdown button. Device provisioning. File deletion removed.                                                                                                                                                                                                                                                                   |
+| 2.0     | March 2026 | Major hardware revision: ESP32-C3 Super Mini, BMI160, SSD1315 OLED. FIFO polling replaces timer ISR. Pin remapping for C3.                                                                                                                                                                                                                                                                           |
+| 2.1     | March 2026 | GPS logging rate increased from 1Hz to 10Hz. NEO-M8N configured for 10Hz nav rate via UBX command. Main loop runs at 100ms. OLED updates once per second (every 10th iteration). BMI160 FIFO read every 100ms (~5 samples). Per-second accel summaries accumulated across 10 iterations. Storage budget updated (4.6 MB/hr). Performance metric accuracy improved to ±0.05s. Shutdown response improved to 100ms worst case. |

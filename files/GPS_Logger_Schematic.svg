@@ -1,0 +1,253 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 920" font-family="'Courier New', monospace">
+  <style>
+    .label { font-family: Arial, sans-serif; font-size: 11px; fill: #666; }
+    .label-b { font-family: Arial, sans-serif; font-size: 12px; fill: #333; font-weight: bold; }
+    .note { font-family: Arial, sans-serif; font-size: 10px; fill: #999; }
+    .val { font-family: Arial, sans-serif; font-size: 10px; fill: #0066aa; font-style: italic; }
+    .leader { stroke: #ccc; stroke-width: 0.5; stroke-dasharray: 3,2; }
+    .wire-data { stroke: #2255aa; stroke-width: 1.5; fill: none; }
+    .wire-i2c { stroke: #0F6E56; stroke-width: 1.5; fill: none; }
+    .wire-pwr { stroke: #cc2222; stroke-width: 2; fill: none; }
+    .wire-gnd { stroke: #222; stroke-width: 1.5; fill: none; opacity: 0.5; }
+    .wire-sig { stroke: #639922; stroke-width: 1.5; fill: none; }
+    .comp { stroke: #555; stroke-width: 1; fill: #f5f5ef; rx: 5; }
+    .mcu { stroke: #1a1a2e; stroke-width: 1.5; fill: #e8e8f0; rx: 8; }
+  </style>
+
+  <text x="400" y="22" text-anchor="middle" class="label-b" font-size="14">GPS Data Logger — Carrier Board Schematic v2.1</text>
+  <text x="400" y="38" text-anchor="middle" class="note">ESP32-C3 Super Mini + NEO-M8N + BMI160 + SSD1315 + SD Card | March 2026</text>
+
+  <!-- ══════════════ LEGEND ══════════════ -->
+  <rect x="20" y="52" width="760" height="32" fill="none" stroke="#ddd" stroke-width="0.5" rx="4"/>
+  <line x1="35" y1="70" x2="65" y2="70" class="wire-data"/>
+  <text x="72" y="74" class="note">UART/SPI</text>
+  <line x1="145" y1="70" x2="175" y2="70" class="wire-i2c"/>
+  <text x="182" y="74" class="note">I2C</text>
+  <line x1="225" y1="70" x2="255" y2="70" class="wire-pwr"/>
+  <text x="262" y="74" class="note">Power (5V/3V3)</text>
+  <line x1="360" y1="70" x2="390" y2="70" class="wire-sig"/>
+  <text x="397" y="74" class="note">Signal (voltage divider)</text>
+  <line x1="520" y1="70" x2="550" y2="70" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="557" y="74" class="note">Routed under MCU (bottom layer)</text>
+
+  <!-- ══════════════ ESP32-C3 SUPER MINI (centre) ══════════════ -->
+  <rect x="270" y="120" width="200" height="310" class="mcu"/>
+  <text x="370" y="145" text-anchor="middle" class="label-b" font-size="13">ESP32-C3</text>
+  <text x="370" y="160" text-anchor="middle" class="val">Super Mini</text>
+
+  <!-- Left pins -->
+  <text x="286" y="195" class="note">5V</text>
+  <text x="286" y="215" class="note">GND</text>
+  <text x="286" y="235" class="note">3V3</text>
+  <text x="286" y="260" class="note">GPIO 0</text>
+  <text x="286" y="280" class="note">GPIO 1</text>
+  <text x="286" y="305" class="note">GPIO 3</text>
+  <text x="286" y="330" class="note">GPIO 4</text>
+
+  <!-- Right pins -->
+  <text x="454" y="260" text-anchor="end" class="note">GPIO 20</text>
+  <text x="454" y="280" text-anchor="end" class="note">GPIO 21</text>
+  <text x="454" y="305" text-anchor="end" class="note">GPIO 7</text>
+  <text x="454" y="330" text-anchor="end" class="note">GPIO 6</text>
+  <text x="454" y="350" text-anchor="end" class="note">GPIO 5</text>
+  <text x="454" y="370" text-anchor="end" class="note">GPIO 8</text>
+
+  <!-- Pin dots -->
+  <circle cx="278" cy="192" r="2.5" fill="#cc2222"/>
+  <circle cx="278" cy="212" r="2.5" fill="#444"/>
+  <circle cx="278" cy="232" r="2.5" fill="#cc8800"/>
+  <circle cx="278" cy="257" r="2.5" fill="#0F6E56"/>
+  <circle cx="278" cy="277" r="2.5" fill="#0F6E56"/>
+  <circle cx="278" cy="302" r="2.5" fill="#639922"/>
+  <circle cx="278" cy="327" r="2.5" fill="#2255aa"/>
+  <circle cx="462" cy="257" r="2.5" fill="#2255aa"/>
+  <circle cx="462" cy="277" r="2.5" fill="#2255aa"/>
+  <circle cx="462" cy="302" r="2.5" fill="#2255aa"/>
+  <circle cx="462" cy="327" r="2.5" fill="#2255aa"/>
+  <circle cx="462" cy="347" r="2.5" fill="#2255aa"/>
+
+  <!-- USB-C -->
+  <rect x="340" y="418" width="60" height="12" rx="3" fill="#888"/>
+  <text x="370" y="427" text-anchor="middle" font-size="7" fill="#fff" font-family="Arial">USB-C</text>
+
+  <!-- ══════════════ GPS MODULE (left, upper) ══════════════ -->
+  <rect x="30" y="220" width="140" height="80" class="comp"/>
+  <text x="100" y="243" text-anchor="middle" class="label-b">NEO-M8N</text>
+  <text x="100" y="256" text-anchor="middle" class="val">GPS 10Hz</text>
+
+  <text x="155" y="275" text-anchor="end" class="note">TX</text>
+  <text x="155" y="292" text-anchor="end" class="note">RX</text>
+  <circle cx="170" cy="272" r="2" fill="#2255aa"/>
+  <circle cx="170" cy="289" r="2" fill="#2255aa"/>
+
+  <!-- GPS TX → GPIO 20 -->
+  <path d="M170,272 L230,272 L230,257 L462,257" class="wire-data"/>
+  <text x="235" y="250" class="val">TX→GPIO 20</text>
+
+  <!-- GPS RX → GPIO 21 -->
+  <path d="M170,289 L240,289 L240,277 L462,277" class="wire-data"/>
+  <text x="245" y="270" class="val">RX→GPIO 21</text>
+
+  <!-- GPS power -->
+  <text x="100" y="218" text-anchor="middle" class="note">VCC→3V3 · GND→GND</text>
+
+  <!-- ══════════════ BMI160 (left, middle) ══════════════ -->
+  <rect x="30" y="340" width="140" height="80" class="comp"/>
+  <text x="100" y="363" text-anchor="middle" class="label-b">BMI160</text>
+  <text x="100" y="376" text-anchor="middle" class="val">I2C 0x68</text>
+
+  <text x="155" y="395" text-anchor="end" class="note">SDA</text>
+  <text x="155" y="412" text-anchor="end" class="note">SCL</text>
+  <circle cx="170" cy="392" r="2" fill="#0F6E56"/>
+  <circle cx="170" cy="409" r="2" fill="#0F6E56"/>
+
+  <!-- BMI SDA → GPIO 0 (shared) -->
+  <path d="M170,392 L210,392 L210,257 L278,257" class="wire-i2c"/>
+  <text x="195" y="320" class="val">SDA→GPIO 0</text>
+
+  <!-- BMI SCL → GPIO 1 (shared) -->
+  <path d="M170,409 L200,409 L200,277 L278,277" class="wire-i2c"/>
+  <text x="185" y="345" class="val">SCL→GPIO 1</text>
+
+  <!-- BMI power -->
+  <text x="100" y="338" text-anchor="middle" class="note">VCC→3V3 · GND→GND</text>
+
+  <!-- ══════════════ OLED (left, lower) ══════════════ -->
+  <rect x="30" y="450" width="140" height="70" class="comp"/>
+  <text x="100" y="473" text-anchor="middle" class="label-b">SSD1315</text>
+  <text x="100" y="486" text-anchor="middle" class="val">OLED 0x3C</text>
+
+  <text x="155" y="505" text-anchor="end" class="note">SDA</text>
+  <text x="155" y="516" text-anchor="end" class="note">SCL</text>
+  <circle cx="170" cy="502" r="2" fill="#0F6E56"/>
+  <circle cx="170" cy="513" r="2" fill="#0F6E56"/>
+
+  <!-- OLED SDA → shared I2C (tap into BMI line) -->
+  <path d="M170,502 L210,502 L210,392" class="wire-i2c"/>
+  <circle cx="210" cy="392" r="3" fill="#0F6E56"/>
+
+  <!-- OLED SCL → shared I2C (tap into BMI line) -->
+  <path d="M170,513 L200,513 L200,409" class="wire-i2c"/>
+  <circle cx="200" cy="409" r="3" fill="#0F6E56"/>
+
+  <!-- OLED power -->
+  <text x="100" y="448" text-anchor="middle" class="note">VCC→3V3 · GND→GND</text>
+
+  <!-- I2C shared bus label -->
+  <text x="215" y="460" class="val" transform="rotate(-90, 215, 460)">shared I2C bus</text>
+
+  <!-- ══════════════ SD CARD (right side) ══════════════ -->
+  <rect x="580" y="250" width="140" height="130" class="comp"/>
+  <text x="650" y="273" text-anchor="middle" class="label-b">SD Card</text>
+  <text x="650" y="286" text-anchor="middle" class="val">SPI breakout</text>
+
+  <text x="595" y="310" class="note">CS</text>
+  <text x="595" y="330" class="note">CLK</text>
+  <text x="595" y="350" class="note">MISO</text>
+  <text x="595" y="370" class="note">MOSI</text>
+  <circle cx="580" cy="307" r="2" fill="#2255aa"/>
+  <circle cx="580" cy="327" r="2" fill="#2255aa"/>
+  <circle cx="580" cy="347" r="2" fill="#2255aa"/>
+  <circle cx="580" cy="367" r="2" fill="#2255aa"/>
+
+  <!-- SD CS → GPIO 7 (under MCU) -->
+  <path d="M580,307 L540,307 L540,302 L462,302" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="548" y="298" class="val">GPIO 7</text>
+
+  <!-- SD CLK → GPIO 4 (under MCU) -->
+  <path d="M580,327 L530,327 L530,327 L462,327" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="538" y="322" class="val">GPIO 4</text>
+
+  <!-- SD MISO → GPIO 5 (under MCU) -->
+  <path d="M580,347 L540,347 L540,347 L462,347" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="548" y="342" class="val">GPIO 5</text>
+
+  <!-- SD MOSI → GPIO 6 (under MCU) -->
+  <path d="M580,367 L530,367 L530,357 L462,357" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="538" y="358" class="val">GPIO 6</text>
+
+  <!-- SD power -->
+  <text x="650" y="248" text-anchor="middle" class="note">VCC→3V3 · GND→GND</text>
+
+  <!-- Under-MCU note -->
+  <text x="510" y="392" text-anchor="middle" class="note" font-style="italic">SPI traces route</text>
+  <text x="510" y="404" text-anchor="middle" class="note" font-style="italic">under MCU (bottom layer)</text>
+
+  <!-- ══════════════ POWER PROTECTION (bottom) ══════════════ -->
+  <rect x="70" y="570" width="580" height="320" rx="8" fill="none" stroke="#cc2222" stroke-width="0.5" stroke-dasharray="5,4"/>
+  <text x="360" y="592" text-anchor="middle" class="label-b">Power protection circuit</text>
+
+  <!-- 5V rail -->
+  <line x1="110" y1="625" x2="540" y2="625" class="wire-pwr"/>
+  <text x="104" y="622" text-anchor="end" class="note" fill="#cc2222">5V rail</text>
+  <text x="104" y="634" text-anchor="end" class="note" fill="#cc2222">(from 5V pin)</text>
+
+  <!-- GND rail -->
+  <line x1="110" y1="840" x2="540" y2="840" class="wire-gnd" opacity="0.8"/>
+  <text x="104" y="844" text-anchor="end" class="note">GND rail</text>
+
+  <!-- 5V connection to MCU -->
+  <path d="M360,570 L360,545 L278,545 L278,192" stroke="#cc2222" stroke-width="1" stroke-dasharray="4,3" fill="none"/>
+  <text x="300" y="540" class="note" fill="#cc2222">to 5V pin</text>
+
+  <!-- Supercap C1 -->
+  <rect x="120" y="660" width="120" height="55" rx="5" fill="#fff8e8" stroke="#cc8800" stroke-width="1"/>
+  <text x="180" y="682" text-anchor="middle" class="label-b">C1</text>
+  <text x="180" y="700" text-anchor="middle" class="val">0.68F 5.5V</text>
+  <line x1="180" y1="660" x2="180" y2="625" class="wire-pwr"/>
+  <circle cx="180" cy="625" r="3" fill="#cc2222"/>
+  <line x1="180" y1="715" x2="180" y2="840" class="wire-gnd"/>
+  <circle cx="180" cy="840" r="3" fill="#444"/>
+  <text x="180" y="650" text-anchor="middle" class="note">+</text>
+  <text x="180" y="728" text-anchor="middle" class="note">−</text>
+
+  <!-- Electrolytic C2 -->
+  <rect x="270" y="660" width="120" height="55" rx="5" fill="#fff8e8" stroke="#cc8800" stroke-width="1"/>
+  <text x="330" y="682" text-anchor="middle" class="label-b">C2</text>
+  <text x="330" y="700" text-anchor="middle" class="val">100µF 16V</text>
+  <line x1="330" y1="660" x2="330" y2="625" class="wire-pwr"/>
+  <circle cx="330" cy="625" r="3" fill="#cc2222"/>
+  <line x1="330" y1="715" x2="330" y2="840" class="wire-gnd"/>
+  <circle cx="330" cy="840" r="3" fill="#444"/>
+  <text x="330" y="650" text-anchor="middle" class="note">+</text>
+  <text x="330" y="728" text-anchor="middle" class="note">−</text>
+
+  <text x="255" y="745" text-anchor="middle" class="note" font-style="italic">in parallel</text>
+
+  <!-- R1 -->
+  <rect x="440" y="645" width="90" height="35" rx="4" fill="#eef8ee" stroke="#639922" stroke-width="1"/>
+  <text x="485" y="662" text-anchor="middle" class="label-b">R1</text>
+  <text x="485" y="676" text-anchor="middle" class="val">10kΩ</text>
+  <line x1="485" y1="645" x2="485" y2="625" class="wire-pwr"/>
+  <circle cx="485" cy="625" r="3" fill="#cc2222"/>
+
+  <!-- VDIV junction -->
+  <circle cx="485" cy="730" r="5" fill="#639922" stroke="#3B6D11" stroke-width="1"/>
+  <text x="505" y="728" class="val">VDIV</text>
+  <line x1="485" y1="680" x2="485" y2="730" class="wire-sig"/>
+
+  <!-- R2 -->
+  <rect x="440" y="755" width="90" height="35" rx="4" fill="#eef8ee" stroke="#639922" stroke-width="1"/>
+  <text x="485" y="772" text-anchor="middle" class="label-b">R2</text>
+  <text x="485" y="786" text-anchor="middle" class="val">4.7kΩ</text>
+  <line x1="485" y1="730" x2="485" y2="755" class="wire-sig"/>
+  <line x1="485" y1="790" x2="485" y2="840" class="wire-gnd"/>
+  <circle cx="485" cy="840" r="3" fill="#444"/>
+
+  <!-- C3 filter -->
+  <rect x="545" y="755" width="60" height="35" rx="4" fill="#eef8ee" stroke="#639922" stroke-width="1"/>
+  <text x="575" y="772" text-anchor="middle" class="label-b">C3</text>
+  <text x="575" y="786" text-anchor="middle" class="val">100nF</text>
+  <path d="M575,755 L575,730 L485,730" class="wire-sig"/>
+  <line x1="575" y1="790" x2="575" y2="840" class="wire-gnd"/>
+  <circle cx="575" cy="840" r="3" fill="#444"/>
+  <text x="575" y="852" text-anchor="middle" class="note">across R2</text>
+
+  <!-- VDIV → GPIO 3 -->
+  <path d="M485,730 L485,710 L620,710 L620,545 L278,545 L278,302" stroke="#639922" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="626" y="635" class="val">→ GPIO 3</text>
+
+  <!-- Layout hints -->
+  <text x="100" y="540" text-anchor="middle" class="note">← LEFT SIDE</text>
+  <text x="650" y="540" text-anchor="middle" class="note">RIGHT SIDE →</text>
+</svg>

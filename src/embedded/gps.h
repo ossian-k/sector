@@ -1,0 +1,38 @@
+#pragma once
+
+#include <Arduino.h>
+#include <TinyGPSPlus.h>
+
+struct GPSRecord {
+    double latitude;
+    double longitude;
+    float altitude_m;       // metres
+    float speed_mph;        // converted from knots
+    float heading_deg;
+    int satellites;
+    bool gps_valid;         // true if fix with >= MIN_SATELLITES
+    uint8_t fix_type;       // 0=none, 2=2D, 3=3D
+    unsigned long timestamp_ms;
+    // UTC time components for RTC sync and file naming
+    int year;
+    uint8_t month, day, hour, minute, second;
+    uint8_t centisecond;
+};
+
+// Initialise GPS on UART0 at 9600 baud
+// Returns false if no data received within a brief check
+bool initGPS();
+
+// Send UBX-CFG-RATE to set 10Hz navigation rate
+void configureGPS10Hz();
+
+// Read available NMEA data from GPS, update internal TinyGPSPlus state
+// Populates record with latest data
+void readGPS(GPSRecord &record);
+
+// Wait for GPS fix with minimum satellites. Returns true if fix acquired.
+// Updates satellite count via callback for display updates.
+bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount));
+
+// Get reference to TinyGPSPlus for direct access if needed
+TinyGPSPlus& getGPS();
