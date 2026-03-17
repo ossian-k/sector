@@ -363,7 +363,8 @@ CSV record format — one line per 100ms (10Hz):
 
 ```
 timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
-satellites, max_g_force, max_lateral_g, rms_vibration, avg_g_force, gps_valid
+satellites, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
+gps_valid, avg_x, avg_y, avg_z
 ```
 
 > **Note:** All speed values throughout the system are stored and transmitted in mph. The NEO-M8N outputs speed in knots; the firmware converts to mph (multiply by 1.15078) immediately on read.
@@ -383,13 +384,21 @@ seconds_over_100, moving_seconds, stationary_seconds
 
 | Data Type                         | Per Record       | Per Hour | Per 10 Days |
 |-----------------------------------|------------------|----------|-------------|
-| GPS + Accel record (gps_valid=1)  | ~130 bytes       | ~4.6 MB  | ~1.1 GB     |
+| GPS + Accel record (gps_valid=1)  | ~155 bytes       | ~5.6 MB  | ~1.3 GB     |
 | GPS + Accel record (gps_valid=0)  | ~80 bytes        | —        | —           |
 | Daily metrics file                | ~200 bytes total | —        | ~2 KB       |
 | SD card capacity (8GB)            | —                | —        | 8,000 MB    |
-| Headroom at 10 days continuous    | —                | —        | >86%        |
+| Headroom at 10 days continuous    | —                | —        | >83%        |
 
-> **Storage note:** 130 bytes × 36,000 records/hour (10Hz) = 4,680,000 bytes ≈ 4.6 MB/hour. 10 days continuous = ~1.1 GB, well within 8GB capacity.
+> **Storage note:** 155 bytes × 36,000 records/hour (10Hz) = 5,580,000 bytes ≈ 5.6 MB/hour. 10 days continuous = ~1.3 GB, well within 8GB capacity.
+
+### 4.4 Axis Orientation Convention
+
+The BMI160 axes are logged in device frame (raw, uncorrected for mounting orientation). Physical mounting convention is: USB-C cable faces the rear of the vehicle, with the forward direction marked by an arrow on the enclosure. With this mounting, avg_x is approximately longitudinal (forward positive) and avg_y is approximately lateral.
+
+Coordinate frame decomposition is performed server-side using GPS heading (course over ground) at each record. This approach means that even if a device is incorrectly mounted or moves during a trip, the raw axis data is preserved and can be reprocessed offline. The transform is only applied to records where speed_mph > 5 and gps_valid = true.
+
+The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the Cloudflare Worker during sync ingestion and stored in Supabase alongside the raw axis values.
 
 ---
 
@@ -469,6 +478,12 @@ CREATE TABLE gps_logs (
   rms_vibration REAL,
   avg_g_force   REAL,
   gps_valid     BOOLEAN NOT NULL DEFAULT true,
+  avg_x         REAL,       -- average raw longitudinal axis G (device frame)
+  avg_y         REAL,       -- average raw lateral axis G (device frame)
+  avg_z         REAL,       -- average raw vertical axis G (device frame)
+  longitudinal_g REAL,      -- GPS-heading-rotated longitudinal G (null if speed ≤ 5 or gps_valid = false)
+  lateral_g     REAL,       -- GPS-heading-rotated lateral G
+  braking_g     REAL,       -- magnitude of longitudinal_g when negative, else 0
   UNIQUE (device_id, timestamp)
 );
 
@@ -655,3 +670,4 @@ Also create the Cloudflare Worker JavaScript for `/sync` and `/metrics` endpoint
 | 1.4     | March 2026 | Standardised units to mph/miles. Supercapacitor power design. Removed shutdown button. Device provisioning. File deletion removed.                                                                                                                                                                                                                                                                   |
 | 2.0     | March 2026 | Major hardware revision: ESP32-C3 Super Mini, BMI160, SSD1315 OLED. FIFO polling replaces timer ISR. Pin remapping for C3.                                                                                                                                                                                                                                                                           |
 | 2.1     | March 2026 | GPS logging rate increased from 1Hz to 10Hz. NEO-M8N configured for 10Hz nav rate via UBX command. Main loop runs at 100ms. OLED updates once per second (every 10th iteration). BMI160 FIFO read every 100ms (~5 samples). Per-second accel summaries accumulated across 10 iterations. Storage budget updated (4.6 MB/hr). Performance metric accuracy improved to ±0.05s. Shutdown response improved to 100ms worst case. |
+| 2.2     | March 2026 | Added avg_x, avg_y, avg_z raw IMU axis columns to CSV log format and AccelSummary struct. Server-side coordinate frame decomposition (longitudinal_g, lateral_g, braking_g) added to Cloudflare Worker using GPS heading. New Supabase columns for raw and decomposed G values. Storage budget updated (5.6 MB/hr, ~1.3 GB/10 days). Axis orientation convention documented. |

@@ -13,6 +13,9 @@ struct AccelSummary {
     float max_lateral_g;    // Max absolute lateral G
     float rms_vibration;    // RMS of total G deviations from 1G
     float avg_g_force;      // Average total G magnitude
+    float avg_x;            // Average raw longitudinal axis G over the sample window
+    float avg_y;            // Average raw lateral axis G over the sample window
+    float avg_z;            // Average raw vertical axis G over the sample window
     bool valid;             // Summary has been computed
 };
 

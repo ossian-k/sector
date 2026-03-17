@@ -50,7 +50,7 @@ void readAccelFIFO() {
 }
 
 AccelSummary computeAccelSummary() {
-    AccelSummary summary = {0, 0, 0, 0, false};
+    AccelSummary summary = {0, 0, 0, 0, 0, 0, 0, false};
 
     if (sampleCount == 0) {
         return summary;
@@ -60,6 +60,7 @@ AccelSummary computeAccelSummary() {
     float maxLatG = 0;
     float sumG = 0;
     float sumDevSq = 0;
+    float sumX = 0, sumY = 0, sumZ = 0;
 
     for (int i = 0; i < sampleCount; i++) {
         float gx = sampleBuffer[i].x;
@@ -77,12 +78,19 @@ AccelSummary computeAccelSummary() {
         // RMS vibration: deviation from 1G (resting state)
         float dev = totalG - 1.0f;
         sumDevSq += dev * dev;
+
+        sumX += gx;
+        sumY += gy;
+        sumZ += gz;
     }
 
     summary.max_g_force = maxG;
     summary.max_lateral_g = maxLatG;
     summary.avg_g_force = sumG / sampleCount;
     summary.rms_vibration = sqrtf(sumDevSq / sampleCount);
+    summary.avg_x = sumX / sampleCount;
+    summary.avg_y = sumY / sampleCount;
+    summary.avg_z = sumZ / sampleCount;
     summary.valid = true;
 
     return summary;

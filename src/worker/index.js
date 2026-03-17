@@ -38,10 +38,29 @@ export default {
 //
 // Body: CSV text — one record per line, matching the firmware CSV format:
 //   timestamp,latitude,longitude,altitude_m,speed_mph,heading_deg,
-//   satellites,max_g_force,max_lateral_g,rms_vibration,avg_g_force,gps_valid
+//   satellites,max_g_force,max_lateral_g,rms_vibration,avg_g_force,gps_valid,
+//   avg_x,avg_y,avg_z
 //
 // Query params: device_id=<id>
 // ---------------------------------------------------------------------------
+
+function decomposeG(avgX, avgY, headingDeg, speedMph, gpsValid) {
+  if (!gpsValid || speedMph <= 5) {
+    return { longitudinal_g: null, lateral_g: null, braking_g: null };
+  }
+
+  const headingRad = (headingDeg * Math.PI) / 180;
+  const longitudinal = avgX * Math.cos(headingRad) + avgY * Math.sin(headingRad);
+  const lateral = avgX * Math.sin(headingRad) - avgY * Math.cos(headingRad);
+  const braking = longitudinal < 0 ? Math.abs(longitudinal) : 0;
+
+  return {
+    longitudinal_g: Math.round(longitudinal * 1000) / 1000,
+    lateral_g: Math.round(lateral * 1000) / 1000,
+    braking_g: Math.round(braking * 1000) / 1000,
+  };
+}
+
 async function handleSync(request, supabaseUrl, supabaseKey) {
   const url = new URL(request.url);
   const deviceId = url.searchParams.get("device_id");
@@ -63,7 +82,7 @@ async function handleSync(request, supabaseUrl, supabaseKey) {
     if (!trimmed) continue;
 
     const parts = trimmed.split(",").map((s) => s.trim());
-    if (parts.length < 12) continue; // skip malformed lines
+    if (parts.length < 15) continue; // skip malformed lines
 
     const [
       timestamp,
@@ -78,7 +97,19 @@ async function handleSync(request, supabaseUrl, supabaseKey) {
       rms_vibration,
       avg_g_force,
       gps_valid_raw,
+      avg_x_raw,
+      avg_y_raw,
+      avg_z_raw,
     ] = parts;
+
+    const gps_valid = gps_valid_raw === "1" || gps_valid_raw === "true";
+    const avg_x = parseFloat(avg_x_raw);
+    const avg_y = parseFloat(avg_y_raw);
+    const avg_z = parseFloat(avg_z_raw);
+    const speedMph = parseFloat(speed);
+    const headingDeg = parseFloat(heading);
+
+    const decomposed = decomposeG(avg_x, avg_y, headingDeg, speedMph, gps_valid);
 
     records.push({
       device_id: deviceId,
@@ -86,14 +117,18 @@ async function handleSync(request, supabaseUrl, supabaseKey) {
       latitude: parseFloat(latitude),
       longitude: parseFloat(longitude),
       altitude: parseFloat(altitude),
-      speed: parseFloat(speed),
-      heading: parseFloat(heading),
+      speed: speedMph,
+      heading: headingDeg,
       satellites: parseInt(satellites, 10),
       max_g_force: parseFloat(max_g_force),
       max_lateral_g: parseFloat(max_lateral_g),
       rms_vibration: parseFloat(rms_vibration),
       avg_g_force: parseFloat(avg_g_force),
-      gps_valid: gps_valid_raw === "1" || gps_valid_raw === "true",
+      gps_valid,
+      avg_x,
+      avg_y,
+      avg_z,
+      ...decomposed,
     });
   }
 
