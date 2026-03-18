@@ -129,14 +129,55 @@ Update `config.h` with your Cloudflare Worker URLs before flashing:
 #define METRICS_ENDPOINT "https://your-worker.workers.dev/metrics"
 ```
 
+## Cloud Backend
+
+The Worker stores raw data in Cloudflare D1 (SQLite). A scheduled Worker handler syncs D1 → MotherDuck every 5 minutes for Grafana dashboards and leaderboard queries.
+
+### Deploy
+
+```bash
+cd src/worker
+
+# 1. Apply D1 schema and sync state migrations
+wrangler d1 migrations apply sector-prod-db
+
+# 2. Run migrations/001_motherduck_schema.sql once in the MotherDuck web UI
+#    app.motherduck.com → Query editor
+
+# 3. Set secrets
+wrangler secret put API_KEY                        # optional: protects ingest endpoints
+wrangler secret put MOTHERDUCK_CONNECTION_STRING   # Settings → Connections → Postgres endpoint
+
+# 4. Deploy
+wrangler deploy
+```
+
+Paste the deployed Worker URL into `config.h` as above.
+
+### Endpoints
+
+| Method | Path | Params | Body |
+|--------|------|--------|------|
+| POST | `/sync` | `device_id` | Newline-delimited CSV, 16 fields per line |
+| POST | `/metrics` | `device_id`, `date` (YYYY-MM-DD) | Single CSV line, 17 fields |
+
+### D1 → MotherDuck sync
+
+The scheduled handler runs every 5 minutes, reading rows from D1 where `id > last_synced_id` and inserting them into MotherDuck. Sync state is stored in a D1 `sync_state` table so each run resumes where the last left off. The sync is idempotent — re-running it never duplicates data.
+
+**Boot sync catch-up:** when a device reconnects after extended offline time it may dump a full day of data (~216,000 rows per car). The loop-until-caught-up logic keeps fetching and inserting in batches across consecutive 5-minute runs until D1 is drained. A 25-second elapsed time guard stops each run cleanly before the Worker CPU limit; no data is lost.
+
 ## Log Format
 
-Each line in a `.log` file is a CSV record:
+Each line in a `.log` file is a CSV record (16 fields):
 
 ```
-timestamp_ms, latitude, longitude, altitude_m, speed_mph, heading_deg,
-satellites, gps_valid, fix_type, peak_accel_g, peak_braking_g, peak_lateral_g
+timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
+satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
+gps_valid, avg_x, avg_y, avg_z
 ```
+
+`hdop` is the horizontal dilution of precision (`-1` if the GPS module did not report a valid value). `gps_valid` is `1` when a fix with ≥ 4 satellites is held, `0` otherwise.
 
 ## Boot Sequence
 

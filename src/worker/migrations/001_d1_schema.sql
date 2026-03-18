@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   speed           REAL,               -- mph
   heading         REAL,               -- degrees
   satellites      INTEGER,
+  hdop            REAL,               -- horizontal dilution of precision (-1 if unavailable)
   max_g_force     REAL,
   max_lateral_g   REAL,
   rms_vibration   REAL,

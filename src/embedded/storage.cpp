@@ -100,7 +100,7 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
 
     // Format plaintext CSV
     // CSV: timestamp, lat, lon, alt_m, speed_mph, heading_deg,
-    //      satellites, max_g, max_lat_g, rms_vib, avg_g, gps_valid,
+    //      satellites, hdop, max_g, max_lat_g, rms_vib, avg_g, gps_valid,
     //      avg_x, avg_y, avg_z
     char timestamp[32];
     snprintf(timestamp, sizeof(timestamp), "%04d-%02d-%02dT%02d:%02d:%02d.%02dZ",
@@ -109,11 +109,11 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
 
     char plaintext[256];
     int ptLen = snprintf(plaintext, sizeof(plaintext),
-                "%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.3f,%.3f,%.4f,%.3f,%d,%.4f,%.4f,%.4f",
+                "%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.1f,%.3f,%.3f,%.4f,%.3f,%d,%.4f,%.4f,%.4f",
                 timestamp,
                 gps.latitude, gps.longitude,
                 gps.altitude_m, gps.speed_mph, gps.heading_deg,
-                gps.satellites,
+                gps.satellites, gps.hdop,
                 accel.valid ? accel.max_g_force : 0.0f,
                 accel.valid ? accel.max_lateral_g : 0.0f,
                 accel.valid ? accel.rms_vibration : 0.0f,

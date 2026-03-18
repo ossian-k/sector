@@ -224,6 +224,28 @@ void test_configure_gps_10hz_ubx_bytes() {
     }
 }
 
+// ── Tests: HDOP ───────────────────────────────────────────────────────
+
+void test_hdop_populated_when_valid() {
+    _mock_location_valid   = true;
+    _mock_satellites_valid = true;
+    _mock_satellites_value = MIN_SATELLITES;
+    _mock_hdop_valid       = true;
+    _mock_hdop_value       = 1.2f;
+
+    GPSRecord r = {};
+    readGPS(r);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.2f, r.hdop);
+}
+
+void test_hdop_minus_one_when_invalid() {
+    _mock_hdop_valid = false;
+
+    GPSRecord r = {};
+    readGPS(r);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -1.0f, r.hdop);
+}
+
 // ── Tests: timestamp_ms ───────────────────────────────────────────────
 
 void test_timestamp_ms_from_millis() {
@@ -252,5 +274,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_time_zero_fill_when_invalid);
     RUN_TEST(test_configure_gps_10hz_ubx_bytes);
     RUN_TEST(test_timestamp_ms_from_millis);
+    RUN_TEST(test_hdop_populated_when_valid);
+    RUN_TEST(test_hdop_minus_one_when_invalid);
     return UNITY_END();
 }

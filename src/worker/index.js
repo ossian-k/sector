@@ -83,9 +83,9 @@ function decomposeG(avgX, avgY, headingDeg, speedMph, gpsValid) {
 // ---------------------------------------------------------------------------
 // POST /sync
 //
-// Body: newline-delimited CSV, exactly 15 fields per line:
+// Body: newline-delimited CSV, exactly 16 fields per line:
 //   timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
-//   satellites, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
+//   satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
 //   gps_valid, avg_x, avg_y, avg_z
 //
 // Query params: device_id (required)
@@ -117,7 +117,7 @@ async function handleSync(request, db) {
     if (!trimmed) continue;
 
     const parts = trimmed.split(",").map((s) => s.trim());
-    if (parts.length !== 15) {
+    if (parts.length !== 16) {
       skipped++;
       continue;
     }
@@ -130,6 +130,7 @@ async function handleSync(request, db) {
       speed,
       heading,
       satellites,
+      hdop,
       max_g_force,
       max_lateral_g,
       rms_vibration,
@@ -163,6 +164,7 @@ async function handleSync(request, db) {
       speed: speedMph,
       heading: headingDeg,
       satellites: parseInt(satellites, 10),
+      hdop: parseFloat(hdop),
       max_g_force: parseFloat(max_g_force),
       max_lateral_g: parseFloat(max_lateral_g),
       rms_vibration: parseFloat(rms_vibration),
@@ -185,9 +187,9 @@ async function handleSync(request, db) {
   const stmt = db.prepare(
     `INSERT OR IGNORE INTO gps_logs
        (device_id, timestamp, latitude, longitude, altitude, speed, heading,
-        satellites, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
+        satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
         gps_valid, avg_x, avg_y, avg_z, longitudinal_g, lateral_g, braking_g)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
   );
 
   // D1 db.batch() is limited to 500 statements per call — chunk accordingly.
@@ -201,7 +203,7 @@ async function handleSync(request, db) {
         chunk.map((r) =>
           stmt.bind(
             r.device_id, r.timestamp, r.latitude, r.longitude, r.altitude,
-            r.speed, r.heading, r.satellites, r.max_g_force, r.max_lateral_g,
+            r.speed, r.heading, r.satellites, r.hdop, r.max_g_force, r.max_lateral_g,
             r.rms_vibration, r.avg_g_force, r.gps_valid, r.avg_x, r.avg_y, r.avg_z,
             r.longitudinal_g, r.lateral_g, r.braking_g
           )

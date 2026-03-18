@@ -27,6 +27,10 @@ static float _mock_course_deg         = 0.0f;
 static bool _mock_satellites_valid    = false;
 static int  _mock_satellites_value    = 0;
 
+// HDOP
+static bool  _mock_hdop_valid         = false;
+static float _mock_hdop_value         = 0.0f;
+
 // Date
 static bool    _mock_date_valid       = false;
 static int     _mock_date_year        = 0;
@@ -53,6 +57,8 @@ inline void stub_reset() {
     _mock_course_deg        = 0.0f;
     _mock_satellites_valid  = false;
     _mock_satellites_value  = 0;
+    _mock_hdop_valid        = false;
+    _mock_hdop_value        = 0.0f;
     _mock_date_valid        = false;
     _mock_date_year         = 0;
     _mock_date_month        = 0;
@@ -94,6 +100,11 @@ public:
         bool isValid() const { return _mock_satellites_valid; }
         int  value()   const { return _mock_satellites_value; }
     } satellites;
+
+    struct HdopType {
+        bool  isValid() const { return _mock_hdop_valid; }
+        float value()   const { return _mock_hdop_value; }
+    } hdop;
 
     struct DateType {
         bool    isValid() const { return _mock_date_valid; }

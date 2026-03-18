@@ -41,6 +41,7 @@ void readGPS(GPSRecord &record) {
     }
 
     record.satellites = gps.satellites.isValid() ? gps.satellites.value() : 0;
+    record.hdop = gps.hdop.isValid() ? (float)gps.hdop.value() : -1.0f;
     record.gps_valid = (record.satellites >= MIN_SATELLITES) && gps.location.isValid();
 
     if (record.gps_valid) {

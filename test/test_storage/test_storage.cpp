@@ -164,21 +164,21 @@ void test_get_unsynced_metrics_files() {
 
 // ── Tests: writeRecord ────────────────────────────────────────────────
 
-// The CSV line must contain exactly 14 commas (15 fields).
+// The CSV line must contain exactly 15 commas (16 fields).
 void test_write_record_column_count() {
     GPSRecord gps = {};
     gps.year = 2026; gps.month = 3; gps.day = 18;
     gps.hour = 14;   gps.minute = 30; gps.second = 0; gps.centisecond = 0;
     gps.latitude = 51.5074; gps.longitude = -0.1278;
     gps.altitude_m = 10.0f; gps.speed_mph = 60.0f; gps.heading_deg = 90.0f;
-    gps.satellites = 8; gps.gps_valid = true;
+    gps.satellites = 8; gps.hdop = 1.2f; gps.gps_valid = true;
 
     AccelSummary accel = {1.0f, 0.5f, 0.1f, 1.0f, 0.1f, 0.05f, 1.0f, true};
 
     writeRecord("/test.log", gps, accel);
 
-    // 15 fields → 14 commas.
-    TEST_ASSERT_EQUAL(14, countChar(File::captured(), ','));
+    // 16 fields → 15 commas.
+    TEST_ASSERT_EQUAL(15, countChar(File::captured(), ','));
 }
 
 // sdBusy must be false before writeRecord and cleared to false after.

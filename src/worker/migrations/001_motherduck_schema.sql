@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   speed           FLOAT,             -- mph
   heading         FLOAT,             -- degrees
   satellites      INTEGER,
+  hdop            FLOAT,             -- horizontal dilution of precision (-1 if unavailable)
   max_g_force     FLOAT,
   max_lateral_g   FLOAT,
   rms_vibration   FLOAT,

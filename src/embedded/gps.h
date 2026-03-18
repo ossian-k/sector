@@ -10,6 +10,7 @@ struct GPSRecord {
     float speed_mph;        // converted from knots
     float heading_deg;
     int satellites;
+    float hdop;             // horizontal dilution of precision (-1 if unavailable)
     bool gps_valid;         // true if fix with >= MIN_SATELLITES
     uint8_t fix_type;       // 0=none, 2=2D, 3=3D
     unsigned long timestamp_ms;
