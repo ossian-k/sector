@@ -23,7 +23,7 @@ import sys
 
 CSV_HEADER = (
     "timestamp,latitude,longitude,altitude_m,speed_mph,heading_deg,"
-    "satellites,max_g,max_lateral_g,rms_vibration,avg_g,gps_valid,"
+    "satellites,hdop,max_g,max_lateral_g,rms_vibration,avg_g,gps_valid,"
     "avg_x,avg_y,avg_z"
 )
 
