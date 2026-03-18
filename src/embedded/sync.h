@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+// ── Boot sync ─────────────────────────────────────────────────────────
+
 // Connect to WiFi hotspot using stored credentials
 // Returns true if connected within timeout
 bool connectWiFi(const String &ssid, const String &password);
@@ -18,3 +20,22 @@ int syncLogFiles(const String &deviceId,
 // Upload .metrics files to server
 // Returns number of files successfully uploaded
 int syncMetricsFiles(const String &deviceId);
+
+// ── Background sync ───────────────────────────────────────────────────
+
+// Initialise background sync state machine with WiFi credentials.
+// Call once from setup() after the boot sync block.
+void initBackgroundSync(const String &deviceId, const String &ssid, const String &password);
+
+// Advance the background sync state machine by one step.
+// Must be called once per main loop iteration. Returns within 80ms.
+void syncTick();
+
+// Reset the NVS sync offset for a new day (call on day rollover).
+void resetSyncOffset(int year, uint8_t month, uint8_t day);
+
+// True when the state machine is in any state other than SYNC_IDLE
+extern bool backgroundSyncActive;
+
+// Running count of records successfully uploaded this session
+extern uint32_t recordsSyncedToday;

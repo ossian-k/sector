@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <Preferences.h>
+#include <WiFi.h>
 #include <time.h>
 
 #include "config.h"
@@ -193,8 +194,9 @@ void setup() {
             delay(1500);
         }
 
-        disconnectWiFi();
-        Serial.println("WiFi off");
+        // Leave radio initialised for background sync — only release the connection
+        WiFi.disconnect();
+        Serial.println("WiFi disconnected (radio active for background sync)");
     } else {
         Serial.println("WiFi: no hotspot found, skipping sync");
         if (displayAvailable) {
@@ -202,6 +204,9 @@ void setup() {
             delay(1500);
         }
     }
+
+    // Initialise background sync state machine (always, regardless of boot sync result)
+    initBackgroundSync(deviceId, wifiSSID, wifiPassword);
 
     // ── Step 9: Initialise GPS ───────────────────────────────────────
     if (!initGPS()) {
@@ -283,6 +288,9 @@ void loop() {
         // Never returns
     }
 
+    // ── Background sync (one state-machine step per tick) ────────────
+    syncTick();
+
     // ── Read GPS ─────────────────────────────────────────────────────
     GPSRecord gpsRecord;
     readGPS(gpsRecord);
@@ -307,6 +315,7 @@ void loop() {
             currentDay = gpsRecord.day;
             setMetricsDate(currentYear, currentMonth, currentDay);
             currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
+            resetSyncOffset(currentYear, currentMonth, currentDay);
         }
     }
 
@@ -341,7 +350,9 @@ void loop() {
                     countUnsyncedFiles(),
                     getSDFreeSpaceGB(),
                     gpsRecord.speed_mph,
-                    m.total_distance_miles
+                    m.total_distance_miles,
+                    backgroundSyncActive,
+                    recordsSyncedToday
                 );
             } else {
                 displayNoFix(gpsRecord.satellites);

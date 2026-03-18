@@ -21,9 +21,11 @@ bool initDisplay();
 void displayBootSplash();
 
 // State 1 — Main screen: satellites, REC, sync status, SD free space, speed, distance
+// bgSyncActive: true = show "SYNCING... Nk rec"; false = show "SYNC X done Y left"
 void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
                        int syncedCount, int pendingCount, float sdFreeGB,
-                       float speedMph, float distanceMiles);
+                       float speedMph, float distanceMiles,
+                       bool bgSyncActive, uint32_t recordsSynced);
 
 // State 2 — Boot sync screen: WiFi status, current file, progress
 void displayBootSync(const char *wifiStatus, const char *currentFile,

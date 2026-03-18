@@ -34,7 +34,8 @@ void displayBootSplash() {
 
 void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
                        int syncedCount, int pendingCount, float sdFreeGB,
-                       float speedMph, float distanceMiles) {
+                       float speedMph, float distanceMiles,
+                       bool bgSyncActive, uint32_t recordsSynced) {
     if (!displayOk) return;
     u8g2.clearBuffer();
 
@@ -64,7 +65,11 @@ void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
 
     // Row 3: Sync status
     char syncBuf[28];
-    snprintf(syncBuf, sizeof(syncBuf), "SYNC %d done %d left", syncedCount, pendingCount);
+    if (bgSyncActive) {
+        snprintf(syncBuf, sizeof(syncBuf), "SYNCING... %uk rec", (unsigned)(recordsSynced / 1000));
+    } else {
+        snprintf(syncBuf, sizeof(syncBuf), "SYNC %d done %d left", syncedCount, pendingCount);
+    }
     u8g2.drawStr(0, 44, syncBuf);
 
     // Row 4: SD free space, speed, distance

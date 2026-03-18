@@ -5,6 +5,8 @@
 
 static SPIClass spiSD(FSPI);
 
+volatile bool sdBusy = false;
+
 bool initSD() {
     spiSD.begin(SD_CLK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
     if (!SD.begin(SD_CS_PIN, spiSD)) {
@@ -33,8 +35,10 @@ String getMetricsPath(int year, uint8_t month, uint8_t day) {
 }
 
 bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel) {
+    sdBusy = true;
     File file = SD.open(logPath, FILE_APPEND);
     if (!file) {
+        sdBusy = false;
         return false;
     }
 
@@ -61,6 +65,7 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
                 accel.valid ? accel.avg_z : 0.0f);
 
     file.close();  // Close after every write
+    sdBusy = false;
     return true;
 }
 
