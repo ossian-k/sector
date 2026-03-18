@@ -1,16 +1,13 @@
 name = "sector"
 main = "index.js"
 compatibility_date = "2024-01-01"
+compatibility_flags = ["nodejs_compat"]  # required for pg (node-postgres)
 
-# Environment variables (non-secret)
-# Secrets (SUPABASE_URL, SUPABASE_KEY) should be set with:
-#   wrangler secret put SUPABASE_URL
-#   wrangler secret put SUPABASE_KEY
+[triggers]
+crons = ["*/5 * * * *"]  # D1 → MotherDuck sync runs every 5 minutes
 
-[vars]
-# Add any non-sensitive config here if needed
-
-# Optional: bind a KV namespace for caching / rate limiting in future
-# [[kv_namespaces]]
-# binding = "CACHE"
-# id = "your-kv-namespace-id"
+[[d1_databases]]
+binding = "DB"
+database_name = "sector-prod-db"
+database_id = "21542517-1215-460d-bf79-301ec800ebb9"
+migrations_dir = "migrations"

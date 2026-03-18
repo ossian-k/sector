@@ -1,0 +1,67 @@
+-- GPS Data Logger — MotherDuck schema
+--
+-- Run this ONCE manually in the MotherDuck web UI query editor.
+-- This file is NOT applied by the Worker or wrangler — it is a manual
+-- one-time setup step.
+--
+-- MotherDuck UI: https://app.motherduck.com → Query editor → paste and run.
+
+-- ============================================================
+-- gps_logs
+-- ============================================================
+CREATE TABLE IF NOT EXISTS gps_logs (
+  id              INTEGER PRIMARY KEY,
+  device_id       VARCHAR,
+  timestamp       TIMESTAMP,
+  latitude        DOUBLE,            -- coordinate precision requires DOUBLE
+  longitude       DOUBLE,
+  altitude        FLOAT,             -- metres
+  speed           FLOAT,             -- mph
+  heading         FLOAT,             -- degrees
+  satellites      INTEGER,
+  max_g_force     FLOAT,
+  max_lateral_g   FLOAT,
+  rms_vibration   FLOAT,
+  avg_g_force     FLOAT,
+  gps_valid       BOOLEAN,           -- stored as 0/1 in D1, cast on insert
+  avg_x           FLOAT,             -- average raw longitudinal axis G (device frame)
+  avg_y           FLOAT,             -- average raw lateral axis G (device frame)
+  avg_z           FLOAT,             -- average raw vertical axis G (device frame)
+  longitudinal_g  FLOAT,             -- GPS-heading-rotated longitudinal G
+  lateral_g       FLOAT,             -- GPS-heading-rotated lateral G
+  braking_g       FLOAT,             -- magnitude of longitudinal_g when negative, else 0
+  UNIQUE (device_id, timestamp)
+);
+
+CREATE INDEX IF NOT EXISTS idx_gps_device_time
+  ON gps_logs (device_id, timestamp);
+
+CREATE INDEX IF NOT EXISTS idx_gps_valid
+  ON gps_logs (device_id, gps_valid, timestamp);
+
+-- ============================================================
+-- trip_metrics
+-- ============================================================
+CREATE TABLE IF NOT EXISTS trip_metrics (
+  id                       INTEGER PRIMARY KEY,
+  device_id                VARCHAR,
+  date                     DATE,     -- stored as YYYY-MM-DD text in D1, cast on insert
+  total_distance           FLOAT,    -- miles
+  top_speed                FLOAT,    -- mph
+  zero_to_60               FLOAT,    -- seconds
+  zero_to_100              FLOAT,    -- seconds
+  quarter_mile             FLOAT,    -- seconds
+  quarter_trap             FLOAT,    -- mph
+  peak_accel_g             FLOAT,
+  peak_braking_g           FLOAT,
+  peak_lateral_g           FLOAT,
+  peak_jerk                FLOAT,    -- G/s
+  peak_throttle_aggression FLOAT,    -- mph/s
+  seconds_under_30         INTEGER,  -- speed band time (mph ranges)
+  seconds_30_to_60         INTEGER,
+  seconds_60_to_100        INTEGER,
+  seconds_over_100         INTEGER,
+  moving_seconds           INTEGER,
+  stationary_seconds       INTEGER,
+  UNIQUE (device_id, date)
+);
