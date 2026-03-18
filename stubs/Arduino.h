@@ -69,3 +69,90 @@ inline bool getLocalTime(struct tm* info, uint32_t /*ms*/ = 5000) {
     }
     return false;
 }
+
+// ── HardwareSerial stub ──────────────────────────────────────────────
+// Supports gps.cpp natively.  The RX buffer feeds bytes to gps.encode();
+// the TX capture buffer records write() calls for UBX command verification.
+
+#ifndef SERIAL_8N1
+#define SERIAL_8N1 0x800001c
+#endif
+
+static uint8_t _mock_serial_rx_buf[256] = {};
+static int     _mock_serial_rx_len      = 0;
+static int     _mock_serial_rx_pos      = 0;
+static uint8_t _mock_serial_tx_buf[256] = {};
+static int     _mock_serial_tx_len      = 0;
+
+class HardwareSerial {
+public:
+    explicit HardwareSerial(int /*uart_num*/) {}
+
+    void begin(unsigned long /*baud*/, uint32_t /*config*/ = 0,
+               int /*rx_pin*/ = -1, int /*tx_pin*/ = -1) {}
+
+    int available() const {
+        return _mock_serial_rx_len - _mock_serial_rx_pos;
+    }
+
+    int read() {
+        if (_mock_serial_rx_pos < _mock_serial_rx_len)
+            return (uint8_t)_mock_serial_rx_buf[_mock_serial_rx_pos++];
+        return -1;
+    }
+
+    size_t write(const uint8_t* buf, size_t len) {
+        for (size_t i = 0; i < len &&
+             _mock_serial_tx_len < (int)sizeof(_mock_serial_tx_buf); i++) {
+            _mock_serial_tx_buf[_mock_serial_tx_len++] = buf[i];
+        }
+        return len;
+    }
+
+    void flush() {}
+};
+
+// ── ESP32 attributes ──────────────────────────────────────────────────────────
+#ifndef IRAM_ATTR
+#define IRAM_ATTR
+#endif
+
+// ── GPIO constants ────────────────────────────────────────────────────────────
+#ifndef INPUT
+#define INPUT  0x01
+#endif
+#ifndef OUTPUT
+#define OUTPUT 0x03
+#endif
+#ifndef LOW
+#define LOW  0
+#endif
+#ifndef HIGH
+#define HIGH 1
+#endif
+#ifndef FALLING
+#define FALLING 2
+#endif
+
+// ── GPIO mock state ───────────────────────────────────────────────────────────
+static int  _mock_attach_interrupt_pin    = -1;
+static int  _mock_attach_interrupt_mode   = -1;
+static bool _mock_attach_interrupt_called = false;
+
+struct _MockDigitalWriteCall { int pin; int value; };
+static _MockDigitalWriteCall _mock_digital_writes = { -1, -1 };
+
+inline void pinMode(int /*pin*/, int /*mode*/) {}
+
+inline void digitalWrite(int pin, int value) {
+    _mock_digital_writes.pin   = pin;
+    _mock_digital_writes.value = value;
+}
+
+inline int digitalPinToInterrupt(int pin) { return pin; }
+
+inline void attachInterrupt(int pin, void (*/*isr*/)(), int mode) {
+    _mock_attach_interrupt_pin    = pin;
+    _mock_attach_interrupt_mode   = mode;
+    _mock_attach_interrupt_called = true;
+}

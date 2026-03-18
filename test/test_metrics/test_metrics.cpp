@@ -239,6 +239,90 @@ void test_peak_jerk_propagated_from_accel() {
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 100.0f, getCurrentMetrics().peak_jerk);
 }
 
+// ── Additional edge-case tests ────────────────────────────────────────────────
+
+// Once zero_to_60_sec is captured it must persist even if GPS becomes invalid.
+void test_zero60_survives_gps_going_invalid() {
+    _mock_millis_val = 0;
+    updateMetrics(makeGPS(0.0, 0.0, 0.5f, true), NO_ACCEL);   // stationary → run starts
+
+    _mock_millis_val = 2000;
+    updateMetrics(makeGPS(0.01, 0.0, 70.0f, true), NO_ACCEL); // zero-60 captured at 2 s
+
+    // GPS becomes invalid — updateMetrics returns early; captured value must be intact.
+    _mock_millis_val = 3000;
+    updateMetrics(makeGPS(0.01, 0.0, 70.0f, false), NO_ACCEL);
+
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.0f, getCurrentMetrics().zero_to_60_sec);
+}
+
+// zero_to_100_sec must remain 0 when speed only reaches 70 mph (below 100).
+void test_zero100_not_captured_below_100mph() {
+    _mock_millis_val = 0;
+    updateMetrics(makeGPS(0.0, 0.0, 0.5f), NO_ACCEL);   // starts run
+
+    _mock_millis_val = 2000;
+    updateMetrics(makeGPS(0.01, 0.0, 70.0f), NO_ACCEL); // 70 mph — not enough
+
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, getCurrentMetrics().zero_to_100_sec);
+}
+
+// Quarter-mile trap speed and time must be captured when distance crosses
+// QUARTER_MILE_METRES.  Starting at 51.5°N, 10 steps of 0.000365° north:
+//   dist per step ≈ 6 371 000 × 0.000365 × π/180 ≈ 40.58 m
+//   10 steps      ≈ 405.8 m  >  QUARTER_MILE_METRES (402.336 m)
+void test_quarter_mile_trap_speed_captured() {
+    _mock_millis_val = 0;
+    updateMetrics(makeGPS(51.5000, -0.1000, 0.5f), NO_ACCEL); // stationary → run starts
+
+    double lat = 51.5000;
+    for (int i = 1; i <= 10; i++) {
+        _mock_millis_val = (unsigned long)(i * 100);
+        lat += 0.000365;
+        updateMetrics(makeGPS(lat, -0.1000, 80.0f), NO_ACCEL);
+    }
+
+    const TripMetrics& m = getCurrentMetrics();
+    TEST_ASSERT_TRUE(m.quarter_mile_sec > 0.0f);
+    TEST_ASSERT_FLOAT_WITHIN(1.0f, 80.0f, m.quarter_trap_mph);
+}
+
+// top_speed_mph must equal the maximum value seen, not the last one.
+void test_top_speed_tracks_maximum_only() {
+    updateMetrics(makeGPS(0.000, 0.0,  50.0f), NO_ACCEL);
+    updateMetrics(makeGPS(0.001, 0.0,  80.0f), NO_ACCEL);
+    updateMetrics(makeGPS(0.002, 0.0, 120.0f), NO_ACCEL);
+    updateMetrics(makeGPS(0.003, 0.0,  90.0f), NO_ACCEL);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 120.0f, getCurrentMetrics().top_speed_mph);
+}
+
+// 10 records at (51.5°N, -0.1°) stepping 0.001° north → 9 segments.
+// Each segment ≈ 111.19 m; total ≈ 1000.7 m / 1609.344 ≈ 0.622 miles.
+void test_distance_accumulates_across_10_records() {
+    double lat = 51.5000;
+    for (int i = 0; i < 10; i++) {
+        updateMetrics(makeGPS(lat, -0.1000, 30.0f), NO_ACCEL);
+        lat += 0.001;
+    }
+    // 9 × 111.19 m / 1609.344 ≈ 0.622 miles
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.622f, getCurrentMetrics().total_distance_miles);
+}
+
+// Invalid records must not update prevLat/prevLon or add to distance.
+// The invalid record sits at 52.0000 N — a huge jump that would skew distance
+// if prevLat were updated.  The final valid record is only 0.001° from the
+// first, giving one segment ≈ 111.19 m / 1609.344 ≈ 0.069 miles.
+// (Steps > 500 m are filtered by the sanity check in metrics.cpp, so we keep
+// the valid step well under that limit.)
+void test_distance_invalid_records_do_not_contribute() {
+    updateMetrics(makeGPS(51.5000, -0.1000, 30.0f, true),  NO_ACCEL); // sets prevLat
+    updateMetrics(makeGPS(52.0000, -0.1000, 30.0f, false), NO_ACCEL); // invalid — ignored
+    updateMetrics(makeGPS(51.5010, -0.1000, 30.0f, true),  NO_ACCEL); // 0.001° step from 51.5000
+
+    // Only one segment: 51.5000 → 51.5010 ≈ 0.069 miles
+    TEST_ASSERT_FLOAT_WITHIN(0.005f, 0.069f, getCurrentMetrics().total_distance_miles);
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -259,5 +343,12 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_peak_throttle_aggression);
     RUN_TEST(test_peak_throttle_aggression_no_run);
     RUN_TEST(test_peak_jerk_propagated_from_accel);
+    // ── Edge-case additions ──────────────────────────────────────────
+    RUN_TEST(test_zero60_survives_gps_going_invalid);
+    RUN_TEST(test_zero100_not_captured_below_100mph);
+    RUN_TEST(test_quarter_mile_trap_speed_captured);
+    RUN_TEST(test_top_speed_tracks_maximum_only);
+    RUN_TEST(test_distance_accumulates_across_10_records);
+    RUN_TEST(test_distance_invalid_records_do_not_contribute);
     return UNITY_END();
 }
