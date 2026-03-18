@@ -70,35 +70,35 @@ Edit `platformio.local.ini` to use the real car names. **Never commit this file.
 
 #### 3. Fill in WiFi credentials
 
-Edit the relevant CSV file in `provisioning/` for each car:
-
-| Car | File |
-|-----|------|
-| `o` | `provisioning/nvs_o.csv` |
-| `an` | `provisioning/nvs_an.csv` |
-| `m` | `provisioning/nvs_m.csv` |
-| `r` | `provisioning/nvs_r.csv` |
-| `am` | `provisioning/nvs_am.csv` |
-
-Replace `CHANGE_ME` with the actual WiFi SSID and password:
+Edit the relevant `provisioning/nvs_<car>.csv` file for each car (filenames are personal and gitignored). Replace `CHANGE_ME` with the actual WiFi SSID and password:
 
 ```csv
 key,type,encoding,value
 sector,namespace,,
-device_id,data,string,o
+device_id,data,string,my-car
 wifi_ssid,data,string,MyPhoneHotspot
 wifi_pass,data,string,mysecretpassword
 ```
 
-#### 4. Generate NVS binaries
+#### 4. Install the NVS generation tool
 
-```bash
-python provisioning/generate_nvs.py
+The script uses `esp-idf-nvs-partition-gen`, which must be installed into PlatformIO's bundled Python environment (not system Python):
+
+```bat
+~\.platformio\penv\Scripts\pip install esp-idf-nvs-partition-gen
 ```
 
-This produces `provisioning/nvs_<car>.bin` for each car. Requires the ESP32 Arduino framework to be installed (`pio platform install espressif32`).
+#### 5. Generate NVS binaries
 
-#### 5. Flash firmware + NVS for a specific car
+Run the script using PlatformIO's Python:
+
+```bat
+~\.platformio\penv\Scripts\python provisioning/generate_nvs.py
+```
+
+This discovers all `nvs_*.csv` files automatically and produces a matching `nvs_<car>.bin` for each one.
+
+#### 6. Flash firmware + NVS for a specific car
 
 ```bash
 pio run -e o --target upload

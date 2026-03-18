@@ -2,7 +2,7 @@
 ### Technical Specification & Implementation Guide
 *ESP32-C3 + Cloud Architecture for Sports Car Road Trip Logging*
 
-**Version 2.4 | March 2026**
+**Version 2.6 | March 2026**
 
 ---
 
@@ -167,7 +167,7 @@ Default screen during active logging. All four rows are always visible.
 
 - **Row 1:** Satellite count in the largest font. Fix badge shows `3D`, `2D`, or `--` (no fix).
 - **Row 2:** Recording dot blinks on each SD write (appears solid at 10Hz). Elapsed time since logging started.
-- **Row 3:** Sync status showing count of `.log.synced` files (done) and `.log` files (left). "0 left" = fully synced.
+- **Row 3:** Sync status. While background sync is idle: "SYNC N done N left" (`.log.synced` count and pending `.log` count). While background sync is actively uploading: "SYNCING... Nk rec" (records synced so far today).
 - **Row 4:** SD card free space. Speed and trip distance shown dimmer as bonus info.
 
 **State 2 — Boot sync screen**
@@ -276,12 +276,17 @@ project/
 | `OLED_I2C_ADDR`      | 0x3C    | SSD1315 I2C address              |
 | `OLED_WIDTH`         | 128     | Display width pixels             |
 | `OLED_HEIGHT`        | 64      | Display height pixels            |
+| `BACKGROUND_SYNC_INTERVAL_S` | 60 | Seconds between hotspot scan attempts during main loop |
+| `BACKGROUND_SYNC_CONNECT_TIMEOUT_MS` | 12000 | WiFi connection timeout for background sync |
+| `BACKGROUND_SYNC_BATCH_SIZE` | 500 | Records per background sync batch |
+| `NVS_KEY_SYNC_DATE`  | `"sync_date"` | NVS key storing the date of the current sync progress |
+| `NVS_KEY_SYNC_OFFSET` | `"sync_offset"` | NVS key storing byte offset into today's log file |
 
 ### 3.3 Device Provisioning
 
 On first boot (or when no `device_id` is found in NVS), the firmware enters a serial provisioning mode via the USB-C serial console at 115200 baud. The user is prompted to enter:
 
-- `device_id` — a short unique identifier (e.g. `ossian-gt86`)
+- `device_id` — a short unique identifier (e.g. `car1-gt86`)
 - WiFi SSID — phone hotspot network name
 - WiFi password
 
@@ -293,19 +298,27 @@ Devices can be pre-provisioned before deployment using PlatformIO environments, 
 
 **Car environments**
 
-| Car | PlatformIO env | NVS CSV |
-|-----|---------------|---------|
-| o   | `env:o`       | `provisioning/nvs_o.csv` |
-| an  | `env:an`      | `provisioning/nvs_an.csv` |
-| m   | `env:m`       | `provisioning/nvs_m.csv` |
-| r   | `env:r`       | `provisioning/nvs_r.csv` |
-| am  | `env:am`      | `provisioning/nvs_am.csv` |
+One environment and one NVS CSV file is created per car. The names are personal and gitignored — the table below shows the pattern using generic examples:
+
+| Car     | PlatformIO env  | NVS CSV                       |
+|---------|-----------------|-------------------------------|
+| car1    | `env:car1`      | `provisioning/nvs_car1.csv`   |
+| car2    | `env:car2`      | `provisioning/nvs_car2.csv`   |
+| car3    | `env:car3`      | `provisioning/nvs_car3.csv`   |
+| ...     | ...             | ...                           |
 
 **Workflow**
 
 1. Fill in `wifi_ssid` and `wifi_pass` in the relevant `provisioning/nvs_<car>.csv` file (replacing `CHANGE_ME`).
-2. Generate NVS binaries: `python provisioning/generate_nvs.py`
-3. Flash firmware and NVS for a specific car: `pio run -e <car> --target upload`
+2. Install the NVS generation tool into PlatformIO's Python environment (one-time):
+   ```
+   ~\.platformio\penv\Scripts\pip install esp-idf-nvs-partition-gen
+   ```
+3. Generate NVS binaries using PlatformIO's Python (not system Python):
+   ```
+   ~\.platformio\penv\Scripts\python provisioning/generate_nvs.py
+   ```
+4. Flash firmware and NVS for a specific car: `pio run -e <car> --target upload`
 
 The firmware binary is **identical for all cars**. The `flash_nvs.py` extra_script automatically flashes the correct `provisioning/nvs_<car>.bin` to address `0x9000` (NVS partition, size `0x6000`) after the firmware upload completes.
 
@@ -317,25 +330,26 @@ First-boot serial provisioning (section 3.3) remains active as a fallback. If NV
 
 **PlatformIO environment files**
 
-Per-car environments (`[env:o]`, `[env:an]`, etc.) live in `platformio.local.ini`, which is gitignored to keep device names out of version control. The committed `platformio.local.ini.example` serves as a template — copy it to `platformio.local.ini` and replace the placeholder names with real car names before use.
+Per-car environments live in `platformio.local.ini`, which is gitignored to keep device names out of version control. The committed `platformio.local.ini.example` serves as a template — copy it to `platformio.local.ini` and replace the placeholder names with real car names before use.
 
 ### 3.4 Boot Sequence
 
-| Step | Action                                                                         | On Failure                            |
-|------|--------------------------------------------------------------------------------|---------------------------------------|
-| 1    | Check NVS for device_id, SSID, password. Enter serial provisioning if missing. | Block until configured                |
-| 2    | Initialise power monitor — attach FALLING interrupt on GPIO 3                  | Halt — 6 flash pattern                |
-| 3    | Initialise SD card — `SD.begin()`                                              | Halt — 1 flash pattern                |
-| 4    | Create `/logs` directory if missing                                            | Halt — 2 flash pattern                |
-| 5    | Initialise BMI160 over I2C, configure ±4G range, enable FIFO at 50Hz           | Halt — 5 flash pattern                |
-| 6    | Initialise SSD1315 OLED, show boot splash                                      | Log warning, continue without display |
-| 7    | Attempt WiFi connection to configured hotspot (10s timeout)                    | Skip sync, continue                   |
-| 8    | If connected: batch sync all unsynced `.log` files, then `WiFi.mode(WIFI_OFF)` | Log failure, continue                 |
-| 9    | Initialise NEO-M8N on UART0 at 9600 baud                                       | Halt — 3 flash pattern                |
-| 10   | Wait up to 5 minutes for valid fix (min 4 satellites)                          | Continue — log with `gps_valid=0`     |
-| 11   | If fix acquired: sync ESP32-C3 RTC from GPS UTC time                           | —                                     |
-| 12   | Configure NEO-M8N to 10Hz navigation rate via UBX command                      | —                                     |
-| 13   | Begin 10Hz main logging loop                                                   | —                                     |
+| Step | Action                                                                                                                                          | On Failure                            |
+|------|-------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------|
+| 1    | Check NVS for device_id, SSID, password. Enter serial provisioning if missing.                                                                  | Block until configured                |
+| 2    | Initialise power monitor — attach FALLING interrupt on GPIO 3                                                                                   | Halt — 6 flash pattern                |
+| 3    | Initialise SD card — `SD.begin()`                                                                                                               | Halt — 1 flash pattern                |
+| 4    | Create `/logs` directory if missing                                                                                                             | Halt — 2 flash pattern                |
+| 5    | Initialise BMI160 over I2C, configure ±4G range, enable FIFO at 50Hz                                                                           | Halt — 5 flash pattern                |
+| 6    | Initialise SSD1315 OLED, show boot splash                                                                                                       | Log warning, continue without display |
+| 7    | Attempt WiFi connection to configured hotspot (10s timeout)                                                                                     | Skip sync, continue                   |
+| 8    | If connected: batch sync all unsynced `.log` files and `.metrics` files, then call `WiFi.disconnect()` (radio remains active for background sync) | Log failure, continue                 |
+| 9    | Initialise background sync state machine with device credentials (always — regardless of whether boot sync succeeded)                           | —                                     |
+| 10   | Initialise NEO-M8N on UART0 at 9600 baud                                                                                                       | Halt — 3 flash pattern                |
+| 11   | Wait up to 5 minutes for valid fix (min 4 satellites)                                                                                          | Continue — log with `gps_valid=0`     |
+| 12   | If fix acquired: sync ESP32-C3 RTC from GPS UTC time                                                                                           | —                                     |
+| 13   | Configure NEO-M8N to 10Hz navigation rate via UBX command                                                                                      | —                                     |
+| 14   | Begin 10Hz main logging loop                                                                                                                   | —                                     |
 
 > **Note:** The BMI160's FIFO begins accumulating samples as soon as it is initialised in step 5. No separate timer setup is needed — the sensor runs autonomously at 50Hz.
 
@@ -346,9 +360,12 @@ loopCounter = 0
 
 loop():
   if (shutdownRequired) → saveMetrics() → executeShutdown()
-  if (isNewDay())       → saveMetrics() → resetDailyMetrics()
+
+  syncTick()        — advance background sync state machine one step (non-blocking)
 
   readGPS()         → GPSRecord
+  if (isNewDay())   → saveMetrics() → resetDailyMetrics() → updateLogPath()
+
   readBMI160FIFO()  → accumulate into AccelBuffer (~5 samples per read)
   updateMetrics(gps, accel)
 
@@ -367,7 +384,7 @@ loop():
   delay(100)
 ```
 
-> **Note:** GPS records are written at 10Hz (every 100ms). The BMI160 FIFO is read each iteration (~5 samples), accumulated across 10 iterations, then summarised once per second. The OLED updates once per second to avoid wasting I2C bandwidth. The supercapacitor provides ~3.2 seconds of worst-case hold-up, so even with the flag checked every 100ms, there is ample margin.
+> **Note:** GPS records are written at 10Hz (every 100ms). The BMI160 FIFO is read each iteration (~5 samples), accumulated across 10 iterations, then summarised once per second. The OLED updates once per second to avoid wasting I2C bandwidth. `syncTick()` executes one non-blocking state-machine step per tick — it never delays the loop. The supercapacitor provides ~3.2 seconds of worst-case hold-up, so even with the flag checked every 100ms, there is ample margin.
 
 ### 3.6 Power Loss Handling
 
@@ -437,17 +454,18 @@ The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the
 
 ## 5. Sync Architecture
 
-### 5.1 Sync Flow
+### 5.1 Boot Sync Flow
 
 ```
 Boot → Attempt hotspot (10s timeout)
-     → Walk /logs for .log files
+     → Walk /logs for .log files (historical unsynced files)
      → For each .log file:
          Upload in 500-record batches via chunked HTTP
          On HTTP 200:  rename .log → .log.synced
          On failure:   leave as .log, retry next boot
      → Upload unsynced .metrics files
-     → WiFi.mode(WIFI_OFF)
+     → WiFi.disconnect()    ← connection released; radio stays active
+     → Initialise background sync state machine
      → Continue boot
 ```
 
@@ -460,6 +478,38 @@ Records stream directly from SD card to WiFi socket in 500-record batches using 
 - Files only renamed to `.synced` after confirmed HTTP 200
 - No files are ever deleted from the SD card — storage capacity is not a concern at 8GB
 - Supabase upsert with ignore-duplicates on `(device_id, timestamp)` prevents duplicates on retry
+
+### 5.4 Background Sync
+
+While the main loop is running, a non-blocking state machine (`syncTick()`) advances one step per 100ms loop iteration. This allows the device to upload newly-written records to the cloud in near-real-time whenever the phone hotspot is in range, without interrupting logging.
+
+**State machine:**
+
+```
+IDLE ──(countdown expires)──► SCANNING
+                                  │ hotspot found
+                               CONNECTING
+                                  │ WL_CONNECTED
+                            READING_BATCH   ◄──────────────────────┐
+                                  │ batch read from SD              │
+                              UPLOADING                             │
+                                  │ HTTP POST                       │
+                             CONFIRMING                             │
+                                  │ HTTP 200                        │
+                        ADVANCING_OFFSET ──(more records)──────────┘
+                                  │ caught up
+                               IDLE (reset countdown)
+```
+
+Any state falls back to IDLE on WiFi loss or HTTP failure.
+
+**Scan interval:** When idle, the state machine waits `BACKGROUND_SYNC_INTERVAL_S` (60s) before scanning for the hotspot. If the hotspot is not found, it returns to idle immediately.
+
+**File tracking:** Background sync only tracks today's `.log` file via a byte offset. It does not walk historical files — those are handled by boot sync on next power-on.
+
+**Sync progress persistence:** The current sync date and byte offset are saved to NVS (`sync_date`, `sync_offset`) after each confirmed batch. On reboot the state machine resumes from the last confirmed offset. The offset resets to zero on day rollover.
+
+**Duplicate safety:** The server-side upsert on `UNIQUE(device_id, timestamp)` (§5.3) means that even if a batch is re-uploaded after a crash, no duplicate rows are inserted.
 
 ---
 
@@ -712,3 +762,5 @@ Also create the Cloudflare Worker JavaScript for `/sync` and `/metrics` endpoint
 | 2.2     | March 2026 | Added avg_x, avg_y, avg_z raw IMU axis columns to CSV log format and AccelSummary struct. Server-side coordinate frame decomposition (longitudinal_g, lateral_g, braking_g) added to Cloudflare Worker using GPS heading. New Supabase columns for raw and decomposed G values. Storage budget updated (5.6 MB/hr, ~1.3 GB/10 days). Axis orientation convention documented. |
 | 2.3     | March 2026 | Added NVS pre-provisioning via PlatformIO. One environment per car (o, an, m, r, am). Serial provisioning retained as fallback. |
 | 2.4     | March 2026 | Moved per-car PlatformIO environments to gitignored platformio.local.ini to keep device names out of version control. |
+| 2.5     | March 2026 | Added background sync state machine (§5.4). Device syncs today's log file continuously during the main loop via a non-blocking `syncTick()` call. Sync progress (byte offset) persisted to NVS; resumes after reboot. WiFi radio kept active after boot sync instead of calling `WiFi.mode(WIFI_OFF)`. Boot sequence updated to 14 steps (new step 9: initialise background sync). Main loop pseudocode updated. Display Row 3 updated to show live sync status. Added `BACKGROUND_SYNC_*` constants and NVS sync-progress keys to §3.2. Provisioning examples use generic car names (car1, car2, …) rather than personal identifiers. |
+| 2.6     | March 2026 | NVS binary generation updated to use `esp-idf-nvs-partition-gen` PyPI package instead of searching for a bundled `nvs_partition_gen.py`. Script must be run with PlatformIO's bundled Python (`~\.platformio\penv\Scripts\python`). One-time pip install into PlatformIO's environment required before first use. |
