@@ -3,6 +3,14 @@
 #include <SD.h>
 #include <SPI.h>
 
+#ifndef UNIT_TEST
+#include "mbedtls/gcm.h"
+#include "esp_random.h"
+static mbedtls_gcm_context gcmCtx;
+static uint8_t nonceSalt[GCM_NONCE_SALT_LEN];
+static uint32_t nonceCounter = 0;
+#endif
+
 static SPIClass spiSD(FSPI);
 
 volatile bool sdBusy = false;
@@ -34,6 +42,54 @@ String getMetricsPath(int year, uint8_t month, uint8_t day) {
     return String(buf);
 }
 
+#ifndef UNIT_TEST
+bool initEncryption(const String &aesKeyHex) {
+    if (aesKeyHex.length() != 32) return false;
+
+    uint8_t keyBytes[ENCRYPTION_KEY_LEN];
+    for (int i = 0; i < ENCRYPTION_KEY_LEN; i++) {
+        char hi = aesKeyHex[i * 2];
+        char lo = aesKeyHex[i * 2 + 1];
+        auto hexVal = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+            return -1;
+        };
+        int hv = hexVal(hi);
+        int lv = hexVal(lo);
+        if (hv < 0 || lv < 0) return false;
+        keyBytes[i] = (uint8_t)((hv << 4) | lv);
+    }
+
+    mbedtls_gcm_init(&gcmCtx);
+    int ret = mbedtls_gcm_setkey(&gcmCtx, MBEDTLS_CIPHER_ID_AES,
+                                  keyBytes, ENCRYPTION_KEY_LEN * 8);
+    if (ret != 0) return false;
+
+    esp_fill_random(nonceSalt, GCM_NONCE_SALT_LEN);
+    nonceCounter = 0;
+    return true;
+}
+
+static void buildNonce(uint8_t nonce[GCM_NONCE_LEN]) {
+    time_t now = time(nullptr);
+    nonce[0] = (now >> 24) & 0xFF;
+    nonce[1] = (now >> 16) & 0xFF;
+    nonce[2] = (now >>  8) & 0xFF;
+    nonce[3] = (now      ) & 0xFF;
+    memcpy(&nonce[4], nonceSalt, GCM_NONCE_SALT_LEN);
+    // XOR last byte with counter low byte to disambiguate within same second
+    nonce[11] ^= (nonceCounter & 0xFF);
+    nonceCounter++;
+}
+#else
+bool initEncryption(const String &aesKeyHex) {
+    (void)aesKeyHex;
+    return true;
+}
+#endif
+
 bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel) {
     sdBusy = true;
     File file = SD.open(logPath, FILE_APPEND);
@@ -42,6 +98,7 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
         return false;
     }
 
+    // Format plaintext CSV
     // CSV: timestamp, lat, lon, alt_m, speed_mph, heading_deg,
     //      satellites, max_g, max_lat_g, rms_vib, avg_g, gps_valid,
     //      avg_x, avg_y, avg_z
@@ -50,7 +107,9 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
              gps.year, gps.month, gps.day,
              gps.hour, gps.minute, gps.second, gps.centisecond);
 
-    file.printf("%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.3f,%.3f,%.4f,%.3f,%d,%.4f,%.4f,%.4f\n",
+    char plaintext[256];
+    int ptLen = snprintf(plaintext, sizeof(plaintext),
+                "%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.3f,%.3f,%.4f,%.3f,%d,%.4f,%.4f,%.4f",
                 timestamp,
                 gps.latitude, gps.longitude,
                 gps.altitude_m, gps.speed_mph, gps.heading_deg,
@@ -64,10 +123,104 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
                 accel.valid ? accel.avg_y : 0.0f,
                 accel.valid ? accel.avg_z : 0.0f);
 
-    file.close();  // Close after every write
+#ifdef UNIT_TEST
+    // Native test build: write raw CSV so existing tests remain valid
+    file.printf("%s\n", plaintext);
+#else
+    // Device build: encrypt with AES-128-GCM
+    uint8_t nonce[GCM_NONCE_LEN];
+    buildNonce(nonce);
+
+    // Build length-prefixed plaintext: [uint16_le csvLen][CSV bytes]
+    uint8_t ptWithLen[2 + 256];
+    ptWithLen[0] = (uint8_t)(ptLen & 0xFF);
+    ptWithLen[1] = (uint8_t)((ptLen >> 8) & 0xFF);
+    memcpy(&ptWithLen[2], plaintext, ptLen);
+    size_t totalPtLen = 2 + (size_t)ptLen;
+
+    uint8_t ciphertext[2 + 256];
+    uint8_t tag[GCM_TAG_LEN];
+
+    mbedtls_gcm_crypt_and_tag(
+        &gcmCtx,
+        MBEDTLS_GCM_ENCRYPT,
+        totalPtLen,
+        nonce, GCM_NONCE_LEN,
+        nullptr, 0,
+        ptWithLen,
+        ciphertext,
+        GCM_TAG_LEN, tag
+    );
+
+    // On-disk layout:
+    // [2 bytes: total_ct_len LE][12 bytes: nonce][total_ct_len bytes: ciphertext][16 bytes: tag]
+    uint8_t ctLenBuf[2];
+    ctLenBuf[0] = (uint8_t)(totalPtLen & 0xFF);
+    ctLenBuf[1] = (uint8_t)((totalPtLen >> 8) & 0xFF);
+
+    file.write(ctLenBuf, 2);
+    file.write(nonce, GCM_NONCE_LEN);
+    file.write(ciphertext, totalPtLen);
+    file.write(tag, GCM_TAG_LEN);
+#endif
+
+    file.close();
     sdBusy = false;
     return true;
 }
+
+#ifdef UNIT_TEST
+int readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen) {
+    // Native test build: read raw CSV line (no encryption)
+    String line = file.readStringUntil('\n');
+    if (line.length() == 0) return -1;
+    size_t len = line.length();
+    if (len >= outBufLen) len = outBufLen - 1;
+    memcpy(outBuf, line.c_str(), len);
+    outBuf[len] = '\0';
+    return (int)len;
+}
+#else
+int readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen) {
+    // On-disk layout:
+    // [2 bytes: total_ct_len LE][12 bytes: nonce][total_ct_len bytes: ciphertext][16 bytes: tag]
+
+    uint8_t ctLenBuf[2];
+    if (file.read(ctLenBuf, 2) != 2) return -1;  // EOF
+    uint16_t ctLen = (uint16_t)ctLenBuf[0] | ((uint16_t)ctLenBuf[1] << 8);
+
+    uint8_t nonce[GCM_NONCE_LEN];
+    if (file.read(nonce, GCM_NONCE_LEN) != GCM_NONCE_LEN) return -1;
+
+    // ctLen is at most 2 + 255 = 257 bytes
+    if (ctLen > 2 + 255) return -1;
+    uint8_t ciphertext[2 + 255];
+    if (file.read(ciphertext, ctLen) != (int)ctLen) return -1;
+
+    uint8_t tag[GCM_TAG_LEN];
+    if (file.read(tag, GCM_TAG_LEN) != GCM_TAG_LEN) return -1;
+
+    uint8_t decrypted[2 + 255];
+    if (mbedtls_gcm_auth_decrypt(
+            &gcmCtx,
+            ctLen,
+            nonce, GCM_NONCE_LEN,
+            nullptr, 0,
+            tag, GCM_TAG_LEN,
+            ciphertext, decrypted) != 0) {
+        Serial.println("GCM auth failed — record skipped");
+        return -1;
+    }
+
+    // First 2 bytes are the little-endian CSV length
+    uint16_t csvLen = (uint16_t)decrypted[0] | ((uint16_t)decrypted[1] << 8);
+    if (csvLen >= outBufLen || csvLen + 2 > ctLen) return -1;
+
+    memcpy(outBuf, &decrypted[2], csvLen);
+    outBuf[csvLen] = '\0';
+    return (int)csvLen;
+}
+#endif
 
 float getSDFreeSpaceGB() {
     uint64_t totalBytes = SD.totalBytes();

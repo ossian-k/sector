@@ -18,6 +18,7 @@ static Preferences preferences;
 static String deviceId;
 static String wifiSSID;
 static String wifiPassword;
+static String aesKeyHex;
 
 static bool gpsFixAcquired = false;
 static bool displayAvailable = false;
@@ -130,12 +131,24 @@ void setup() {
     deviceId = preferences.getString(NVS_KEY_DEVICE_ID, "");
     wifiSSID = preferences.getString(NVS_KEY_WIFI_SSID, "");
     wifiPassword = preferences.getString(NVS_KEY_WIFI_PASS, "");
+    aesKeyHex = preferences.getString(NVS_KEY_AES_KEY, "");
     preferences.end();
 
     if (deviceId.length() == 0 || wifiSSID.length() == 0 || wifiPassword.length() == 0) {
         runProvisioning();
     }
     Serial.printf("Device: %s\n", deviceId.c_str());
+
+    // ── Step 1b: Initialise AES-128-GCM encryption ───────────────────
+    if (aesKeyHex.length() == 0) {
+        if (displayAvailable) displayError("NO AES KEY");
+        bootError("NO AES KEY", 7);
+    }
+    if (!initEncryption(aesKeyHex)) {
+        if (displayAvailable) displayError("ENCRYPT FAIL");
+        bootError("ENCRYPT FAIL", 7);
+    }
+    Serial.println("AES-128-GCM encryption OK");
 
     // ── Step 2: Initialise power monitor ─────────────────────────────
     if (!initPower()) {

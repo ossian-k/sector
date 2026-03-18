@@ -42,6 +42,16 @@ int     getUnsyncedFiles(String*, int)         { return 0; }
 bool    markFileSynced(const String&)          { return true; }
 int     getUnsyncedMetricsFiles(String*, int)  { return 0; }
 bool    writeRecord(const String&, const GPSRecord&, const AccelSummary&) { return true; }
+bool    initEncryption(const String&)                                    { return true; }
+int     readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen) {
+    String line = file.readStringUntil('\n');
+    if (line.length() == 0) return -1;
+    size_t len = line.length();
+    if (len >= outBufLen) len = outBufLen - 1;
+    memcpy(outBuf, line.c_str(), len);
+    outBuf[len] = '\0';
+    return (int)len;
+}
 
 // ── Unit under test ───────────────────────────────────────────────────
 #include "sync.cpp"

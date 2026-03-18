@@ -67,6 +67,22 @@
 #define NVS_KEY_SYNC_DATE   "sync_date"
 #define NVS_KEY_SYNC_OFFSET "sync_offset"
 
+// ── Encryption ───────────────────────────────────────────────────────
+#define NVS_KEY_AES_KEY       "aes_key"   // 32-char hex string in NVS
+#define ENCRYPTION_KEY_LEN    16          // AES-128 = 16 bytes
+#define GCM_NONCE_LEN         12
+#define GCM_TAG_LEN           16
+#define GCM_NONCE_SALT_LEN    8           // random bytes held in RAM per boot
+
+// ── LED Status Codes ─────────────────────────────────────────────────
+// 1 flash  + 1s pause, repeat  →  ERROR: SD card failed
+// 2 flashes + 1s pause, repeat  →  ERROR: mkdir failed
+// 3 flashes + 1s pause, repeat  →  ERROR: GPS UART failed
+// 4 flashes + 1s pause, repeat  →  ERROR: GPS fix timeout
+// 5 flashes + 1s pause, repeat  →  ERROR: IMU failed
+// 6 flashes + 1s pause, repeat  →  ERROR: power monitor failed
+// 7 flashes + 1s pause, repeat  →  ERROR: AES key missing or invalid
+
 // ── Performance Metrics ─────────────────────────────────────────────
 #define QUARTER_MILE_METRES 402.336 // 1/4 mile in metres
 #define SPEED_DROP_RESET_MPH 10.0   // Speed drop that resets acceleration run

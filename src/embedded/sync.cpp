@@ -37,11 +37,12 @@ static bool uploadLogFile(const String &filePath, const String &deviceId) {
     bool success = true;
 
     while (file.available()) {
-        String line = file.readStringUntil('\n');
-        if (line.length() == 0) continue;
+        char decrypted[256];
+        int len = readAndDecryptRecord(file, decrypted, sizeof(decrypted));
+        if (len < 0) break;
 
         if (batch.length() > 0) batch += "\n";
-        batch += line;
+        batch += String(decrypted);
         recordCount++;
 
         if (recordCount % YIELD_EVERY_RECORDS == 0) {
@@ -345,10 +346,11 @@ void syncTick() {
             int count = 0;
 
             while (file.available() && count < BACKGROUND_SYNC_BATCH_SIZE) {
-                String line = file.readStringUntil('\n');
-                if (line.length() == 0) continue;
+                char decrypted[256];
+                int len = readAndDecryptRecord(file, decrypted, sizeof(decrypted));
+                if (len < 0) break;
                 if (batchBuffer->length() > 0) *batchBuffer += "\n";
-                *batchBuffer += line;
+                *batchBuffer += String(decrypted);
                 count++;
             }
 
