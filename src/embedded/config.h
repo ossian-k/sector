@@ -40,6 +40,11 @@
 #define YIELD_EVERY_RECORDS 100     // yield() interval during upload
 #define WIFI_CONNECT_TIMEOUT_MS 10000 // 10s WiFi connection timeout
 
+// ── Background Sync Configuration ───────────────────────────────────
+#define BACKGROUND_SYNC_INTERVAL_S          60    // Seconds between hotspot scan attempts
+#define BACKGROUND_SYNC_CONNECT_TIMEOUT_MS  12000 // WiFi connection timeout
+#define BACKGROUND_SYNC_BATCH_SIZE          500   // Records per background batch
+
 // ── Timing ──────────────────────────────────────────────────────────
 #define LOOP_INTERVAL_MS    100     // 10Hz main loop
 #define DISPLAY_UPDATE_INTERVAL 10  // Update display every 10th iteration (1Hz)
@@ -59,6 +64,8 @@
 #define NVS_KEY_DEVICE_ID   "device_id"
 #define NVS_KEY_WIFI_SSID   "wifi_ssid"
 #define NVS_KEY_WIFI_PASS   "wifi_pass"
+#define NVS_KEY_SYNC_DATE   "sync_date"
+#define NVS_KEY_SYNC_OFFSET "sync_offset"
 
 // ── Performance Metrics ─────────────────────────────────────────────
 #define QUARTER_MILE_METRES 402.336 // 1/4 mile in metres

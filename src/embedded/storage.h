@@ -4,6 +4,11 @@
 #include "gps.h"
 #include "accel.h"
 
+// SD mutex — set true immediately before SD.open() in the write path,
+// false immediately after file.close(). Background sync checks this
+// before touching the SD card and skips its iteration if true.
+extern volatile bool sdBusy;
+
 // Initialise SD card via SPI
 // Returns false on failure
 bool initSD();

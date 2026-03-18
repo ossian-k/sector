@@ -4,6 +4,10 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <SD.h>
+#include <Preferences.h>
+#include <time.h>
+
+// ── Boot sync helpers ─────────────────────────────────────────────────
 
 bool connectWiFi(const String &ssid, const String &password) {
     WiFi.mode(WIFI_STA);
@@ -153,4 +157,273 @@ int syncMetricsFiles(const String &deviceId) {
     }
 
     return synced;
+}
+
+// ── Background sync state machine ────────────────────────────────────
+
+enum SyncState {
+    SYNC_IDLE,
+    SYNC_SCANNING,
+    SYNC_CONNECTING,
+    SYNC_READING_BATCH,
+    SYNC_UPLOADING,
+    SYNC_CONFIRMING,
+    SYNC_ADVANCING_OFFSET,
+    SYNC_DISCONNECTING
+};
+
+static SyncState syncState = SYNC_IDLE;
+static bool stateEntryFlag = true;
+static int idleCountdownMs = 0;
+static unsigned long connectStartMs = 0;
+
+// Batch state
+static String *batchBuffer = nullptr;
+static uint32_t batchByteCount = 0;
+static int batchRecordCount = 0;
+static int bgHttpCode = 0;
+
+// Credentials
+static String bgDeviceId;
+static String bgSSID;
+static String bgPassword;
+
+// NVS sync progress
+static uint32_t syncOffset = 0;
+static String syncDate = "";
+
+// Public state
+bool backgroundSyncActive = false;
+uint32_t recordsSyncedToday = 0;
+
+static void transitionTo(SyncState newState) {
+    syncState = newState;
+    stateEntryFlag = true;
+    backgroundSyncActive = (newState != SYNC_IDLE);
+}
+
+static void resetToIdle() {
+    idleCountdownMs = BACKGROUND_SYNC_INTERVAL_S * 1000;
+    if (batchBuffer != nullptr) {
+        delete batchBuffer;
+        batchBuffer = nullptr;
+    }
+    transitionTo(SYNC_IDLE);
+}
+
+void initBackgroundSync(const String &deviceId, const String &ssid, const String &password) {
+    bgDeviceId = deviceId;
+    bgSSID = ssid;
+    bgPassword = password;
+
+    // Load NVS sync progress
+    Preferences prefs;
+    prefs.begin(NVS_NAMESPACE, true);
+    syncDate = prefs.getString(NVS_KEY_SYNC_DATE, "");
+    syncOffset = prefs.getUInt(NVS_KEY_SYNC_OFFSET, 0);
+    prefs.end();
+
+    // Reset offset if sync_date doesn't match today
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 0)) {
+        char buf[11];
+        snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+                 timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
+        String todayStr = String(buf);
+        if (syncDate != todayStr) {
+            syncDate = todayStr;
+            syncOffset = 0;
+            Preferences prefsW;
+            prefsW.begin(NVS_NAMESPACE, false);
+            prefsW.putString(NVS_KEY_SYNC_DATE, syncDate);
+            prefsW.putUInt(NVS_KEY_SYNC_OFFSET, 0);
+            prefsW.end();
+        }
+    }
+
+    recordsSyncedToday = 0;
+    resetToIdle();
+}
+
+void resetSyncOffset(int year, uint8_t month, uint8_t day) {
+    char buf[11];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
+    syncDate = String(buf);
+    syncOffset = 0;
+    recordsSyncedToday = 0;
+
+    Preferences prefs;
+    prefs.begin(NVS_NAMESPACE, false);
+    prefs.putString(NVS_KEY_SYNC_DATE, syncDate);
+    prefs.putUInt(NVS_KEY_SYNC_OFFSET, 0);
+    prefs.end();
+}
+
+void syncTick() {
+    switch (syncState) {
+
+        case SYNC_IDLE: {
+            if (idleCountdownMs > 0) {
+                idleCountdownMs -= LOOP_INTERVAL_MS;
+            }
+            if (idleCountdownMs <= 0) {
+                transitionTo(SYNC_SCANNING);
+            }
+            return;
+        }
+
+        case SYNC_SCANNING: {
+            if (stateEntryFlag) {
+                stateEntryFlag = false;
+                WiFi.scanNetworks(/*async=*/true, /*show_hidden=*/false);
+                return;
+            }
+            int scanResult = WiFi.scanComplete();
+            if (scanResult == WIFI_SCAN_RUNNING) {
+                return;
+            }
+            bool found = false;
+            if (scanResult > 0) {
+                for (int i = 0; i < scanResult; i++) {
+                    if (WiFi.SSID(i) == bgSSID) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            WiFi.scanDelete();
+            if (found) {
+                transitionTo(SYNC_CONNECTING);
+            } else {
+                resetToIdle();
+            }
+            return;
+        }
+
+        case SYNC_CONNECTING: {
+            if (stateEntryFlag) {
+                stateEntryFlag = false;
+                WiFi.begin(bgSSID.c_str(), bgPassword.c_str());
+                connectStartMs = millis();
+                return;
+            }
+            if (WiFi.status() == WL_CONNECTED) {
+                transitionTo(SYNC_READING_BATCH);
+                return;
+            }
+            if (millis() - connectStartMs > BACKGROUND_SYNC_CONNECT_TIMEOUT_MS) {
+                WiFi.disconnect();
+                resetToIdle();
+            }
+            return;
+        }
+
+        case SYNC_READING_BATCH: {
+            if (sdBusy) return;  // Retry next tick
+
+            // Derive path from the tracked sync date
+            String logPath = String(LOG_DIR) + "/" + syncDate + LOG_EXTENSION;
+
+            File file = SD.open(logPath, FILE_READ);
+            if (!file) {
+                // File doesn't exist yet — nothing to sync
+                WiFi.disconnect();
+                resetToIdle();
+                return;
+            }
+
+            file.seek(syncOffset);
+
+            if (batchBuffer != nullptr) {
+                delete batchBuffer;
+                batchBuffer = nullptr;
+            }
+            batchBuffer = new String();
+            batchBuffer->reserve(BACKGROUND_SYNC_BATCH_SIZE * 140);
+
+            uint32_t startPos = file.position();
+            int count = 0;
+
+            while (file.available() && count < BACKGROUND_SYNC_BATCH_SIZE) {
+                String line = file.readStringUntil('\n');
+                if (line.length() == 0) continue;
+                if (batchBuffer->length() > 0) *batchBuffer += "\n";
+                *batchBuffer += line;
+                count++;
+            }
+
+            batchByteCount = file.position() - startPos;
+            batchRecordCount = count;
+            file.close();
+
+            if (count == 0) {
+                // Fully caught up
+                delete batchBuffer;
+                batchBuffer = nullptr;
+                WiFi.disconnect();
+                resetToIdle();
+                return;
+            }
+
+            transitionTo(SYNC_UPLOADING);
+            return;
+        }
+
+        case SYNC_UPLOADING: {
+            if (WiFi.status() != WL_CONNECTED) {
+                if (batchBuffer != nullptr) {
+                    delete batchBuffer;
+                    batchBuffer = nullptr;
+                }
+                resetToIdle();
+                return;
+            }
+
+            HTTPClient http;
+            http.begin(SYNC_ENDPOINT);
+            http.addHeader("Content-Type", "text/csv");
+            http.addHeader("X-Device-ID", bgDeviceId);
+            http.setTimeout(30000);
+
+            bgHttpCode = http.POST(*batchBuffer);
+            http.end();
+
+            transitionTo(SYNC_CONFIRMING);
+            return;
+        }
+
+        case SYNC_CONFIRMING: {
+            if (batchBuffer != nullptr) {
+                delete batchBuffer;
+                batchBuffer = nullptr;
+            }
+            if (bgHttpCode == 200) {
+                transitionTo(SYNC_ADVANCING_OFFSET);
+            } else {
+                WiFi.disconnect();
+                resetToIdle();
+            }
+            return;
+        }
+
+        case SYNC_ADVANCING_OFFSET: {
+            syncOffset += batchByteCount;
+            recordsSyncedToday += (uint32_t)batchRecordCount;
+
+            Preferences prefs;
+            prefs.begin(NVS_NAMESPACE, false);
+            prefs.putUInt(NVS_KEY_SYNC_OFFSET, syncOffset);
+            prefs.end();
+
+            // Immediately attempt the next batch without disconnecting
+            transitionTo(SYNC_READING_BATCH);
+            return;
+        }
+
+        case SYNC_DISCONNECTING: {
+            WiFi.disconnect();
+            resetToIdle();
+            return;
+        }
+    }
 }
