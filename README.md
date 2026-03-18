@@ -7,8 +7,9 @@ A vehicle data logger built on the ESP32-C3 Super Mini. Records GPS position and
 - **10 Hz GPS logging** via u-blox NEO-M8N (latitude, longitude, altitude, speed, heading, fix quality)
 - **50 Hz IMU sampling** via BMI160 (peak G, braking G, lateral G)
 - **Performance metrics** tracked per day: 0–60, 0–100, quarter-mile trap speed, top speed, distance, speed band histograms
-- **SD card storage** — CSV logs named `YYYY-MM-DD.log`, daily metrics in `YYYY-MM-DD.metrics`
-- **Auto-sync on boot** — connects to a configured WiFi hotspot, batch-uploads unsynced files to a Cloudflare Worker, then disconnects
+- **SD card storage** — AES-128-GCM encrypted CSV logs named `YYYY-MM-DD.log`, daily metrics in `YYYY-MM-DD.metrics`
+- **Auto-sync on boot** — connects to a configured WiFi hotspot, batch-uploads unsynced files to a Cloudflare Worker, then keeps the radio active for background sync during the main loop
+- **Background sync** — non-blocking state machine continuously uploads today's log to the cloud whenever the hotspot is in range, without interrupting logging
 - **128×64 OLED display** showing fix status, speed, distance, satellite count, and sync state
 - **Power-loss safe** — interrupt-driven shutdown saves metrics before power is cut
 - **First-boot provisioning** via Serial — set device ID, WiFi SSID, and password (stored in NVS)
@@ -68,9 +69,9 @@ cp platformio.local.ini.example platformio.local.ini
 
 Edit `platformio.local.ini` to use the real car names. **Never commit this file.**
 
-#### 3. Fill in WiFi credentials
+#### 2. Fill in WiFi credentials and AES key
 
-Edit the relevant `provisioning/nvs_<car>.csv` file for each car (filenames are personal and gitignored). Replace `CHANGE_ME` with the actual WiFi SSID and password:
+Edit the relevant `provisioning/nvs_<car>.csv` file for each car (filenames are personal and gitignored). Replace `CHANGE_ME` with the actual WiFi SSID, password, and a 32-character hex AES key:
 
 ```csv
 key,type,encoding,value
@@ -78,9 +79,10 @@ sector,namespace,,
 device_id,data,string,my-car
 wifi_ssid,data,string,MyPhoneHotspot
 wifi_pass,data,string,mysecretpassword
+aes_key,data,string,0123456789abcdef0123456789abcdef
 ```
 
-#### 4. Install the NVS generation tool
+#### 3. Install the NVS generation tool
 
 The script uses `esp-idf-nvs-partition-gen`, which must be installed into PlatformIO's bundled Python environment (not system Python):
 
@@ -88,7 +90,7 @@ The script uses `esp-idf-nvs-partition-gen`, which must be installed into Platfo
 ~\.platformio\penv\Scripts\pip install esp-idf-nvs-partition-gen
 ```
 
-#### 5. Generate NVS binaries
+#### 4. Generate NVS binaries
 
 Run the script using PlatformIO's Python:
 
@@ -98,7 +100,7 @@ Run the script using PlatformIO's Python:
 
 This discovers all `nvs_*.csv` files automatically and produces a matching `nvs_<car>.bin` for each one.
 
-#### 6. Flash firmware + NVS for a specific car
+#### 5. Flash firmware + NVS for a specific car
 
 ```bash
 pio run -e o --target upload
@@ -186,11 +188,12 @@ gps_valid, avg_x, avg_y, avg_z
 3. Init SD card and `/logs` directory
 4. Init BMI160 over I2C
 5. Init OLED display
-6. Connect to WiFi → sync unsynced logs and metrics → disconnect
-7. Init GPS and wait for fix (5 min timeout)
-8. Sync RTC from GPS UTC time
-9. Configure GPS for 10 Hz
-10. Begin logging loop at 10 Hz
+6. Connect to WiFi → sync unsynced logs and metrics → release connection (radio stays active)
+7. Init background sync state machine
+8. Init GPS and wait for fix (5 min timeout)
+9. Sync RTC from GPS UTC time
+10. Configure GPS for 10 Hz
+11. Begin logging loop at 10 Hz
 
 ## Dependencies
 

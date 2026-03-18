@@ -309,7 +309,7 @@ One environment and one NVS CSV file is created per car. The names are personal 
 
 **Workflow**
 
-1. Fill in `wifi_ssid` and `wifi_pass` in the relevant `provisioning/nvs_<car>.csv` file (replacing `CHANGE_ME`).
+1. Fill in `wifi_ssid`, `wifi_pass`, and `aes_key` (32 hex chars) in the relevant `provisioning/nvs_<car>.csv` file (replacing `CHANGE_ME`).
 2. Install the NVS generation tool into PlatformIO's Python environment (one-time):
    ```
    ~\.platformio\penv\Scripts\pip install esp-idf-nvs-partition-gen
@@ -479,7 +479,7 @@ Records stream directly from SD card to WiFi socket in 500-record batches using 
 
 - Files only renamed to `.synced` after confirmed HTTP 200
 - No files are ever deleted from the SD card — storage capacity is not a concern at 8GB
-- Supabase upsert with ignore-duplicates on `(device_id, timestamp)` prevents duplicates on retry
+- D1 `INSERT OR IGNORE` on `(device_id, timestamp)` prevents duplicates on retry
 
 ### 5.4 Background Sync
 
@@ -686,7 +686,7 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | No RTC before GPS fix                | RTC synced from GPS UTC on first valid fix. Pre-fix records may have incorrect date.                        |
 | SD card missing on boot              | Explicit `SD.begin()` check. Halt with 1-flash error pattern.                                               |
 | /logs missing on first boot          | `SD.mkdir('/logs')` called in `initStorage()`. Halt with 2-flash if mkdir fails.                            |
-| Duplicate records on sync retry      | Supabase upsert ignore-duplicates on `UNIQUE(device_id, timestamp)`.                                        |
+| Duplicate records on sync retry      | D1 `INSERT OR IGNORE` on `UNIQUE(device_id, timestamp)`.                                                    |
 | Cloudflare Worker CPU limit          | 500 records per batch. Well within 10ms CPU limit per invocation.                                           |
 | ESP32-C3 RAM during upload           | Chunked HTTP streaming. Max ~1KB in memory regardless of file size.                                         |
 | Watchdog reset during upload         | `yield()` every 100 records. Watchdog reset at start of each batch.                                         |
@@ -719,6 +719,7 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 4 flashes + 1s pause, repeat   | INFO — GPS fix timed out, logging with gps_valid=0  |
 | 5 flashes + 1s pause, repeat   | ERROR — BMI160 not detected                         |
 | 6 flashes + 1s pause, repeat   | ERROR — Power monitor initialisation failed         |
+| 7 flashes + 1s pause, repeat   | ERROR — AES key missing from NVS                    |
 | Rapid flash then off           | Clean shutdown complete — safe to remove power      |
 
 ---
