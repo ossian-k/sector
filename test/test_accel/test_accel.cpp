@@ -162,6 +162,58 @@ void test_peak_jerk_single_sample() {
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, s.peak_jerk);
 }
 
+// ── Scale factor tests ────────────────────────────────────────────────────────
+// The BMI160 is configured for +/-4G; the scale factor is 4.0f / 32768.0f.
+// These tests cross-check by computing expected floats from raw LSB values
+// independently, rather than importing the ACCEL_SCALE constant.
+
+void test_scale_factor_1g() {
+    // 8192 LSB × (4.0 / 32768.0) = 1.0 G
+    AccelSample samples[1] = { { 8192 * (4.0f / 32768.0f), 0.0f, 0.0f } };
+    loadSamples(samples, 1);
+
+    AccelSummary s = computeAccelSummary();
+
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 1.0f, s.avg_x);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f,  1.0f, s.avg_g_force);
+}
+
+void test_scale_factor_full_scale() {
+    // 32767 LSB × (4.0 / 32768.0) ≈ 3.9999 G — just below the 4G rail
+    AccelSample samples[1] = { { 32767 * (4.0f / 32768.0f), 0.0f, 0.0f } };
+    loadSamples(samples, 1);
+
+    AccelSummary s = computeAccelSummary();
+
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.9999f, s.max_g_force);
+    TEST_ASSERT_TRUE(s.max_g_force < 4.0f);
+}
+
+void test_scale_factor_negative() {
+    // -8192 LSB → -1.0 G; magnitude (max_g_force) should still be 1.0.
+    AccelSample samples[1] = { { -8192 * (4.0f / 32768.0f), 0.0f, 0.0f } };
+    loadSamples(samples, 1);
+
+    AccelSummary s = computeAccelSummary();
+
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, -1.0f, s.avg_x);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f,  1.0f,  s.max_g_force);
+}
+
+void test_scale_factor_symmetry() {
+    // +8192 and -8192 raw on x: avg_x cancels to 0; magnitude of each is 1G.
+    AccelSample samples[2] = {
+        {  8192 * (4.0f / 32768.0f), 0.0f, 0.0f },
+        { -8192 * (4.0f / 32768.0f), 0.0f, 0.0f },
+    };
+    loadSamples(samples, 2);
+
+    AccelSummary s = computeAccelSummary();
+
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, s.avg_x);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f,  1.0f, s.max_g_force);
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -172,5 +224,9 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_write_record_invalid_accel);
     RUN_TEST(test_peak_jerk_known_step);
     RUN_TEST(test_peak_jerk_single_sample);
+    RUN_TEST(test_scale_factor_1g);
+    RUN_TEST(test_scale_factor_full_scale);
+    RUN_TEST(test_scale_factor_negative);
+    RUN_TEST(test_scale_factor_symmetry);
     return UNITY_END();
 }
