@@ -103,14 +103,14 @@ void test_write_record_column_count() {
     gps.hour = 12;   gps.minute = 0; gps.second = 0; gps.centisecond = 0;
     gps.latitude = 51.5074; gps.longitude = -0.1278;
     gps.altitude_m = 10.0f; gps.speed_mph = 60.0f; gps.heading_deg = 90.0f;
-    gps.satellites = 8; gps.gps_valid = true;
+    gps.satellites = 8; gps.hdop = 1.2f; gps.gps_valid = true;
 
     AccelSummary accel = {1.0f, 0.5f, 0.1f, 1.0f, 0.1f, 0.05f, 1.0f, true};
 
     writeRecord("/test.log", gps, accel);
 
-    // 15 fields separated by 14 commas (newline is not a comma).
-    TEST_ASSERT_EQUAL(14, countChar(File::captured(), ','));
+    // 16 fields separated by 15 commas (newline is not a comma).
+    TEST_ASSERT_EQUAL(15, countChar(File::captured(), ','));
 }
 
 void test_write_record_invalid_accel() {
@@ -126,12 +126,12 @@ void test_write_record_invalid_accel() {
 
     writeRecord("/test.log", gps, accel);
 
-    // Columns 12, 13, 14 (0-indexed) are avg_x, avg_y, avg_z.
+    // Columns 13, 14, 15 (0-indexed) are avg_x, avg_y, avg_z.
     // With accel.valid = false all three must be written as 0.0000.
     const char* line = File::captured();
-    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, extractField(line, 12));
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, extractField(line, 13));
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, extractField(line, 14));
+    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, extractField(line, 15));
 }
 
 void test_peak_jerk_known_step() {

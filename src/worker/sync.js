@@ -35,7 +35,7 @@ const CPU_LIMIT_MS = 25_000;
 // Column lists must exactly match both the D1 schema and MotherDuck schema.
 const GPS_LOGS_COLUMNS = [
   "id", "device_id", "timestamp", "latitude", "longitude", "altitude",
-  "speed", "heading", "satellites", "max_g_force", "max_lateral_g",
+  "speed", "heading", "satellites", "hdop", "max_g_force", "max_lateral_g",
   "rms_vibration", "avg_g_force", "gps_valid", "avg_x", "avg_y", "avg_z",
   "longitudinal_g", "lateral_g", "braking_g",
 ];
