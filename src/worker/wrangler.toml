@@ -2,15 +2,9 @@ name = "sector"
 main = "index.js"
 compatibility_date = "2024-01-01"
 
-# Environment variables (non-secret)
-# Secrets (SUPABASE_URL, SUPABASE_KEY) should be set with:
-#   wrangler secret put SUPABASE_URL
-#   wrangler secret put SUPABASE_KEY
-
-[vars]
-# Add any non-sensitive config here if needed
-
-# Optional: bind a KV namespace for caching / rate limiting in future
-# [[kv_namespaces]]
-# binding = "CACHE"
-# id = "your-kv-namespace-id"
+[[d1_databases]]
+binding = "DB"
+database_name = "sector-db"
+# Run `wrangler d1 create sector-db` and paste the returned database_id here
+database_id = "REPLACE_WITH_DATABASE_ID"
+migrations_dir = "migrations"

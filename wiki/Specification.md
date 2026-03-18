@@ -2,7 +2,7 @@
 ### Technical Specification & Implementation Guide
 *ESP32-C3 + Cloud Architecture for Sports Car Road Trip Logging*
 
-**Version 2.6 | March 2026**
+**Version 2.7 | March 2026**
 
 ---
 
@@ -517,87 +517,99 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 
 ### 6.1 Stack
 
-| Layer         | Service             | Tier                | Cost |
-|---------------|---------------------|---------------------|------|
-| Ingest API    | Cloudflare Workers  | Free (100k req/day) | £0   |
-| Database      | Supabase PostgreSQL | Free (500MB)        | £0   |
-| Visualisation | Grafana Cloud       | Free tier           | £0   |
-| Route Replay  | Kepler.gl           | Free, browser-based | £0   |
+| Layer            | Service              | Tier                      | Cost  |
+|------------------|----------------------|---------------------------|-------|
+| Ingest API       | Cloudflare Workers   | Workers Paid ($5/mo)      | ~£4   |
+| Database         | Cloudflare D1        | Workers Paid ($5/mo)      | ~£4   |
+| Post-trip analytics | DuckDB (local)    | Post-trip analytics       | Free  |
+| Visualisation    | Grafana Cloud        | Free tier                 | £0    |
+| Route Replay     | Kepler.gl            | Free, browser-based       | £0    |
 
 ### 6.2 Data Flow
 
 ```
-ESP32-C3 → Cloudflare Worker (/sync)    → Supabase gps_logs
-ESP32-C3 → Cloudflare Worker (/metrics) → Supabase trip_metrics
+ESP32-C3 → Cloudflare Worker (/sync)    → D1 gps_logs
+ESP32-C3 → Cloudflare Worker (/metrics) → D1 trip_metrics
                                                     |
-                                   Grafana / Kepler.gl / Leaderboard
+                                   DuckDB (local export) → Grafana / Kepler.gl / Leaderboard
 ```
 
-### 6.3 Free Tier Usage
+### 6.3 D1 Usage & Costs
 
-| Limit                | Free Tier | This Project (per day)          |
-|----------------------|-----------|---------------------------------|
-| Requests per day     | 100,000   | ~175                            |
-| CPU time per request | 10ms      | Well within — 500 record insert |
-| Request body size    | 100MB     | ~60KB per batch                 |
+| Metric              | Workers Paid included | This project (10 days) | Headroom |
+|---------------------|-----------------------|------------------------|----------|
+| Rows written/month  | 50 million            | ~32 million            | ✓        |
+| Storage             | 5 GB                  | ~2.2 GB                | ✓        |
+| Max DB size         | 10 GB                 | ~2.2 GB                | ✓        |
+| Worker requests/day | 100,000               | ~2,160                 | ✓        |
 
-### 6.4 Supabase Schema
+> **Workers Paid plan ($5/month) is required** — the free tier 100k rows/day write limit is exceeded within the first minute of driving at 10Hz × 5 cars. All usage fits within paid plan included allowances with no overages.
+
+> Post-trip analytics are performed locally using DuckDB. Export the full dataset with: `wrangler d1 export sector-db --output=trip.sql`
+
+### 6.4 D1 Schema
 
 **gps_logs**
 
 ```sql
-CREATE TABLE gps_logs (
-  id            BIGSERIAL PRIMARY KEY,
-  device_id     TEXT NOT NULL,
-  timestamp     TIMESTAMPTZ NOT NULL,
-  latitude      DOUBLE PRECISION,
-  longitude     DOUBLE PRECISION,
-  altitude      REAL,       -- metres
-  speed         REAL,       -- mph
-  heading       REAL,       -- degrees
-  satellites    INTEGER,
-  max_g_force   REAL,
-  max_lateral_g REAL,
-  rms_vibration REAL,
-  avg_g_force   REAL,
-  gps_valid     BOOLEAN NOT NULL DEFAULT true,
-  avg_x         REAL,       -- average raw longitudinal axis G (device frame)
-  avg_y         REAL,       -- average raw lateral axis G (device frame)
-  avg_z         REAL,       -- average raw vertical axis G (device frame)
-  longitudinal_g REAL,      -- GPS-heading-rotated longitudinal G (null if speed ≤ 5 or gps_valid = false)
-  lateral_g     REAL,       -- GPS-heading-rotated lateral G
-  braking_g     REAL,       -- magnitude of longitudinal_g when negative, else 0
+-- Note: device_id references devices(device_id) for documentation purposes.
+-- SQLite does not enforce foreign key constraints unless PRAGMA foreign_keys = ON
+-- is issued per connection. D1 does not guarantee this pragma is set.
+CREATE TABLE IF NOT EXISTS gps_logs (
+  id             INTEGER PRIMARY KEY,
+  device_id      TEXT,
+  timestamp      TEXT,          -- ISO8601
+  latitude       REAL,
+  longitude      REAL,
+  altitude       REAL,          -- metres
+  speed          REAL,          -- mph
+  heading        REAL,          -- degrees
+  satellites     INTEGER,
+  max_g_force    REAL,
+  max_lateral_g  REAL,
+  rms_vibration  REAL,
+  avg_g_force    REAL,
+  gps_valid      INTEGER,       -- 0 or 1
+  avg_x          REAL,          -- average raw longitudinal axis G (device frame)
+  avg_y          REAL,          -- average raw lateral axis G (device frame)
+  avg_z          REAL,          -- average raw vertical axis G (device frame)
+  longitudinal_g REAL,          -- GPS-heading-rotated longitudinal G (null if speed ≤ 5 or gps_valid = 0)
+  lateral_g      REAL,          -- GPS-heading-rotated lateral G
+  braking_g      REAL,          -- magnitude of longitudinal_g when negative, else 0
   UNIQUE (device_id, timestamp)
 );
 
-CREATE INDEX idx_gps_device_time ON gps_logs (device_id, timestamp);
-CREATE INDEX idx_gps_valid ON gps_logs (device_id, gps_valid, timestamp);
+CREATE INDEX IF NOT EXISTS idx_gps_device_time ON gps_logs (device_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_gps_valid ON gps_logs (device_id, gps_valid, timestamp);
 ```
 
 **trip_metrics**
 
 ```sql
-CREATE TABLE trip_metrics (
-  id                BIGSERIAL PRIMARY KEY,
-  device_id         TEXT NOT NULL,
-  date              DATE NOT NULL,
-  total_distance    REAL,     -- miles
-  top_speed         REAL,     -- mph
-  zero_to_60        REAL,     -- seconds
-  zero_to_100       REAL,     -- seconds
-  quarter_mile      REAL,     -- seconds
-  quarter_trap      REAL,     -- mph
-  peak_accel_g      REAL,
-  peak_braking_g    REAL,
-  peak_lateral_g    REAL,
-  seconds_under_30  INTEGER,  -- mph bands
-  seconds_30_to_60  INTEGER,
-  seconds_60_to_100 INTEGER,
-  seconds_over_100  INTEGER,
-  moving_seconds    INTEGER,
-  stationary_seconds INTEGER,
-  -- peak_jerk            REAL,     -- G/s — to be applied
-  -- peak_throttle_aggression REAL, -- mph/s — to be applied
+-- Note: device_id references devices(device_id) for documentation purposes.
+-- SQLite does not enforce foreign key constraints unless PRAGMA foreign_keys = ON
+-- is issued per connection. D1 does not guarantee this pragma is set.
+CREATE TABLE IF NOT EXISTS trip_metrics (
+  id                        INTEGER PRIMARY KEY,
+  device_id                 TEXT,
+  date                      TEXT,    -- YYYY-MM-DD
+  total_distance            REAL,    -- miles
+  top_speed                 REAL,    -- mph
+  zero_to_60                REAL,    -- seconds
+  zero_to_100               REAL,    -- seconds
+  quarter_mile              REAL,    -- seconds
+  quarter_trap              REAL,    -- mph
+  peak_accel_g              REAL,
+  peak_braking_g            REAL,
+  peak_lateral_g            REAL,
+  peak_jerk                 REAL,    -- G/s
+  peak_throttle_aggression  REAL,    -- mph/s
+  seconds_under_30          INTEGER, -- speed band time (mph ranges)
+  seconds_30_to_60          INTEGER,
+  seconds_60_to_100         INTEGER,
+  seconds_over_100          INTEGER,
+  moving_seconds            INTEGER,
+  stationary_seconds        INTEGER,
   UNIQUE (device_id, date)
 );
 ```
@@ -605,13 +617,15 @@ CREATE TABLE trip_metrics (
 **devices**
 
 ```sql
-CREATE TABLE devices (
+CREATE TABLE IF NOT EXISTS devices (
   device_id  TEXT PRIMARY KEY,
   name       TEXT NOT NULL,
   car        TEXT,
-  created_at TIMESTAMPTZ DEFAULT NOW()
+  created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))  -- ISO8601
 );
 ```
+
+> No views are defined in the operational database. Analytical queries are run post-trip using DuckDB.
 
 ---
 
@@ -661,6 +675,8 @@ GROUP BY d.name, d.car, tm.date, tm.zero_to_60,
 ORDER BY tm.zero_to_60 ASC NULLS LAST;
 ```
 
+> **Note:** This query uses Postgres syntax and is intended to be run in DuckDB against a local export of the D1 database, not against D1 directly.
+
 ---
 
 ## 8. Known Issues & Mitigations
@@ -671,7 +687,7 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | No RTC before GPS fix                | RTC synced from GPS UTC on first valid fix. Pre-fix records may have incorrect date.                        |
 | SD card missing on boot              | Explicit `SD.begin()` check. Halt with 1-flash error pattern.                                               |
 | /logs missing on first boot          | `SD.mkdir('/logs')` called in `initStorage()`. Halt with 2-flash if mkdir fails.                            |
-| Duplicate records on sync retry      | Supabase upsert ignore-duplicates on `UNIQUE(device_id, timestamp)`.                                        |
+| Duplicate records on sync retry      | D1 INSERT OR IGNORE on `UNIQUE(device_id, timestamp)` — retried batches are idempotent.                     |
 | Cloudflare Worker CPU limit          | 500 records per batch. Well within 10ms CPU limit per invocation.                                           |
 | ESP32-C3 RAM during upload           | Chunked HTTP streaming. Max ~1KB in memory regardless of file size.                                         |
 | Watchdog reset during upload         | `yield()` every 100 records. Watchdog reset at start of each batch.                                         |
@@ -724,12 +740,13 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 
 ## Appendix B: Recommended Visualisation Tools
 
-| Tool            | Use Case                                            | URL              |
-|-----------------|-----------------------------------------------------|------------------|
-| Grafana Cloud   | Speed, altitude, G-force time series dashboards     | grafana.com      |
-| Kepler.gl       | Route replay with colour coding by speed or G-force | kepler.gl        |
-| Supabase Studio | Raw data browsing and leaderboard SQL queries       | app.supabase.com |
-| Observable Plot | Custom G-G diagram scatter plot                     | observablehq.com |
+| Tool                  | Use Case                                                                            | URL                    |
+|-----------------------|-------------------------------------------------------------------------------------|------------------------|
+| Grafana Cloud         | Speed, altitude, G-force time series dashboards                                     | grafana.com            |
+| Kepler.gl             | Route replay with colour coding by speed or G-force                                 | kepler.gl              |
+| Cloudflare Dashboard  | Raw data browsing, row counts, query console                                        | dash.cloudflare.com    |
+| DuckDB                | Local analytical queries on exported data — leaderboard, G-G diagrams, corner analysis | duckdb.org          |
+| Observable Plot       | Custom G-G diagram scatter plot                                                     | observablehq.com       |
 
 ## Appendix C: Revision History
 
@@ -744,3 +761,4 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 2.4     | March 2026 | Moved per-car PlatformIO environments to gitignored platformio.local.ini to keep device names out of version control. |
 | 2.5     | March 2026 | Added background sync state machine (§5.4). Device syncs today's log file continuously during the main loop via a non-blocking `syncTick()` call. Sync progress (byte offset) persisted to NVS; resumes after reboot. WiFi radio kept active after boot sync instead of calling `WiFi.mode(WIFI_OFF)`. Boot sequence updated to 14 steps (new step 9: initialise background sync). Main loop pseudocode updated. Display Row 3 updated to show live sync status. Added `BACKGROUND_SYNC_*` constants and NVS sync-progress keys to §3.2. Provisioning examples use generic car names (car1, car2, …) rather than personal identifiers. |
 | 2.6     | March 2026 | NVS binary generation updated to use `esp-idf-nvs-partition-gen` PyPI package instead of searching for a bundled `nvs_partition_gen.py`. Script must be run with PlatformIO's bundled Python (`~\.platformio\penv\Scripts\python`). One-time pip install into PlatformIO's environment required before first use. |
+| 2.7     | March 2026 | Cloud backend changed from Supabase PostgreSQL to Cloudflare D1 (SQLite). Workers Paid plan required at 10Hz × 5 cars. Worker is ingest-only — no query endpoints. Post-trip analytics via DuckDB on local export. peak_jerk and peak_throttle_aggression promoted to live columns in trip_metrics. /metrics endpoint updated to 17-field CSV. Leaderboard view removed from operational schema. |

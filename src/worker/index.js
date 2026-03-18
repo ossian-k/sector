@@ -1,32 +1,39 @@
 /**
- * GPS Data Logger — Cloudflare Worker
+ * GPS Data Logger — Cloudflare Worker (D1 backend)
+ *
+ * Ingest only — no query endpoints. Raw data in, confirmation responses out.
+ * Post-trip analytics are performed locally using DuckDB on an exported dump.
  *
  * Endpoints:
- *   POST /sync     — ingest batch GPS log records from ESP32
+ *   POST /sync     — ingest a batch of GPS log records from ESP32
  *   POST /metrics  — ingest daily trip metrics from ESP32
  */
-
-const SUPABASE_URL = "https://YOUR_PROJECT.supabase.co";
-const SUPABASE_KEY = "YOUR_SERVICE_ROLE_KEY"; // set via wrangler secret
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    if (request.method !== "POST") {
-      return new Response("Method Not Allowed", { status: 405 });
+    // Optional API key auth — set via `wrangler secret put API_KEY`
+    // If env.API_KEY is not set the Worker runs in open development mode
+    if (env.API_KEY) {
+      const key = request.headers.get("X-API-Key");
+      if (!key || key !== env.API_KEY) {
+        return new Response("Unauthorized", { status: 401 });
+      }
     }
 
-    // Use env secrets if available (set via `wrangler secret put`)
-    const supabaseUrl = env.SUPABASE_URL ?? SUPABASE_URL;
-    const supabaseKey = env.SUPABASE_KEY ?? SUPABASE_KEY;
-
     if (url.pathname === "/sync") {
-      return handleSync(request, supabaseUrl, supabaseKey);
+      if (request.method !== "POST") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      return handleSync(request, env.DB);
     }
 
     if (url.pathname === "/metrics") {
-      return handleMetrics(request, supabaseUrl, supabaseKey);
+      if (request.method !== "POST") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      return handleMetrics(request, env.DB);
     }
 
     return new Response("Not Found", { status: 404 });
@@ -34,16 +41,12 @@ export default {
 };
 
 // ---------------------------------------------------------------------------
-// POST /sync
+// decomposeG — copied verbatim from draft index.js (tested, do not modify)
 //
-// Body: CSV text — one record per line, matching the firmware CSV format:
-//   timestamp,latitude,longitude,altitude_m,speed_mph,heading_deg,
-//   satellites,max_g_force,max_lateral_g,rms_vibration,avg_g_force,gps_valid,
-//   avg_x,avg_y,avg_z
-//
-// Query params: device_id=<id>
+// Decomposes device-frame average G readings into GPS-heading-aligned axes.
+// Returns null for all components when GPS is invalid or speed is ≤ 5 mph
+// (low-speed noise makes heading unreliable).
 // ---------------------------------------------------------------------------
-
 function decomposeG(avgX, avgY, headingDeg, speedMph, gpsValid) {
   if (!gpsValid || speedMph <= 5) {
     return { longitudinal_g: null, lateral_g: null, braking_g: null };
@@ -61,7 +64,26 @@ function decomposeG(avgX, avgY, headingDeg, speedMph, gpsValid) {
   };
 }
 
-async function handleSync(request, supabaseUrl, supabaseKey) {
+// ---------------------------------------------------------------------------
+// POST /sync
+//
+// Body: newline-delimited CSV — one record per line, 15 fields per line:
+//   timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
+//   satellites, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
+//   gps_valid, avg_x, avg_y, avg_z
+//
+// Query params: device_id (required)
+//
+// Malformed lines (wrong field count, unparseable numbers) are skipped and
+// counted in the response — the batch is not rejected for one bad line.
+//
+// Uses INSERT OR IGNORE so retried batches silently skip records that were
+// already inserted (idempotent on the UNIQUE(device_id, timestamp) constraint).
+//
+// D1 db.batch() is capped at 500 statements per call to stay within D1
+// execution limits. Large batches are chunked automatically.
+// ---------------------------------------------------------------------------
+async function handleSync(request, db) {
   const url = new URL(request.url);
   const deviceId = url.searchParams.get("device_id");
 
@@ -75,14 +97,18 @@ async function handleSync(request, supabaseUrl, supabaseKey) {
   }
 
   const lines = body.trim().split("\n");
-  const records = [];
+  const statements = [];
+  let skipped = 0;
 
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
     const parts = trimmed.split(",").map((s) => s.trim());
-    if (parts.length < 15) continue; // skip malformed lines
+    if (parts.length !== 15) {
+      skipped++;
+      continue;
+    }
 
     const [
       timestamp,
@@ -102,79 +128,104 @@ async function handleSync(request, supabaseUrl, supabaseKey) {
       avg_z_raw,
     ] = parts;
 
-    const gps_valid = gps_valid_raw === "1" || gps_valid_raw === "true";
-    const avg_x = parseFloat(avg_x_raw);
-    const avg_y = parseFloat(avg_y_raw);
-    const avg_z = parseFloat(avg_z_raw);
-    const speedMph = parseFloat(speed);
-    const headingDeg = parseFloat(heading);
+    const latVal  = parseFloat(latitude);
+    const lonVal  = parseFloat(longitude);
+    const altVal  = parseFloat(altitude);
+    const spdVal  = parseFloat(speed);
+    const hdgVal  = parseFloat(heading);
+    const satVal  = parseInt(satellites, 10);
+    const maxG    = parseFloat(max_g_force);
+    const maxLat  = parseFloat(max_lateral_g);
+    const rmsVib  = parseFloat(rms_vibration);
+    const avgG    = parseFloat(avg_g_force);
+    const avgX    = parseFloat(avg_x_raw);
+    const avgY    = parseFloat(avg_y_raw);
+    const avgZ    = parseFloat(avg_z_raw);
+    // gps_valid stored as INTEGER 0/1 in SQLite
+    const gpsValidInt = gps_valid_raw === "1" || gps_valid_raw === "true" ? 1 : 0;
 
-    const decomposed = decomposeG(avg_x, avg_y, headingDeg, speedMph, gps_valid);
+    // Skip lines where critical numeric fields did not parse
+    if (
+      isNaN(latVal) || isNaN(lonVal) || isNaN(spdVal) || isNaN(hdgVal) ||
+      isNaN(avgX)   || isNaN(avgY)   || isNaN(avgZ)
+    ) {
+      skipped++;
+      continue;
+    }
 
-    records.push({
-      device_id: deviceId,
-      timestamp,
-      latitude: parseFloat(latitude),
-      longitude: parseFloat(longitude),
-      altitude: parseFloat(altitude),
-      speed: speedMph,
-      heading: headingDeg,
-      satellites: parseInt(satellites, 10),
-      max_g_force: parseFloat(max_g_force),
-      max_lateral_g: parseFloat(max_lateral_g),
-      rms_vibration: parseFloat(rms_vibration),
-      avg_g_force: parseFloat(avg_g_force),
-      gps_valid,
-      avg_x,
-      avg_y,
-      avg_z,
-      ...decomposed,
-    });
+    const { longitudinal_g, lateral_g, braking_g } = decomposeG(
+      avgX, avgY, hdgVal, spdVal, gpsValidInt === 1
+    );
+
+    // INSERT OR IGNORE — duplicate (device_id, timestamp) pairs are silently
+    // skipped, making sync retries safe without double-counting records
+    statements.push(
+      db.prepare(
+        `INSERT OR IGNORE INTO gps_logs
+           (device_id, timestamp, latitude, longitude, altitude, speed, heading,
+            satellites, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
+            gps_valid, avg_x, avg_y, avg_z,
+            longitudinal_g, lateral_g, braking_g)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        deviceId, timestamp,
+        latVal, lonVal, altVal, spdVal, hdgVal,
+        satVal, maxG, maxLat, rmsVib, avgG,
+        gpsValidInt, avgX, avgY, avgZ,
+        longitudinal_g, lateral_g, braking_g
+      )
+    );
   }
 
-  if (records.length === 0) {
-    return new Response("No valid records parsed", { status: 400 });
+  if (statements.length === 0) {
+    return new Response(
+      JSON.stringify({ inserted: 0, skipped }),
+      { status: 400, headers: { "Content-Type": "application/json" } }
+    );
   }
 
-  // Upsert to Supabase — ignore duplicates on (device_id, timestamp)
-  const response = await fetch(`${supabaseUrl}/rest/v1/gps_logs`, {
-    method: "POST",
-    headers: {
-      apikey: supabaseKey,
-      Authorization: `Bearer ${supabaseKey}`,
-      "Content-Type": "application/json",
-      Prefer: "resolution=ignore-duplicates",
-    },
-    body: JSON.stringify(records),
-  });
+  // D1 batch() is limited to 500 statements per call — chunk to stay within limits
+  const BATCH_SIZE = 500;
+  let inserted = 0;
 
-  if (!response.ok) {
-    const detail = await response.text();
-    console.error("Supabase /sync error:", response.status, detail);
-    return new Response(`Upstream error: ${response.status}`, { status: 502 });
+  try {
+    for (let i = 0; i < statements.length; i += BATCH_SIZE) {
+      const chunk = statements.slice(i, i + BATCH_SIZE);
+      const results = await db.batch(chunk);
+      for (const result of results) {
+        inserted += result.meta?.changes ?? 0;
+      }
+    }
+  } catch (err) {
+    console.error("D1 /sync error:", err);
+    return new Response(
+      JSON.stringify({ error: err.message }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
   }
 
   return new Response(
-    JSON.stringify({ inserted: records.length }),
-    {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    }
+    JSON.stringify({ inserted, skipped }),
+    { status: 200, headers: { "Content-Type": "application/json" } }
   );
 }
 
 // ---------------------------------------------------------------------------
 // POST /metrics
 //
-// Body: CSV text — single line matching the firmware metrics format:
-//   total_distance_miles,top_speed_mph,zero_to_60_sec,zero_to_100_sec,
-//   quarter_mile_sec,quarter_trap_mph,peak_accel_g,peak_braking_g,
-//   peak_lateral_g,seconds_under_30,seconds_30_to_60,seconds_60_to_100,
-//   seconds_over_100,moving_seconds,stationary_seconds
+// Body: single CSV line — exactly 17 fields:
+//   total_distance_miles, top_speed_mph, zero_to_60_sec, zero_to_100_sec,
+//   quarter_mile_sec, quarter_trap_mph, peak_accel_g, peak_braking_g,
+//   peak_lateral_g, peak_jerk, peak_throttle_aggression,
+//   seconds_under_30, seconds_30_to_60, seconds_60_to_100, seconds_over_100,
+//   moving_seconds, stationary_seconds
 //
-// Query params: device_id=<id>  date=<YYYY-MM-DD>
+// Query params: device_id (required), date as YYYY-MM-DD (required)
+//
+// Uses INSERT OR REPLACE so the firmware can re-send updated end-of-day
+// metrics without creating duplicates on (device_id, date).
 // ---------------------------------------------------------------------------
-async function handleMetrics(request, supabaseUrl, supabaseKey) {
+async function handleMetrics(request, db) {
   const url = new URL(request.url);
   const deviceId = url.searchParams.get("device_id");
   const date = url.searchParams.get("date");
@@ -192,8 +243,11 @@ async function handleMetrics(request, supabaseUrl, supabaseKey) {
   }
 
   const parts = body.trim().split(",").map((s) => s.trim());
-  if (parts.length < 15) {
-    return new Response("Malformed metrics line", { status: 400 });
+  if (parts.length !== 17) {
+    return new Response(
+      `Malformed metrics line: expected 17 fields, got ${parts.length}`,
+      { status: 400 }
+    );
   }
 
   const [
@@ -206,6 +260,8 @@ async function handleMetrics(request, supabaseUrl, supabaseKey) {
     peak_accel_g,
     peak_braking_g,
     peak_lateral_g,
+    peak_jerk,
+    peak_throttle_aggression,
     seconds_under_30,
     seconds_30_to_60,
     seconds_60_to_100,
@@ -214,49 +270,50 @@ async function handleMetrics(request, supabaseUrl, supabaseKey) {
     stationary_seconds,
   ] = parts;
 
-  const record = {
-    device_id: deviceId,
-    date,
-    total_distance: parseFloat(total_distance),
-    top_speed: parseFloat(top_speed),
-    zero_to_60: parseFloat(zero_to_60),
-    zero_to_100: parseFloat(zero_to_100),
-    quarter_mile: parseFloat(quarter_mile),
-    quarter_trap: parseFloat(quarter_trap),
-    peak_accel_g: parseFloat(peak_accel_g),
-    peak_braking_g: parseFloat(peak_braking_g),
-    peak_lateral_g: parseFloat(peak_lateral_g),
-    seconds_under_30: parseInt(seconds_under_30, 10),
-    seconds_30_to_60: parseInt(seconds_30_to_60, 10),
-    seconds_60_to_100: parseInt(seconds_60_to_100, 10),
-    seconds_over_100: parseInt(seconds_over_100, 10),
-    moving_seconds: parseInt(moving_seconds, 10),
-    stationary_seconds: parseInt(stationary_seconds, 10),
-  };
-
-  // Upsert to Supabase — ignore duplicates on (device_id, date)
-  const response = await fetch(`${supabaseUrl}/rest/v1/trip_metrics`, {
-    method: "POST",
-    headers: {
-      apikey: supabaseKey,
-      Authorization: `Bearer ${supabaseKey}`,
-      "Content-Type": "application/json",
-      Prefer: "resolution=ignore-duplicates",
-    },
-    body: JSON.stringify([record]),
-  });
-
-  if (!response.ok) {
-    const detail = await response.text();
-    console.error("Supabase /metrics error:", response.status, detail);
-    return new Response(`Upstream error: ${response.status}`, { status: 502 });
+  try {
+    // INSERT OR REPLACE upserts on the UNIQUE(device_id, date) constraint,
+    // allowing the firmware to resend corrected end-of-day totals safely
+    await db
+      .prepare(
+        `INSERT OR REPLACE INTO trip_metrics
+           (device_id, date, total_distance, top_speed, zero_to_60, zero_to_100,
+            quarter_mile, quarter_trap, peak_accel_g, peak_braking_g,
+            peak_lateral_g, peak_jerk, peak_throttle_aggression,
+            seconds_under_30, seconds_30_to_60, seconds_60_to_100,
+            seconds_over_100, moving_seconds, stationary_seconds)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        deviceId, date,
+        parseFloat(total_distance),
+        parseFloat(top_speed),
+        parseFloat(zero_to_60),
+        parseFloat(zero_to_100),
+        parseFloat(quarter_mile),
+        parseFloat(quarter_trap),
+        parseFloat(peak_accel_g),
+        parseFloat(peak_braking_g),
+        parseFloat(peak_lateral_g),
+        parseFloat(peak_jerk),
+        parseFloat(peak_throttle_aggression),
+        parseInt(seconds_under_30, 10),
+        parseInt(seconds_30_to_60, 10),
+        parseInt(seconds_60_to_100, 10),
+        parseInt(seconds_over_100, 10),
+        parseInt(moving_seconds, 10),
+        parseInt(stationary_seconds, 10)
+      )
+      .run();
+  } catch (err) {
+    console.error("D1 /metrics error:", err);
+    return new Response(
+      JSON.stringify({ error: err.message }),
+      { status: 500, headers: { "Content-Type": "application/json" } }
+    );
   }
 
   return new Response(
     JSON.stringify({ ok: true }),
-    {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    }
+    { status: 200, headers: { "Content-Type": "application/json" } }
   );
 }
