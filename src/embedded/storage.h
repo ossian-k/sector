@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <SD.h>
 #include "gps.h"
 #include "accel.h"
 
@@ -43,3 +44,13 @@ bool markFileSynced(const String &logPath);
 
 // Get list of .metrics file paths that haven't been synced
 int getUnsyncedMetricsFiles(String *paths, int maxFiles);
+
+// Call once at boot after loading NVS. Decodes hex key, initialises mbedTLS
+// GCM context, generates per-boot nonce salt via esp_fill_random().
+// Returns false if key is missing, wrong length, or mbedTLS init fails.
+bool initEncryption(const String &aesKeyHex);
+
+// Read and decrypt one record from an open File at its current position.
+// Writes decrypted CSV line (null-terminated) into outBuf (max outBufLen bytes).
+// Returns number of plaintext bytes written, or -1 on EOF or auth failure.
+int readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen);
