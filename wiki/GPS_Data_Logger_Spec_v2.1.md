@@ -2,7 +2,7 @@
 ### Technical Specification & Implementation Guide
 *ESP32-C3 + Cloud Architecture for Sports Car Road Trip Logging*
 
-**Version 2.1 | March 2026**
+**Version 2.4 | March 2026**
 
 ---
 
@@ -286,6 +286,38 @@ On first boot (or when no `device_id` is found in NVS), the firmware enters a se
 - WiFi password
 
 These values are stored in ESP32-C3 NVS using the Preferences library and persist across reboots and reflashes.
+
+### 3.3.1 NVS Pre-Provisioning
+
+Devices can be pre-provisioned before deployment using PlatformIO environments, avoiding the need for first-boot serial interaction entirely.
+
+**Car environments**
+
+| Car | PlatformIO env | NVS CSV |
+|-----|---------------|---------|
+| o   | `env:o`       | `provisioning/nvs_o.csv` |
+| an  | `env:an`      | `provisioning/nvs_an.csv` |
+| m   | `env:m`       | `provisioning/nvs_m.csv` |
+| r   | `env:r`       | `provisioning/nvs_r.csv` |
+| am  | `env:am`      | `provisioning/nvs_am.csv` |
+
+**Workflow**
+
+1. Fill in `wifi_ssid` and `wifi_pass` in the relevant `provisioning/nvs_<car>.csv` file (replacing `CHANGE_ME`).
+2. Generate NVS binaries: `python provisioning/generate_nvs.py`
+3. Flash firmware and NVS for a specific car: `pio run -e <car> --target upload`
+
+The firmware binary is **identical for all cars**. The `flash_nvs.py` extra_script automatically flashes the correct `provisioning/nvs_<car>.bin` to address `0x9000` (NVS partition, size `0x6000`) after the firmware upload completes.
+
+**Fallback**
+
+First-boot serial provisioning (section 3.3) remains active as a fallback. If NVS is empty — either because the NVS partition was not pre-flashed or was erased — the device falls back to the serial prompt on USB-C at 115200 baud.
+
+> **Security note:** `provisioning/nvs_*.csv` and `provisioning/*.bin` are listed in `.gitignore` to prevent WiFi credentials from being committed to version control.
+
+**PlatformIO environment files**
+
+Per-car environments (`[env:o]`, `[env:an]`, etc.) live in `platformio.local.ini`, which is gitignored to keep device names out of version control. The committed `platformio.local.ini.example` serves as a template — copy it to `platformio.local.ini` and replace the placeholder names with real car names before use.
 
 ### 3.4 Boot Sequence
 
@@ -678,3 +710,5 @@ Also create the Cloudflare Worker JavaScript for `/sync` and `/metrics` endpoint
 | 2.0     | March 2026 | Major hardware revision: ESP32-C3 Super Mini, BMI160, SSD1315 OLED. FIFO polling replaces timer ISR. Pin remapping for C3.                                                                                                                                                                                                                                                                           |
 | 2.1     | March 2026 | GPS logging rate increased from 1Hz to 10Hz. NEO-M8N configured for 10Hz nav rate via UBX command. Main loop runs at 100ms. OLED updates once per second (every 10th iteration). BMI160 FIFO read every 100ms (~5 samples). Per-second accel summaries accumulated across 10 iterations. Storage budget updated (4.6 MB/hr). Performance metric accuracy improved to ±0.05s. Shutdown response improved to 100ms worst case. |
 | 2.2     | March 2026 | Added avg_x, avg_y, avg_z raw IMU axis columns to CSV log format and AccelSummary struct. Server-side coordinate frame decomposition (longitudinal_g, lateral_g, braking_g) added to Cloudflare Worker using GPS heading. New Supabase columns for raw and decomposed G values. Storage budget updated (5.6 MB/hr, ~1.3 GB/10 days). Axis orientation convention documented. |
+| 2.3     | March 2026 | Added NVS pre-provisioning via PlatformIO. One environment per car (o, an, m, r, am). Serial provisioning retained as fallback. |
+| 2.4     | March 2026 | Moved per-car PlatformIO environments to gitignored platformio.local.ini to keep device names out of version control. |

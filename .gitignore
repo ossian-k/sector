@@ -3,3 +3,11 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+.claude
+
+# Per-car PlatformIO environments — contains device names
+platformio.local.ini
+
+# NVS provisioning — credentials and generated binaries
+provisioning/nvs_*.csv
+provisioning/*.bin
