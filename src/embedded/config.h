@@ -60,7 +60,7 @@
 #define METRICS_ENDPOINT    "https://your-worker.workers.dev/metrics"
 
 // ── NVS Namespace ───────────────────────────────────────────────────
-#define NVS_NAMESPACE       "gpslogger"
+#define NVS_NAMESPACE       "sector"
 #define NVS_KEY_DEVICE_ID   "device_id"
 #define NVS_KEY_WIFI_SSID   "wifi_ssid"
 #define NVS_KEY_WIFI_PASS   "wifi_pass"

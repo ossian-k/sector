@@ -48,6 +48,66 @@ This project uses [PlatformIO](https://platformio.org/).
 pio run --target upload
 ```
 
+For a specific car environment (see [Provisioning](#provisioning) below):
+
+```bash
+pio run -e o --target upload
+```
+
+### Provisioning
+
+Devices can be pre-provisioned before deployment so they connect to the right WiFi hotspot without any first-boot serial setup.
+
+#### 1. Create your local environment file
+
+Per-car PlatformIO environments are kept out of version control. Copy the example file and it will be picked up automatically:
+
+```bash
+cp platformio.local.ini.example platformio.local.ini
+```
+
+Edit `platformio.local.ini` to use the real car names. **Never commit this file.**
+
+#### 3. Fill in WiFi credentials
+
+Edit the relevant CSV file in `provisioning/` for each car:
+
+| Car | File |
+|-----|------|
+| `o` | `provisioning/nvs_o.csv` |
+| `an` | `provisioning/nvs_an.csv` |
+| `m` | `provisioning/nvs_m.csv` |
+| `r` | `provisioning/nvs_r.csv` |
+| `am` | `provisioning/nvs_am.csv` |
+
+Replace `CHANGE_ME` with the actual WiFi SSID and password:
+
+```csv
+key,type,encoding,value
+sector,namespace,,
+device_id,data,string,o
+wifi_ssid,data,string,MyPhoneHotspot
+wifi_pass,data,string,mysecretpassword
+```
+
+#### 4. Generate NVS binaries
+
+```bash
+python provisioning/generate_nvs.py
+```
+
+This produces `provisioning/nvs_<car>.bin` for each car. Requires the ESP32 Arduino framework to be installed (`pio platform install espressif32`).
+
+#### 5. Flash firmware + NVS for a specific car
+
+```bash
+pio run -e o --target upload
+```
+
+The firmware binary is **identical for all cars** — only the NVS partition (flashed to `0x9000`) differs. The NVS partition contains the `device_id`, WiFi SSID, and password for that car.
+
+> **Note:** `provisioning/nvs_*.csv` and `provisioning/*.bin` are in `.gitignore` to avoid committing credentials.
+
 ### First-Boot Provisioning
 
 On first boot (or if NVS is blank), the device prompts over USB Serial at 115200 baud:
