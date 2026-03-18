@@ -1,4 +1,4 @@
-# GPS Data Logger
+# Sector - Sports Car Data Logging
 ### Technical Specification & Implementation Guide
 *ESP32-C3 + Cloud Architecture for Sports Car Road Trip Logging*
 
@@ -705,26 +705,6 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 5 flashes + 1s pause, repeat   | ERROR — BMI160 not detected                         |
 | 6 flashes + 1s pause, repeat   | ERROR — Power monitor initialisation failed         |
 | Rapid flash then off           | Clean shutdown complete — safe to remove power      |
-
----
-
-## 10. Claude Code Implementation Prompt
-
-Implement a complete ESP32-C3 Arduino/PlatformIO project for a GPS data logger based on the attached technical specification. Target the ESP32-C3 Super Mini board. Create all source files defined in section 3.1, placing source files under `src/`.
-
-Use TinyGPSPlus for GPS parsing on UART0 (GPIO 20 RX, GPIO 21 TX). Configure the NEO-M8N for 10Hz navigation rate using UBX-CFG-RATE command on boot (`measRate=100ms`). Use the DFRobot BMI160 library (or register-level I2C) for the accelerometer on I2C (GPIO 0 SDA, GPIO 1 SCL, address 0x68). Configure the BMI160 FIFO at 50Hz and read it every 100ms in the main loop (~5 samples per read). Accumulate samples across 10 iterations, compute per-second summaries, then reset. No timer ISR. Use the U8g2 library for the SSD1315 OLED (address 0x3C, same I2C bus) — update display once per second (every 10th loop iteration). Use the SD library for micro SD card storage via SPI (CS=GPIO 7, CLK=GPIO 4, MOSI=GPIO 6, MISO=GPIO 5).
-
-Follow the boot sequence in section 3.4 exactly, including the device provisioning check in step 1 and the `gps_valid` flag logic from section 4.1. Implement chunked HTTP upload with 500-record batches as described in section 5.2. Use GPIO 8 (onboard blue LED, active LOW) for all status indications per section 9.
-
-The OLED display has five states as defined in section 2.6: main screen (satellite count, recording indicator, sync status with done/pending counts, SD free space), boot sync screen (WiFi status, file progress), waiting for fix screen (live satellite count), no-fix screen (NO FIX + REC indicator), and error screen (plain-text error message replacing LED patterns). Error messages display on the OLED AND flash the LED pattern in parallel. The display updates once per second (every 10th loop iteration). On boot errors, show the error on screen and halt.
-
-Power loss detection uses a FALLING edge interrupt on GPIO 3 with a voltage divider (R1=10kΩ, R2=4.7kΩ, 100nF filter across R2) monitoring the 5V rail. The 0.68F supercapacitor provides ~3 seconds of hold-up. The 10Hz main loop checks `shutdownRequired` every 100ms. The shutdown path calls `saveMetrics()` then `esp_deep_sleep_start()`. The `.log` file is already closed by the close-after-every-write pattern.
-
-All speed values are in mph. The GPS module outputs knots; convert to mph immediately on read (multiply by 1.15078). Distance values are in miles. Altitude is in metres.
-
-Device provisioning (`device_id`, WiFi SSID, WiFi password) uses the Preferences library for NVS storage, with a serial console prompt on first boot as described in section 3.3. USB CDC on Boot must be enabled for serial communication.
-
-Also create the Cloudflare Worker JavaScript for `/sync` and `/metrics` endpoints and the complete Supabase SQL migration file per section 6.4. Include a `platformio.ini` configured for `board = esp32-c3-devkitm-1` (or `lolin_c3_mini`) with all required library dependencies declared. Set `board_build.mcu = esp32c3` and `monitor_speed = 115200`.
 
 ---
 
