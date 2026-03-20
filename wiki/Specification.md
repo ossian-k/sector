@@ -2,7 +2,7 @@
 ### Technical Specification & Implementation Guide
 *ESP32-C3 + Cloud Architecture for Sports Car Road Trip Logging*
 
-**Version 2.9 | March 2026**
+**Version 3.0 | March 2026**
 
 ---
 
@@ -523,9 +523,10 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 |---------------|---------------------|-------------------------|------|
 | Ingest API    | Cloudflare Workers  | Free (100k req/day)     | £0   |
 | Database      | Cloudflare D1       | Workers Paid ($5/mo)    | ~£4  |
-| Analytics     | DuckDB (local)      | Post-trip analytics     | Free |
+| Analytics     | MotherDuck          | Post-trip analytics     | Free |
 | Sync Worker   | Cloudflare Workers (scheduled, every 5 min) | Included in $5/mo | £0 extra |
-| Visualisation | Grafana Cloud       | Free tier               | £0   |
+| Query API     | Cloudflare Worker /query endpoint | Workers Paid ($5/mo, included) | £0 extra |
+| Dashboard     | Custom web app (Cloudflare Pages) | Free tier              | £0   |
 | Route Replay  | Kepler.gl           | Free, browser-based     | £0   |
 
 ### 6.2 Data Flow
@@ -533,7 +534,7 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 ```
 ESP32-C3 → Cloudflare Worker (/sync, /metrics) → D1
 D1 → Scheduled Worker (every 5 min) → MotherDuck
-MotherDuck → Grafana Cloud / Leaderboard
+MotherDuck → Cloudflare Worker (/query) → Custom web app (Cloudflare Pages)
 ```
 
 ### 6.3 D1 Usage & Costs
@@ -625,6 +626,22 @@ CREATE TABLE IF NOT EXISTS devices (
   created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))  -- ISO8601
 );
 ```
+
+### 6.5 Query Endpoint
+
+The Worker exposes a `POST /query` endpoint that proxies arbitrary read-only SQL to MotherDuck and returns results as a JSON array of row objects.
+
+**Authentication:** Every request must include the header `X-Query-Password` matching the `QUERY_PASSWORD` Worker secret. Requests without a valid password return 401.
+
+**Read-only enforcement:** Two layers. First, a word-boundary regex rejects SQL containing write keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`, `REPLACE`, `ATTACH`, `DETACH`, `COPY`, `VACUUM`, `PRAGMA`) before the query is sent. Second, the connection uses the shared `MOTHERDUCK_CONNECTION_STRING`. After connecting, the Worker immediately executes `SET motherduck_readonly = true` to enforce read-only mode at the MotherDuck session level, independent of the keyword guard.
+
+**CORS:** All responses include `Access-Control-Allow-Origin: *` to permit requests from the Cloudflare Pages web app.
+
+**Limits:** SQL body capped at 4000 characters. Query timeout 25 seconds.
+
+**Secrets required:**
+- `QUERY_PASSWORD` — shared password known to all trip participants
+- `MOTHERDUCK_CONNECTION_STRING` — shared with the sync handler (no separate read-only token required)
 
 ---
 
@@ -764,3 +781,4 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 2.7     | March 2026 | Cloud backend changed from Supabase PostgreSQL to Cloudflare D1 (SQLite). Workers Paid plan required at 10Hz × 5 cars. Worker is ingest-only — no query endpoints. Post-trip analytics via DuckDB on local export. `peak_jerk` and `peak_throttle_aggression` promoted to live columns in `trip_metrics`. `/metrics` endpoint updated to 17-field CSV. Leaderboard view removed from operational schema. |
 | 2.8     | March 2026 | Added D1 → MotherDuck sync via scheduled Cloudflare Worker running every 5 minutes using Postgres wire protocol. Loop-until-caught-up logic handles boot sync catch-up scenario where a full day of data arrives at once. 25-second CPU guard ensures clean exit within Worker limits. `sync_state` table tracks per-table sync offset for resumable, idempotent sync across invocations. MotherDuck schema migration added. `wrangler.toml` updated with cron trigger and `nodejs_compat` flag. |
 | 2.9     | March 2026 | Added HDOP (horizontal dilution of precision) logging. `hdop` field added to `GPSRecord`, CSV log format (field 8, after `satellites`), D1/MotherDuck `gps_logs` table, and the `/sync` Worker endpoint (15→16 fields). Value is `-1` when the GPS module does not report a valid HDOP. D1 migration `002_add_hdop.sql` added. |
+| 3.0     | March 2026 | Added `/query` endpoint to Cloudflare Worker. Accepts arbitrary read-only SQL against MotherDuck via POST with `X-Query-Password` authentication. Read-only guard rejects write keywords. CORS enabled for Cloudflare Pages origin. Grafana removed from stack — MotherDuck is now the sole analytical layer. Custom web app (Cloudflare Pages) replaces Grafana as the dashboard and visualisation layer. `QUERY_PASSWORD` added as Worker secret. Read-only enforcement uses `SET motherduck_readonly = true` at session level via the shared `MOTHERDUCK_CONNECTION_STRING` — no separate read-only token required (not available on MotherDuck free tier). |

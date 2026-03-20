@@ -4,11 +4,13 @@
  * Endpoints:
  *   POST /sync     — ingest batch GPS log records from ESP32
  *   POST /metrics  — ingest daily trip metrics from ESP32
+ *   POST /query    — execute read-only SQL against MotherDuck (browser web app)
  *
- * Ingest only — no query endpoints. Post-trip analytics are run via
+ * Ingest only for device endpoints. Post-trip analytics are run via
  * MotherDuck (synced every 5 minutes by the scheduled handler below).
  */
 
+import { Client } from "pg";
 import { scheduledSync } from "./sync.js";
 
 export default {
@@ -37,6 +39,10 @@ export default {
         return new Response("Unauthorized", { status: 401 });
       }
       return handleMetrics(request, env.DB);
+    }
+
+    if (url.pathname === "/query") {
+      return handleQuery(request, env);
     }
 
     return new Response("Not Found", { status: 404 });
@@ -331,4 +337,96 @@ async function handleMetrics(request, db) {
     JSON.stringify({ ok: true }),
     { status: 200, headers: { "Content-Type": "application/json" } }
   );
+}
+
+// ---------------------------------------------------------------------------
+// POST /query
+//
+// Purpose: Execute arbitrary read-only SQL against MotherDuck from a browser
+//          hosted on a different origin (e.g. Cloudflare Pages web app).
+//
+// Auth: Requires X-Query-Password header matching env.QUERY_PASSWORD secret.
+//       Always enforced — no unauthenticated access is permitted.
+//
+// Read-only enforcement: Two layers —
+//   1. Write keyword guard: rejects SQL containing INSERT, UPDATE, DELETE,
+//      DROP, CREATE, ALTER, TRUNCATE, REPLACE, ATTACH, DETACH, COPY, VACUUM,
+//      or PRAGMA as whole words before the query is sent.
+//   2. Session-level: immediately after connect(), the handler executes
+//      SET motherduck_readonly = true, enforcing read-only mode at the
+//      MotherDuck session level independent of the keyword guard.
+//   Uses the shared MOTHERDUCK_CONNECTION_STRING (same as the sync handler).
+//
+// CORS: All responses include Access-Control-Allow-Origin: * so the endpoint
+//       can be called from any browser origin. OPTIONS preflight returns 204.
+// ---------------------------------------------------------------------------
+const WRITE_KEYWORD_RE = /\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|REPLACE|ATTACH|DETACH|COPY|VACUUM|PRAGMA)\b/;
+
+async function handleQuery(request, env) {
+  const corsHeaders = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-Query-Password",
+  };
+
+  // Handle CORS preflight.
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: corsHeaders });
+  }
+
+  const jsonError = (message, status) =>
+    new Response(JSON.stringify({ error: message }), {
+      status,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+
+  // Check QUERY_PASSWORD secret is configured.
+  if (!env.QUERY_PASSWORD) {
+    return jsonError("QUERY_PASSWORD secret not configured", 500);
+  }
+
+  // Authenticate via X-Query-Password header.
+  const provided = request.headers.get("X-Query-Password");
+  if (!provided || provided !== env.QUERY_PASSWORD) {
+    return new Response("Unauthorized", { status: 401, headers: corsHeaders });
+  }
+
+  // Read SQL from plain-text body.
+  const sql = await request.text();
+
+  if (!sql || !sql.trim()) {
+    return jsonError("Empty query", 400);
+  }
+  if (sql.length > 4000) {
+    return jsonError("Query too long", 400);
+  }
+
+  // Read-only guard — reject any SQL containing write keywords as whole words.
+  if (WRITE_KEYWORD_RE.test(sql.toUpperCase())) {
+    return jsonError("Write operations are not permitted", 400);
+  }
+
+  // Execute against MotherDuck using the shared connection string.
+  const client = new Client({
+    connectionString: env.MOTHERDUCK_CONNECTION_STRING,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 25_000,
+  });
+
+  try {
+    await client.connect();
+    // Enforce read-only mode at the session level as a second layer of defence.
+    await client.query("SET motherduck_readonly = true");
+    const result = await client.query(sql);
+    return new Response(JSON.stringify(result.rows), {
+      status: 200,
+      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    });
+  } catch (err) {
+    // Log the message only — never log env vars, connection strings, or passwords.
+    console.error("/query error:", err.message);
+    return jsonError(err.message, 500);
+  } finally {
+    await client.end();
+  }
 }

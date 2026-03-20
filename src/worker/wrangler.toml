@@ -11,3 +11,9 @@ binding = "DB"
 database_name = "sector-prod-db"
 database_id = "21542517-1215-460d-bf79-301ec800ebb9"
 migrations_dir = "migrations"
+
+# Secrets — set via `wrangler secret put` (never add values here):
+#   API_KEY                           — optional: protects /sync and /metrics ingest endpoints
+#   MOTHERDUCK_CONNECTION_STRING      — read-write MotherDuck connection (used by scheduled sync)
+#   QUERY_PASSWORD                    — shared password for web app /query access
+#   MOTHERDUCK_READ_CONNECTION_STRING — read-only MotherDuck service account connection string

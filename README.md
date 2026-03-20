@@ -147,8 +147,9 @@ wrangler d1 migrations apply sector-prod-db
 #    app.motherduck.com → Query editor
 
 # 3. Set secrets
-wrangler secret put API_KEY                        # optional: protects ingest endpoints
-wrangler secret put MOTHERDUCK_CONNECTION_STRING   # Settings → Connections → Postgres endpoint
+wrangler secret put API_KEY                      # optional: protects ingest endpoints
+wrangler secret put MOTHERDUCK_CONNECTION_STRING # Settings → Connections → Postgres endpoint
+wrangler secret put QUERY_PASSWORD               # shared password for web app /query access
 
 # 4. Deploy
 wrangler deploy
@@ -158,10 +159,13 @@ Paste the deployed Worker URL into `config.h` as above.
 
 ### Endpoints
 
-| Method | Path | Params | Body |
-|--------|------|--------|------|
-| POST | `/sync` | `device_id` | Newline-delimited CSV, 16 fields per line |
-| POST | `/metrics` | `device_id`, `date` (YYYY-MM-DD) | Single CSV line, 17 fields |
+| Method | Path | Params | Body | Auth header |
+|--------|------|--------|------|-------------|
+| POST | `/sync` | `device_id` | Newline-delimited CSV, 16 fields per line | `X-API-Key` |
+| POST | `/metrics` | `device_id`, `date` (YYYY-MM-DD) | Single CSV line, 17 fields | `X-API-Key` |
+| POST | `/query` | — | SQL string (`text/plain`) | `X-Query-Password` |
+
+Read-only mode is enforced at the MotherDuck session level via `SET motherduck_readonly = true` — no separate read-only token required.
 
 ### D1 → MotherDuck sync
 
