@@ -33,9 +33,10 @@ def flash_nvs(source, target, env):
         return
 
     esptool = env.subst("$UPLOADER")
+    python = env.subst("$PYTHONEXE")
 
     cmd = [
-        esptool,
+        python, esptool,
         "--chip", "esp32c3",
         "--port", upload_port,
         "--baud", "921600",

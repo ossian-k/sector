@@ -22,6 +22,9 @@ static String aesKeyHex;
 
 static bool gpsFixAcquired = false;
 static bool displayAvailable = false;
+static bool sdAvailable = false;
+static bool imuAvailable = false;
+static bool gpsAvailable = false;
 static int loopCounter = 0;
 static String currentLogPath;
 static AccelSummary lastAccelSummary = {0, 0, 0, 0, false};
@@ -126,6 +129,16 @@ void setup() {
     delay(500);  // Allow USB CDC to enumerate
     Serial.println("GPS Data Logger v2.1 — Booting...");
 
+    // ── Step 0: Initialise I2C + OLED (first for boot diagnostics) ───
+    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    displayAvailable = initDisplay();
+    if (displayAvailable) {
+        displayBootSplash();
+        Serial.println("OLED OK");
+    } else {
+        Serial.println("WARNING: OLED not detected, continuing without display");
+    }
+
     // ── Step 1: Check NVS for device provisioning ────────────────────
     preferences.begin(NVS_NAMESPACE, true);  // Read-only
     deviceId = preferences.getString(NVS_KEY_DEVICE_ID, "");
@@ -157,31 +170,31 @@ void setup() {
     Serial.println("Power monitor OK");
 
     // ── Step 3: Initialise SD card ───────────────────────────────────
-    if (!initSD()) {
-        bootError("SD CARD FAILED", 1);
-    }
-    Serial.println("SD card OK");
+    sdAvailable = initSD();
+    if (!sdAvailable) {
+        Serial.println("WARNING: SD card not found, logging disabled");
+        if (displayAvailable) displayError("NO SD CARD");
+        delay(2000);
+        if (displayAvailable) displayBootSplash();
+    } else {
+        Serial.println("SD card OK");
 
-    // ── Step 4: Create /logs directory ───────────────────────────────
-    if (!initLogsDir()) {
-        bootError("MKDIR FAILED", 2);
+        // ── Step 4: Create /logs directory ───────────────────────────
+        if (!initLogsDir()) {
+            bootError("MKDIR FAILED", 2);
+        }
+        Serial.println("/logs directory OK");
     }
-    Serial.println("/logs directory OK");
 
     // ── Step 5: Initialise BMI160 ────────────────────────────────────
-    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
-    if (!initAccel()) {
-        bootError("IMU ERROR", 5);
-    }
-    Serial.println("BMI160 OK");
-
-    // ── Step 6: Initialise OLED display ──────────────────────────────
-    displayAvailable = initDisplay();
-    if (displayAvailable) {
-        displayBootSplash();
-        Serial.println("OLED OK");
+    imuAvailable = initAccel();
+    if (imuAvailable) {
+        Serial.println("BMI160 OK");
     } else {
-        Serial.println("WARNING: OLED not detected, continuing without display");
+        Serial.println("WARNING: IMU not detected, continuing without accelerometer");
+        if (displayAvailable) displayError("IMU FAILED");
+        delay(2000);
+        if (displayAvailable) displayBootSplash();
     }
 
     // ── Step 7: Attempt WiFi connection ──────────────────────────────
@@ -222,10 +235,20 @@ void setup() {
     initBackgroundSync(deviceId, wifiSSID, wifiPassword);
 
     // ── Step 9: Initialise GPS ───────────────────────────────────────
-    if (!initGPS()) {
-        bootError("GPS ERROR", 3);
+    gpsAvailable = initGPS();
+    if (gpsAvailable) {
+        Serial.println("GPS UART OK");
+    } else {
+        Serial.println("WARNING: GPS not detected, continuing without GPS");
     }
-    Serial.println("GPS UART OK");
+
+    if (!gpsAvailable && !imuAvailable) {
+        bootError("NO SENSORS", 3);
+    } else if (!gpsAvailable) {
+        if (displayAvailable) displayError("GPS FAILED");
+        delay(2000);
+        if (displayAvailable) displayBootSplash();
+    }
 
     // ── Step 10: Wait for GPS fix ────────────────────────────────────
     Serial.println("Waiting for GPS fix...");
@@ -276,14 +299,17 @@ void setup() {
 
     // ── Step 13: Begin logging ───────────────────────────────────────
     initMetrics();
-    setMetricsDate(currentYear, currentMonth, currentDay);
-    currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
+    if (sdAvailable) {
+        setMetricsDate(currentYear, currentMonth, currentDay);
+        currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
+        Serial.printf("Logging to: %s\n", currentLogPath.c_str());
+    } else {
+        Serial.println("Logging disabled — no SD card");
+    }
 
     if (gpsFixAcquired) {
         ledOn();  // Solid LED = logging active with fix
     }
-
-    Serial.printf("Logging to: %s\n", currentLogPath.c_str());
     Serial.println("=== Main loop starting ===");
 }
 
@@ -296,7 +322,8 @@ void loop() {
     // ── Check shutdown flag ──────────────────────────────────────────
     if (shutdownRequired) {
         Serial.println("Power loss detected — shutting down");
-        saveMetrics();
+        if (displayAvailable) displayError("POWER LOSS");
+        if (sdAvailable) saveMetrics();
         executeShutdown();
         // Never returns
     }
@@ -321,25 +348,29 @@ void loop() {
         // ── Day rollover check ───────────────────────────────────────
         if (isNewDay(gpsRecord)) {
             Serial.println("Day rollover detected");
-            saveMetrics();
+            if (sdAvailable) saveMetrics();
             resetDailyMetrics();
             currentYear = gpsRecord.year;
             currentMonth = gpsRecord.month;
             currentDay = gpsRecord.day;
             setMetricsDate(currentYear, currentMonth, currentDay);
-            currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
-            resetSyncOffset(currentYear, currentMonth, currentDay);
+            if (sdAvailable) {
+                currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
+                resetSyncOffset(currentYear, currentMonth, currentDay);
+            }
         }
     }
 
     // ── Read BMI160 FIFO ─────────────────────────────────────────────
-    readAccelFIFO();  // ~5 samples accumulated
+    if (imuAvailable) readAccelFIFO();  // ~5 samples accumulated
 
     // ── Update metrics ───────────────────────────────────────────────
     updateMetrics(gpsRecord, lastAccelSummary);
 
     // ── Write record to SD card ──────────────────────────────────────
-    writeRecord(currentLogPath, gpsRecord, lastAccelSummary);
+    if (sdAvailable) {
+        writeRecord(currentLogPath, gpsRecord, lastAccelSummary);
+    }
 
     // ── Per-second processing (every 10th iteration) ─────────────────
     loopCounter++;
@@ -365,7 +396,9 @@ void loop() {
                     gpsRecord.speed_mph,
                     m.total_distance_miles,
                     backgroundSyncActive,
-                    recordsSyncedToday
+                    recordsSyncedToday,
+                    imuAvailable,
+                    gpsAvailable
                 );
             } else {
                 displayNoFix(gpsRecord.satellites);

@@ -15,15 +15,9 @@ static AccelSample latestSample = {0, 0, 0};
 static const float ACCEL_SCALE = 4.0f / 32768.0f;
 
 bool initAccel() {
-    // Initialise BMI160 at address 0x68
-    if (bmi160.softReset() != BMI160_OK) {
-        return false;
-    }
-
     if (bmi160.I2cInit(BMI160_I2C_ADDR) != BMI160_OK) {
         return false;
     }
-
     return true;
 }
 

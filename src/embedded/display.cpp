@@ -35,7 +35,8 @@ void displayBootSplash() {
 void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
                        int syncedCount, int pendingCount, float sdFreeGB,
                        float speedMph, float distanceMiles,
-                       bool bgSyncActive, uint32_t recordsSynced) {
+                       bool bgSyncActive, uint32_t recordsSynced,
+                       bool imuOk, bool gpsOk) {
     if (!displayOk) return;
     u8g2.clearBuffer();
 
@@ -63,14 +64,18 @@ void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
     snprintf(timeBuf, sizeof(timeBuf), "%02lu:%02lu:%02lu", h, m, s);
     u8g2.drawStr(76, 29, timeBuf);
 
-    // Row 3: Sync status
-    char syncBuf[28];
-    if (bgSyncActive) {
-        snprintf(syncBuf, sizeof(syncBuf), "SYNCING... %uk rec", (unsigned)(recordsSynced / 1000));
+    // Row 3: Sensor warnings if any, otherwise sync status
+    char row3Buf[28];
+    if (!imuOk || !gpsOk) {
+        snprintf(row3Buf, sizeof(row3Buf), "FAIL:%s%s",
+                 !gpsOk ? " GPS" : "",
+                 !imuOk ? " IMU" : "");
+    } else if (bgSyncActive) {
+        snprintf(row3Buf, sizeof(row3Buf), "SYNCING... %uk rec", (unsigned)(recordsSynced / 1000));
     } else {
-        snprintf(syncBuf, sizeof(syncBuf), "SYNC %d done %d left", syncedCount, pendingCount);
+        snprintf(row3Buf, sizeof(row3Buf), "SYNC %d done %d left", syncedCount, pendingCount);
     }
-    u8g2.drawStr(0, 44, syncBuf);
+    u8g2.drawStr(0, 44, row3Buf);
 
     // Row 4: SD free space, speed, distance
     char row4Buf[32];

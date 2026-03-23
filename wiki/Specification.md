@@ -31,7 +31,7 @@ A 0.96″ OLED display shows live telemetry (speed, satellites, G-force, trip di
 | Capacitor (transient) | 100µF 16V Electrolytic                    | Parallel with supercap | <£1          |
 | Capacitor (filter)    | 100nF ceramic                             | Across R2              | <£1          |
 | Resistor R1           | 10kΩ                                      | Voltage divider top    | <£1          |
-| Resistor R2           | 4.7kΩ                                     | Voltage divider bottom | <£1          |
+| Resistor R2           | 18kΩ                                      | Voltage divider bottom | <£1          |
 | Power Source          | Car USB adapter (5V)                      | USB-C                  | £2–5         |
 
 > **IMPORTANT:** The ESP32-C3 Super Mini uses the native USB Serial/JTAG interface — no CH340 or CP2102 chip. Both hardware UARTs are free for application use. The onboard blue LED is on GPIO 8 (active LOW).
@@ -68,7 +68,7 @@ Car USB adapter → ESP32-C3 USB-C port → 5V/GND pins
                                               |
                           0.68F 5.5V supercap + 100µF electrolytic (parallel)
                                               |
-                          R1 (10kΩ) ── GPIO 3 ── R2 (4.7kΩ) ── GND
+                          R1 (10kΩ) ── GPIO 3 ── R2 (18kΩ) ── GND
                                               |
                                           100nF (to GND)
 ```
@@ -93,18 +93,18 @@ The supercapacitor and 100µF electrolytic are soldered between the board's 5V a
 **Voltage divider calculations:**
 
 ```
-GPIO voltage at 5.00V rail = 5.00 × (4.7k / 14.7k) = 1.60V — HIGH ✓
-GPIO voltage at 4.75V rail = 4.75 × (4.7k / 14.7k) = 1.52V — HIGH ✓
-GPIO voltage at 4.38V rail = 4.38 × (4.7k / 14.7k) = 1.40V — threshold crossing
+GPIO voltage at 5.00V rail = 5.00 × (18k / 28k) = 3.21V — HIGH ✓ (below 3.3V GPIO max)
+GPIO voltage at 4.75V rail = 4.75 × (18k / 28k) = 3.05V — HIGH ✓
+GPIO voltage at 3.85V rail = 3.85 × (18k / 28k) = 2.48V — threshold crossing (VIH = 2.475V)
 
-Trigger fires at approximately 4.4V on the 5V rail
+Trigger fires at approximately 3.85V on the 5V rail
 ```
 
 **100nF filter capacitor across R2:**
 
 ```
-R_parallel = (10k × 4.7k) / (10k + 4.7k) = 3.2kΩ
-RC time constant = 3.2kΩ × 100nF = 0.32ms
+R_parallel = (10k × 18k) / (10k + 18k) = 6.43kΩ
+RC time constant = 6.43kΩ × 100nF = 0.64ms
 ```
 
 Filters USB switching noise faster than 0.32ms while responding instantly to real power loss.
