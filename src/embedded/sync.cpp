@@ -27,7 +27,7 @@ void disconnectWiFi() {
 }
 
 // Upload a single .log file in 500-record batches via chunked HTTP
-static bool uploadLogFile(const String &filePath, const String &deviceId) {
+static bool uploadLogFile(const String &filePath, const String &deviceId, const String &mac) {
     File file = SD.open(filePath, FILE_READ);
     if (!file) return false;
 
@@ -52,7 +52,7 @@ static bool uploadLogFile(const String &filePath, const String &deviceId) {
         if (recordCount >= UPLOAD_BATCH_SIZE) {
             // Send this batch
             HTTPClient http;
-            http.begin(SYNC_ENDPOINT + String("?device_id=") + deviceId);
+            http.begin(SYNC_ENDPOINT + String("?device_id=") + deviceId + "&mac=" + mac);
             http.addHeader("Content-Type", "text/csv");
             http.setTimeout(30000);
 
@@ -75,7 +75,7 @@ static bool uploadLogFile(const String &filePath, const String &deviceId) {
     // Send remaining records
     if (success && recordCount > 0) {
         HTTPClient http;
-        http.begin(SYNC_ENDPOINT + String("?device_id=") + deviceId);
+        http.begin(SYNC_ENDPOINT + String("?device_id=") + deviceId + "&mac=" + mac);
         http.addHeader("Content-Type", "text/csv");
         http.setTimeout(30000);
 
@@ -92,7 +92,7 @@ static bool uploadLogFile(const String &filePath, const String &deviceId) {
     return success;
 }
 
-int syncLogFiles(const String &deviceId,
+int syncLogFiles(const String &deviceId, const String &mac,
                  void (*displayCallback)(const char *filename, int current, int total)) {
     String files[32];
     int fileCount = getUnsyncedFiles(files, 32);
@@ -113,7 +113,7 @@ int syncLogFiles(const String &deviceId,
             displayCallback(filename.c_str(), i + 1, fileCount);
         }
 
-        if (uploadLogFile(files[i], deviceId)) {
+        if (uploadLogFile(files[i], deviceId, mac)) {
             markFileSynced(files[i]);
             synced++;
             Serial.printf("[sync] Upload OK: %s\n", filename.c_str());
@@ -126,7 +126,7 @@ int syncLogFiles(const String &deviceId,
 }
 
 // Upload a single .metrics file
-static bool uploadMetricsFile(const String &filePath, const String &deviceId) {
+static bool uploadMetricsFile(const String &filePath, const String &deviceId, const String &mac) {
     File file = SD.open(filePath, FILE_READ);
     if (!file) return false;
 
@@ -141,7 +141,7 @@ static bool uploadMetricsFile(const String &filePath, const String &deviceId) {
     String date = filename.substring(0, 10);  // YYYY-MM-DD
 
     HTTPClient http;
-    http.begin(METRICS_ENDPOINT + String("?device_id=") + deviceId + "&date=" + date);
+    http.begin(METRICS_ENDPOINT + String("?device_id=") + deviceId + "&mac=" + mac + "&date=" + date);
     http.addHeader("Content-Type", "text/csv");
     http.setTimeout(15000);
 
@@ -151,13 +151,13 @@ static bool uploadMetricsFile(const String &filePath, const String &deviceId) {
     return httpCode == 200;
 }
 
-int syncMetricsFiles(const String &deviceId) {
+int syncMetricsFiles(const String &deviceId, const String &mac) {
     String files[32];
     int fileCount = getUnsyncedMetricsFiles(files, 32);
 
     int synced = 0;
     for (int i = 0; i < fileCount; i++) {
-        if (uploadMetricsFile(files[i], deviceId)) {
+        if (uploadMetricsFile(files[i], deviceId, mac)) {
             synced++;
         }
     }
@@ -191,6 +191,7 @@ static int bgHttpCode = 0;
 
 // Credentials
 static String bgDeviceId;
+static String bgMac;
 static String bgSSID;
 static String bgPassword;
 
@@ -217,8 +218,9 @@ static void resetToIdle() {
     transitionTo(SYNC_IDLE);
 }
 
-void initBackgroundSync(const String &deviceId, const String &ssid, const String &password) {
+void initBackgroundSync(const String &deviceId, const String &mac, const String &ssid, const String &password) {
     bgDeviceId = deviceId;
+    bgMac = mac;
     bgSSID = ssid;
     bgPassword = password;
 
@@ -387,7 +389,7 @@ void syncTick() {
             }
 
             HTTPClient http;
-            http.begin(SYNC_ENDPOINT + String("?device_id=") + bgDeviceId);
+            http.begin(SYNC_ENDPOINT + String("?device_id=") + bgDeviceId + "&mac=" + bgMac);
             http.addHeader("Content-Type", "text/csv");
             http.setTimeout(30000);
 

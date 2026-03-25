@@ -14,18 +14,18 @@ void disconnectWiFi();
 // Sync all unsynced .log files via chunked HTTP upload
 // Calls displayCallback with file progress for OLED updates
 // Returns number of files successfully synced
-int syncLogFiles(const String &deviceId,
+int syncLogFiles(const String &deviceId, const String &mac,
                  void (*displayCallback)(const char *filename, int current, int total));
 
 // Upload .metrics files to server
 // Returns number of files successfully uploaded
-int syncMetricsFiles(const String &deviceId);
+int syncMetricsFiles(const String &deviceId, const String &mac);
 
 // ── Background sync ───────────────────────────────────────────────────
 
 // Initialise background sync state machine with WiFi credentials.
 // Call once from setup() after the boot sync block.
-void initBackgroundSync(const String &deviceId, const String &ssid, const String &password);
+void initBackgroundSync(const String &deviceId, const String &mac, const String &ssid, const String &password);
 
 // Advance the background sync state machine by one step.
 // Must be called once per main loop iteration. Returns within 80ms.

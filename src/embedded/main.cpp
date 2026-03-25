@@ -16,6 +16,7 @@
 // ── Global State ─────────────────────────────────────────────────────
 static Preferences preferences;
 static String deviceId;
+static String deviceMac;
 static String wifiSSID;
 static String wifiPassword;
 static String aesKeyHex;
@@ -158,7 +159,14 @@ void setup() {
     if (deviceId.length() == 0 || wifiSSID.length() == 0 || wifiPassword.length() == 0) {
         runProvisioning();
     }
-    Serial.printf("Device: %s\n", deviceId.c_str());
+    // Derive hardware MAC from eFuse — unique per chip, used as stable device identifier
+    uint64_t efuseMac = ESP.getEfuseMac();
+    char macBuf[13];
+    snprintf(macBuf, sizeof(macBuf), "%04x%08x",
+             (uint16_t)(efuseMac >> 32), (uint32_t)(efuseMac & 0xFFFFFFFF));
+    deviceMac = String(macBuf);
+
+    Serial.printf("Device: %s (MAC: %s)\n", deviceId.c_str(), deviceMac.c_str());
 
     // ── Step 1b: Initialise AES-128-GCM encryption ───────────────────
     if (aesKeyHex.length() == 0) {
@@ -216,11 +224,11 @@ void setup() {
         if (displayAvailable) {
             displayBootSync("connected", "", 0, 0);
         }
-        int synced = syncLogFiles(deviceId, displayAvailable ? syncDisplayCallback : nullptr);
+        int synced = syncLogFiles(deviceId, deviceMac, displayAvailable ? syncDisplayCallback : nullptr);
         Serial.printf("Synced %d log files\n", synced);
 
         // Also sync metrics files
-        int metricsSynced = syncMetricsFiles(deviceId);
+        int metricsSynced = syncMetricsFiles(deviceId, deviceMac);
         Serial.printf("Synced %d metrics files\n", metricsSynced);
 
         if (displayAvailable && synced > 0) {
@@ -240,7 +248,7 @@ void setup() {
     }
 
     // Initialise background sync state machine (always, regardless of boot sync result)
-    initBackgroundSync(deviceId, wifiSSID, wifiPassword);
+    initBackgroundSync(deviceId, deviceMac, wifiSSID, wifiPassword);
 
     // ── Step 9: Initialise GPS ───────────────────────────────────────
     gpsAvailable = initGPS();

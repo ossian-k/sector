@@ -7,6 +7,18 @@
 -- MotherDuck UI: https://app.motherduck.com → Query editor → paste and run.
 
 -- ============================================================
+-- devices
+-- ============================================================
+CREATE TABLE IF NOT EXISTS devices (
+  id         INTEGER PRIMARY KEY,
+  device_id  VARCHAR NOT NULL,
+  mac        VARCHAR,
+  first_seen TIMESTAMP DEFAULT now(),
+  last_seen  TIMESTAMP DEFAULT now(),
+  UNIQUE (device_id, mac)
+);
+
+-- ============================================================
 -- gps_logs
 -- ============================================================
 CREATE TABLE IF NOT EXISTS gps_logs (

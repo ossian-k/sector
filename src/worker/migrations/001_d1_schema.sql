@@ -9,10 +9,12 @@
 -- devices
 -- ============================================================
 CREATE TABLE IF NOT EXISTS devices (
-  device_id  TEXT PRIMARY KEY,
-  name       TEXT NOT NULL,
-  car        TEXT,
-  created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+  id         INTEGER PRIMARY KEY,
+  device_id  TEXT NOT NULL,
+  mac        TEXT,
+  first_seen TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  last_seen  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  UNIQUE (device_id, mac)
 );
 
 -- ============================================================

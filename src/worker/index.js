@@ -88,6 +88,27 @@ function decomposeG(avgX, avgY, headingDeg, speedMph, gpsValid) {
 }
 
 // ---------------------------------------------------------------------------
+// upsertDevice
+//
+// Each unique (device_id, mac) pair gets its own row — so reflashing a
+// device with a new name, or provisioning a new device with an existing
+// name, both produce a new row. INSERT OR IGNORE preserves first_seen;
+// the UPDATE refreshes last_seen for that exact provisioning pair.
+// ---------------------------------------------------------------------------
+async function upsertDevice(db, deviceId, mac) {
+  const now = new Date().toISOString();
+  await db.batch([
+    db.prepare(
+      `INSERT OR IGNORE INTO devices (device_id, mac, first_seen, last_seen)
+       VALUES (?, ?, ?, ?)`
+    ).bind(deviceId, mac ?? null, now, now),
+    db.prepare(
+      `UPDATE devices SET last_seen = ? WHERE device_id = ? AND mac IS ?`
+    ).bind(now, deviceId, mac ?? null),
+  ]);
+}
+
+// ---------------------------------------------------------------------------
 // POST /sync
 //
 // Body: newline-delimited CSV, exactly 16 fields per line:
@@ -95,7 +116,7 @@ function decomposeG(avgX, avgY, headingDeg, speedMph, gpsValid) {
 //   satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
 //   gps_valid, avg_x, avg_y, avg_z
 //
-// Query params: device_id (required)
+// Query params: device_id (required), mac (optional — eFuse MAC address)
 //
 // INSERT OR IGNORE silently skips duplicate (device_id, timestamp) pairs —
 // safe to retry the same batch on network error without producing duplicates.
@@ -105,10 +126,13 @@ function decomposeG(avgX, avgY, headingDeg, speedMph, gpsValid) {
 async function handleSync(request, db) {
   const url = new URL(request.url);
   const deviceId = url.searchParams.get("device_id");
+  const mac = url.searchParams.get("mac");
 
   if (!deviceId) {
     return new Response("Missing device_id query parameter", { status: 400 });
   }
+
+  await upsertDevice(db, deviceId, mac);
 
   const body = await request.text();
   if (!body.trim()) {
@@ -244,7 +268,8 @@ async function handleSync(request, db) {
 //   seconds_30_to_60, seconds_60_to_100, seconds_over_100, moving_seconds,
 //   stationary_seconds
 //
-// Query params: device_id (required), date as YYYY-MM-DD (required)
+// Query params: device_id (required), date as YYYY-MM-DD (required),
+//              mac (optional — eFuse MAC address)
 //
 // INSERT OR REPLACE upserts on (device_id, date) — safe to re-send updated
 // end-of-day metrics without leaving stale rows.
@@ -253,6 +278,7 @@ async function handleMetrics(request, db) {
   const url = new URL(request.url);
   const deviceId = url.searchParams.get("device_id");
   const date = url.searchParams.get("date");
+  const mac = url.searchParams.get("mac");
 
   if (!deviceId) {
     return new Response("Missing device_id query parameter", { status: 400 });
@@ -260,6 +286,8 @@ async function handleMetrics(request, db) {
   if (!date) {
     return new Response("Missing date query parameter", { status: 400 });
   }
+
+  await upsertDevice(db, deviceId, mac);
 
   const body = await request.text();
   if (!body.trim()) {
