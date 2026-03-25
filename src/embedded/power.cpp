@@ -3,20 +3,20 @@
 #include "metrics.h"
 #include <esp_sleep.h>
 
-volatile bool shutdownRequired = false;
-
-// ── ISR — IRAM_ATTR ensures execution from RAM during power instability ──
-static void IRAM_ATTR powerLossISR() {
-    shutdownRequired = true;
-}
-
 bool initPower() {
     pinMode(LED_PIN, OUTPUT);
     ledOff();
 
-    pinMode(POWER_MONITOR_PIN, INPUT);
-    attachInterrupt(digitalPinToInterrupt(POWER_MONITOR_PIN), powerLossISR, FALLING);
+    analogSetAttenuation(POWER_ADC_ATTENUATION);
     return true;
+}
+
+bool isPowerLost() {
+    return analogRead(POWER_MONITOR_PIN) < POWER_LOSS_THRESHOLD;
+}
+
+float readVoltage() {
+    return (analogRead(POWER_MONITOR_PIN) / (float)POWER_ADC_MAX) * POWER_ADC_VREF / POWER_DIVIDER_RATIO;
 }
 
 void ledOn() {

@@ -257,6 +257,43 @@ void test_timestamp_ms_from_millis() {
     TEST_ASSERT_EQUAL(12345UL, r.timestamp_ms);
 }
 
+// ── Tests: waitForFix shouldAbort callback ────────────────────────────
+
+static bool _abort_called = false;
+static int  _abort_call_count = 0;
+
+static bool abortImmediately() {
+    _abort_called = true;
+    _abort_call_count++;
+    return true;
+}
+
+static bool abortNever() { return false; }
+
+void test_wait_for_fix_exits_when_abort_returns_true() {
+    // No fix available; abort callback returns true immediately
+    _abort_called      = false;
+    _abort_call_count  = 0;
+    _mock_location_valid   = false;
+    _mock_satellites_value = 0;
+
+    bool result = waitForFix(5000, nullptr, abortImmediately);
+
+    TEST_ASSERT_FALSE(result);
+    TEST_ASSERT_TRUE(_abort_called);
+}
+
+void test_wait_for_fix_succeeds_when_abort_returns_false() {
+    // Fix available immediately; abort callback returns false
+    _mock_location_valid   = true;
+    _mock_satellites_valid = true;
+    _mock_satellites_value = MIN_SATELLITES;
+
+    bool result = waitForFix(5000, nullptr, abortNever);
+
+    TEST_ASSERT_TRUE(result);
+}
+
 // ── Entry point ───────────────────────────────────────────────────────
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -276,5 +313,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_timestamp_ms_from_millis);
     RUN_TEST(test_hdop_populated_when_valid);
     RUN_TEST(test_hdop_minus_one_when_invalid);
+    RUN_TEST(test_wait_for_fix_exits_when_abort_returns_true);
+    RUN_TEST(test_wait_for_fix_succeeds_when_abort_returns_false);
     return UNITY_END();
 }

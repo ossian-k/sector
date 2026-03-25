@@ -110,7 +110,12 @@ public:
     }
 
     void flush() {}
+
+    template<typename... Args>
+    void printf(const char* /*fmt*/, Args... /*args*/) {}
 };
+
+static HardwareSerial Serial(0);
 
 // ── ESP32 attributes ──────────────────────────────────────────────────────────
 #ifndef IRAM_ATTR
@@ -156,3 +161,12 @@ inline void attachInterrupt(int pin, void (*/*isr*/)(), int mode) {
     _mock_attach_interrupt_mode   = mode;
     _mock_attach_interrupt_called = true;
 }
+
+// ── ADC stubs ─────────────────────────────────────────────────────────────────
+typedef enum { ADC_0db = 0, ADC_2_5db = 1, ADC_6db = 2, ADC_11db = 3 } adc_attenuation_t;
+
+static int  _mock_adc_value          = 4095;  // default: rail healthy (above threshold)
+static bool _mock_analog_set_atten_called = false;
+
+inline int  analogRead(int /*pin*/)                      { return _mock_adc_value; }
+inline void analogSetAttenuation(adc_attenuation_t /*a*/) { _mock_analog_set_atten_called = true; }

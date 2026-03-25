@@ -22,7 +22,7 @@
 - C2: 100µF 16V Electrolytic Capacitor (radial)
 - C3: 100nF Ceramic Capacitor
 - R1: 10kΩ Resistor (0805 SMD or through-hole)
-- R2: 4.7kΩ Resistor (0805 SMD or through-hole)
+- R2: 10kΩ Resistor (0805 SMD or through-hole)
 
 ### Mounting Hardware
 - 4x M3 through-holes for carrier board corner mounting

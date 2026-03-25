@@ -82,11 +82,16 @@ void readGPS(GPSRecord &record) {
     record.timestamp_ms = millis();
 }
 
-bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount)) {
+bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount),
+                bool (*shouldAbort)()) {
     unsigned long start = millis();
     int lastSatCount = -1;
 
     while (millis() - start < timeoutMs) {
+        if (shouldAbort && shouldAbort()) {
+            return false;
+        }
+
         while (GPSSerial.available() > 0) {
             gps.encode(GPSSerial.read());
         }

@@ -26,7 +26,7 @@
 | Electrolytic capacitor | 1 | 100µF 16V | Radial through-hole | For transient handling |
 | Ceramic capacitor | 1 | 100nF | Through-hole or 0805 | Filter cap across R2 |
 | Resistor R1 | 1 | 10kΩ | Through-hole or 0805 | Voltage divider top |
-| Resistor R2 | 1 | 18kΩ | Through-hole or 0805 | Voltage divider bottom |
+| Resistor R2 | 1 | 10kΩ | Through-hole or 0805 | Voltage divider bottom |
 
 **For 5 units: 5 of each passive above**
 **Tip: Buy 10 of each passive — they're pennies and spares are useful**
@@ -165,7 +165,7 @@ Order modules first, work on firmware while waiting.**
 [ ] 10x 100µF 16V electrolytic capacitor
 [ ] 10x 100nF ceramic capacitor
 [ ] 10x 10kΩ resistor
-[ ] 10x 18kΩ resistor
+[ ] 10x 10kΩ resistor (×2 — used for both R1 and R2; one value covers both)
 [ ] 10x 40-pin female header strips
 [ ] 3x 40-pin male header strips (if modules don't include)
 [ ] 1x M2 nylon standoff assortment kit

@@ -10,7 +10,8 @@ enum DisplayState {
     DISPLAY_BOOT_SYNC,      // State 2: WiFi sync in progress
     DISPLAY_WAITING_FIX,    // State 3: Waiting for GPS fix
     DISPLAY_NO_FIX,         // State 4: No fix, logging with gps_valid=0
-    DISPLAY_ERROR           // State 5: Error screen
+    DISPLAY_ERROR,          // State 5: Error screen
+    DISPLAY_SHUTDOWN        // State 6: Shutdown triggered
 };
 
 // Initialise SSD1315 OLED display
@@ -20,13 +21,14 @@ bool initDisplay();
 // Show boot splash screen
 void displayBootSplash();
 
-// State 1 — Main screen: satellites, REC, sync status, SD free space, speed, distance
+// State 1 — Main screen: satellites, REC, sync status, SD free space, speed, distance, voltage
 // bgSyncActive: true = show "SYNCING... Nk rec"; false = show "SYNC X done Y left"
 void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
                        int syncedCount, int pendingCount, float sdFreeGB,
                        float speedMph, float distanceMiles,
                        bool bgSyncActive, uint32_t recordsSynced,
-                       bool imuOk, bool gpsOk);
+                       bool imuOk, bool gpsOk,
+                       float inputVoltage);
 
 // State 2 — Boot sync screen: WiFi status, current file, progress
 void displayBootSync(const char *wifiStatus, const char *currentFile,
@@ -40,6 +42,9 @@ void displayNoFix(int satellites);
 
 // State 5 — Error screen: error message
 void displayError(const char *errorMsg);
+
+// State 6 — Shutdown screen: triggered on power loss
+void displayShutdown(float voltage);
 
 // Check if display is available
 bool isDisplayAvailable();

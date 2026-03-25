@@ -229,7 +229,7 @@
   <!-- R2 -->
   <rect x="440" y="755" width="90" height="35" rx="4" fill="#eef8ee" stroke="#639922" stroke-width="1"/>
   <text x="485" y="772" text-anchor="middle" class="label-b">R2</text>
-  <text x="485" y="786" text-anchor="middle" class="val">18kΩ</text>
+  <text x="485" y="786" text-anchor="middle" class="val">10kΩ</text>
   <line x1="485" y1="730" x2="485" y2="755" class="wire-sig"/>
   <line x1="485" y1="790" x2="485" y2="840" class="wire-gnd"/>
   <circle cx="485" cy="840" r="3" fill="#444"/>

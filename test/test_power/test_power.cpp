@@ -1,21 +1,14 @@
 // Native unit tests for src/embedded/power.cpp
 //
 // Run with:  pio test -e native
-//
-// Strategy: include power.cpp directly into this translation unit so that
-// the volatile shutdownRequired flag and GPIO mock state are all accessible
-// without a separate linking step.
 
 // ── Stub globals (defined once, here, for the whole TU) ───────────────────────
-#include <Arduino.h>   // found in stubs/ — also provides GPIO mocks
+#include <Arduino.h>   // found in stubs/ — also provides GPIO and ADC mocks
 #include <esp_sleep.h> // found in stubs/ — provides _mock_deep_sleep_called
 
 unsigned long _mock_millis_val = 0;
 
 // ── Stubs for functions called by power.cpp but defined elsewhere ─────────────
-// saveMetrics() is declared in metrics.h and defined in metrics.cpp.
-// We provide a no-op here so that executeShutdown() can link without
-// pulling in the full metrics translation unit.
 void saveMetrics() {}
 
 // ── Unit under test ───────────────────────────────────────────────────────────
@@ -27,37 +20,49 @@ void saveMetrics() {}
 // ── Unity lifecycle ───────────────────────────────────────────────────────────
 
 void setUp() {
-    shutdownRequired             = false;
-    _mock_deep_sleep_called      = false;
-    _mock_attach_interrupt_called = false;
-    _mock_attach_interrupt_pin   = -1;
-    _mock_attach_interrupt_mode  = -1;
-    _mock_digital_writes.pin     = -1;
-    _mock_digital_writes.value   = -1;
+    _mock_deep_sleep_called           = false;
+    _mock_analog_set_atten_called     = false;
+    _mock_adc_value                   = 4095;  // healthy rail (above threshold)
+    _mock_digital_writes.pin          = -1;
+    _mock_digital_writes.value        = -1;
 }
 
 void tearDown() {}
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-void test_shutdown_flag_starts_false() {
-    // shutdownRequired is initialised to false at TU load; setUp resets it.
-    TEST_ASSERT_FALSE(shutdownRequired);
-}
-
-void test_shutdown_flag_set_directly() {
-    // Setting the flag directly simulates the observable effect of the ISR
-    // (the ISR itself is static and cannot be called from outside the TU).
-    shutdownRequired = true;
-    TEST_ASSERT_TRUE(shutdownRequired);
-}
-
-void test_init_power_attaches_interrupt() {
+void test_init_power_configures_adc_attenuation() {
     initPower();
 
-    TEST_ASSERT_TRUE(_mock_attach_interrupt_called);
-    TEST_ASSERT_EQUAL(POWER_MONITOR_PIN, _mock_attach_interrupt_pin);
-    TEST_ASSERT_EQUAL(FALLING,           _mock_attach_interrupt_mode);
+    TEST_ASSERT_TRUE(_mock_analog_set_atten_called);
+}
+
+void test_is_power_lost_returns_false_above_threshold() {
+    // ADC raw well above POWER_LOSS_THRESHOLD (2709) — rail healthy
+    _mock_adc_value = 3000;
+
+    TEST_ASSERT_FALSE(isPowerLost());
+}
+
+void test_is_power_lost_returns_false_at_threshold() {
+    // ADC raw exactly at threshold — not yet lost
+    _mock_adc_value = POWER_LOSS_THRESHOLD;
+
+    TEST_ASSERT_FALSE(isPowerLost());
+}
+
+void test_is_power_lost_returns_true_below_threshold() {
+    // ADC raw one count below threshold — power lost
+    _mock_adc_value = POWER_LOSS_THRESHOLD - 1;
+
+    TEST_ASSERT_TRUE(isPowerLost());
+}
+
+void test_is_power_lost_returns_true_at_zero() {
+    // ADC raw at zero — rail collapsed
+    _mock_adc_value = 0;
+
+    TEST_ASSERT_TRUE(isPowerLost());
 }
 
 void test_execute_shutdown_calls_deep_sleep() {
@@ -80,15 +85,41 @@ void test_led_off_sets_pin_high() {
     TEST_ASSERT_EQUAL(HIGH,    _mock_digital_writes.value);
 }
 
+void test_read_voltage_at_threshold_is_approx_loss_voltage() {
+    // ADC at POWER_LOSS_THRESHOLD → voltage should be ~POWER_LOSS_VOLTAGE
+    _mock_adc_value = POWER_LOSS_THRESHOLD;
+    float v = readVoltage();
+    // Allow ±0.05V for integer truncation in the threshold constant
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, POWER_LOSS_VOLTAGE, v);
+}
+
+void test_read_voltage_at_max_adc_returns_max_rail() {
+    // ADC at 4095 → V_gpio = 3.1V → V_rail = 6.2V
+    _mock_adc_value = 4095;
+    float v = readVoltage();
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 6.2f, v);
+}
+
+void test_read_voltage_at_zero_returns_zero() {
+    _mock_adc_value = 0;
+    float v = readVoltage();
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, v);
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 int main(int /*argc*/, char** /*argv*/) {
     UNITY_BEGIN();
-    RUN_TEST(test_shutdown_flag_starts_false);
-    RUN_TEST(test_shutdown_flag_set_directly);
-    RUN_TEST(test_init_power_attaches_interrupt);
+    RUN_TEST(test_init_power_configures_adc_attenuation);
+    RUN_TEST(test_is_power_lost_returns_false_above_threshold);
+    RUN_TEST(test_is_power_lost_returns_false_at_threshold);
+    RUN_TEST(test_is_power_lost_returns_true_below_threshold);
+    RUN_TEST(test_is_power_lost_returns_true_at_zero);
     RUN_TEST(test_execute_shutdown_calls_deep_sleep);
     RUN_TEST(test_led_on_sets_pin_low);
     RUN_TEST(test_led_off_sets_pin_high);
+    RUN_TEST(test_read_voltage_at_threshold_is_approx_loss_voltage);
+    RUN_TEST(test_read_voltage_at_max_adc_returns_max_rail);
+    RUN_TEST(test_read_voltage_at_zero_returns_zero);
     return UNITY_END();
 }

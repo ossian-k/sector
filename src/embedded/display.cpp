@@ -36,7 +36,8 @@ void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
                        int syncedCount, int pendingCount, float sdFreeGB,
                        float speedMph, float distanceMiles,
                        bool bgSyncActive, uint32_t recordsSynced,
-                       bool imuOk, bool gpsOk) {
+                       bool imuOk, bool gpsOk,
+                       float inputVoltage) {
     if (!displayOk) return;
     u8g2.clearBuffer();
 
@@ -77,10 +78,10 @@ void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
     }
     u8g2.drawStr(0, 44, row3Buf);
 
-    // Row 4: SD free space, speed, distance
+    // Row 4: input voltage, SD free space, speed, distance
     char row4Buf[32];
-    snprintf(row4Buf, sizeof(row4Buf), "SD %.1fGB %dmph %dmi",
-             sdFreeGB, (int)speedMph, (int)distanceMiles);
+    snprintf(row4Buf, sizeof(row4Buf), "%.1fV SD%.1fG %dmph %dmi",
+             inputVoltage, sdFreeGB, (int)speedMph, (int)distanceMiles);
     u8g2.drawStr(0, 60, row4Buf);
 
     u8g2.sendBuffer();
@@ -154,6 +155,29 @@ void displayError(const char *errorMsg) {
     // Error message
     u8g2.setFont(u8g2_font_helvR08_tr);
     u8g2.drawStr(0, 40, errorMsg);
+
+    u8g2.sendBuffer();
+}
+
+void displayShutdown(float voltage) {
+    if (!displayOk) return;
+    u8g2.clearBuffer();
+
+    // Inverted [SHUTDOWN] badge
+    u8g2.setFont(u8g2_font_helvB08_tr);
+    u8g2.setDrawColor(1);
+    u8g2.drawBox(0, 0, 128, 16);
+    u8g2.setDrawColor(0);
+    u8g2.drawStr(20, 12, "[SHUTDOWN]");
+    u8g2.setDrawColor(1);
+
+    u8g2.setFont(u8g2_font_helvR08_tr);
+    u8g2.drawStr(0, 34, "Power loss detected");
+    u8g2.drawStr(0, 48, "Saving data...");
+
+    char vBuf[16];
+    snprintf(vBuf, sizeof(vBuf), "V_in: %.2fV", voltage);
+    u8g2.drawStr(0, 62, vBuf);
 
     u8g2.sendBuffer();
 }

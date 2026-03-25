@@ -31,7 +31,7 @@ A 0.96″ OLED display shows live telemetry (speed, satellites, G-force, trip di
 | Capacitor (transient) | 100µF 16V Electrolytic                    | Parallel with supercap | <£1          |
 | Capacitor (filter)    | 100nF ceramic                             | Across R2              | <£1          |
 | Resistor R1           | 10kΩ                                      | Voltage divider top    | <£1          |
-| Resistor R2           | 18kΩ                                      | Voltage divider bottom | <£1          |
+| Resistor R2           | 10kΩ                                      | Voltage divider bottom | <£1          |
 | Power Source          | Car USB adapter (5V)                      | USB-C                  | £2–5         |
 
 > **IMPORTANT:** The ESP32-C3 Super Mini uses the native USB Serial/JTAG interface — no CH340 or CP2102 chip. Both hardware UARTs are free for application use. The onboard blue LED is on GPIO 8 (active LOW).
@@ -68,7 +68,7 @@ Car USB adapter → ESP32-C3 USB-C port → 5V/GND pins
                                               |
                           0.68F 5.5V supercap + 100µF electrolytic (parallel)
                                               |
-                          R1 (10kΩ) ── GPIO 3 ── R2 (18kΩ) ── GND
+                          R1 (10kΩ) ── GPIO 3 ── R2 (10kΩ) ── GND
                                               |
                                           100nF (to GND)
 ```
@@ -93,46 +93,54 @@ The supercapacitor and 100µF electrolytic are soldered between the board's 5V a
 **Voltage divider calculations:**
 
 ```
-GPIO voltage at 5.00V rail = 5.00 × (18k / 28k) = 3.21V — HIGH ✓ (below 3.3V GPIO max)
-GPIO voltage at 4.75V rail = 4.75 × (18k / 28k) = 3.05V — HIGH ✓
-GPIO voltage at 3.85V rail = 3.85 × (18k / 28k) = 2.48V — threshold crossing (VIH = 2.475V)
+POWER_R1_KOHM = POWER_R2_KOHM = 10kΩ
+POWER_DIVIDER_RATIO = R2 / (R1 + R2) = 0.5
 
-Trigger fires at approximately 3.85V on the 5V rail
+GPIO voltage at 5.00V rail = 5.00 × 0.5 = 2.50V — below 3.3V GPIO max ✓
+GPIO voltage at 4.75V rail = 4.75 × 0.5 = 2.375V
+GPIO voltage at 4.10V rail = 4.10 × 0.5 = 2.05V — software trigger point
+
+ADC raw at 2.05V (12-bit, POWER_ADC_VREF = 3.1V, POWER_ADC_MAX = 4095):
+  2.05 / 3.1 × 4095 = ~2709
+
+isPowerLost() returns true when analogRead(GPIO 3) < POWER_LOSS_THRESHOLD
+POWER_LOSS_THRESHOLD is derived at compile time from POWER_LOSS_VOLTAGE,
+POWER_DIVIDER_RATIO, POWER_ADC_VREF, and POWER_ADC_MAX (all in config.h).
+readVoltage() uses the same constants to convert raw ADC to rail voltage.
 ```
 
 **100nF filter capacitor across R2:**
 
 ```
-R_parallel = (10k × 18k) / (10k + 18k) = 6.43kΩ
-RC time constant = 6.43kΩ × 100nF = 0.64ms
+R_parallel = (10k × 10k) / (10k + 10k) = 5.0kΩ
+RC time constant = 5.0kΩ × 100nF = 0.5ms
 ```
 
-Filters USB switching noise faster than 0.32ms while responding instantly to real power loss.
+Filters USB switching noise while responding to real power loss within one ADC poll interval (100ms).
 
 **Hold-up time from supercapacitor:**
 
 ```
 t = C × ΔV / I
 
-From trigger (4.4V) to regulator dropout (~3.5V):
-  Worst case: 0.68 × (4.4 - 3.5) / 0.191 = ~3.2 seconds
-  Typical:    0.68 × (4.4 - 3.5) / 0.092 = ~6.7 seconds
+From trigger (4.1V) to regulator dropout (~3.5V):
+  Worst case: 0.68 × (4.1 - 3.5) / 0.191 = ~2.14 seconds
+  Typical:    0.68 × (4.1 - 3.5) / 0.092 = ~4.43 seconds
 ```
 
 **Shutdown sequence timing:**
 
 ```
-1. ISR fires, sets shutdownRequired flag          ~1µs
-2. Main loop detects flag (within 100ms)          0–100ms
-3. saveMetrics() — write .metrics file            ~15ms
-4. esp_deep_sleep_start()                         ~1ms
+1. ADC poll detects power loss (within 100ms)     0–100ms
+2. saveMetrics() — write .metrics file            ~15ms
+3. esp_deep_sleep_start()                         ~1ms
 
 Total:                                            ~116ms worst case
-Available hold-up from trigger:                   ~3200ms worst case
-Margin:                                           ~3084ms
+Available hold-up from trigger:                   ~2140ms worst case
+Margin:                                           ~2024ms
 ```
 
-> **Note:** With 10Hz logging, the shutdown flag is checked every 100ms — giving over 2 seconds of margin. The .log file is already closed (close-after-every-write pattern), so no `file.close()` is needed in the shutdown path.
+> **Note:** With 10Hz logging, `isPowerLost()` is called every 100ms. The .log file is already closed (close-after-every-write pattern), so no `file.close()` is needed in the shutdown path.
 
 ### 2.4 GPS Module Notes
 
@@ -150,7 +158,7 @@ Configured to ±4G full scale range at 50Hz. The BMI160's internal FIFO accumula
 
 ### 2.6 OLED Display Notes
 
-The SSD1315 0.96″ 128×64 OLED display provides at-a-glance status. It shares the I2C bus with the BMI160 (address 0x3C vs 0x68). The display is updated once per second (every 10th loop iteration at 10Hz). Five display states are defined below.
+The SSD1315 0.96″ 128×64 OLED display provides at-a-glance status. It shares the I2C bus with the BMI160 (address 0x3C vs 0x68). The display is updated once per second (every 10th loop iteration at 10Hz). Six display states are defined below.
 
 **State 1 — Main screen (normal logging)**
 
@@ -161,14 +169,14 @@ Default screen during active logging. All four rows are always visible.
 │ 12 SAT [3D]                │  Row 1: satellite count (large) + fix badge
 │ ● REC  01:42:15            │  Row 2: recording dot + elapsed time
 │ SYNC  2 done  3 left       │  Row 3: synced + pending file counts
-│ SD 6.2GB  54mph  38mi      │  Row 4: SD free space, speed, distance
+│ 5.1V SD6.2G  54mph  38mi   │  Row 4: input voltage, SD free space, speed, distance
 └────────────────────────────┘
 ```
 
 - **Row 1:** Satellite count in the largest font. Fix badge shows `3D`, `2D`, or `--` (no fix).
 - **Row 2:** Recording dot blinks on each SD write (appears solid at 10Hz). Elapsed time since logging started.
 - **Row 3:** Sync status. While background sync is idle: "SYNC N done N left" (`.log.synced` count and pending `.log` count). While background sync is actively uploading: "SYNCING... Nk rec" (records synced so far today).
-- **Row 4:** SD card free space. Speed and trip distance shown dimmer as bonus info.
+- **Row 4:** Live 5V rail voltage (from ADC via voltage divider), SD free space, speed, and trip distance.
 
 **State 2 — Boot sync screen**
 
@@ -230,6 +238,24 @@ Shown when a critical error is detected during boot or runtime.
 - Error message persists on screen until device is power-cycled.
 - LED patterns still flash in parallel as fallback if the OLED itself has failed.
 
+**State 6 — Shutdown screen**
+
+Shown immediately when power loss is detected, before `saveMetrics()` and deep sleep.
+
+```
+┌────────────────────────────┐
+│ [SHUTDOWN]                 │  Inverted badge
+│ Power loss detected        │
+│ Saving data...             │
+│ V_in: 4.02V                │  Rail voltage at point of trigger
+└────────────────────────────┘
+```
+
+- Displayed as soon as `isPowerLost()` returns true, before any file I/O.
+- Shows the rail voltage read at the moment of trigger — useful for diagnosing marginal power supplies.
+- The supercapacitor provides >2 seconds of hold-up after trigger, so the screen is visible for several seconds before deep sleep.
+- Power loss is also checked during the blocking `waitForFix()` loop (State 3) via a `shouldAbort` callback polled every 100ms, so the shutdown screen is shown correctly even before a GPS fix is acquired.
+
 ---
 
 ## 3. Firmware Architecture
@@ -245,7 +271,7 @@ project/
     ├── gps.cpp / .h        — GPS parsing via TinyGPSPlus
     ├── storage.cpp / .h    — SD card, file management
     ├── sync.cpp / .h       — WiFi connection, chunked batch upload
-    ├── power.cpp / .h      — ISR, supercapacitor shutdown, LED signals
+    ├── power.cpp / .h      — ADC power monitor, supercapacitor shutdown, LED signals
     ├── accel.cpp / .h      — BMI160 FIFO polling, per-second summaries
     ├── metrics.cpp / .h    — Derived metrics, performance events
     └── display.cpp / .h    — SSD1315 OLED rendering
@@ -267,6 +293,11 @@ project/
 | `I2C_SCL_PIN`        | 1       | Shared I2C SCL (BMI160 + OLED)   |
 | `ACCEL_SAMPLE_RATE_HZ` | 50    | BMI160 internal ODR              |
 | `POWER_MONITOR_PIN`  | 3       | Voltage divider ADC input        |
+| `POWER_R1_KOHM`      | 10.0    | Voltage divider top resistor (kΩ) |
+| `POWER_R2_KOHM`      | 10.0    | Voltage divider bottom resistor (kΩ) |
+| `POWER_DIVIDER_RATIO`| 0.5     | Derived: R2 / (R1 + R2)         |
+| `POWER_ADC_VREF`     | 3.1     | ADC reference voltage at 11dB (V) |
+| `POWER_ADC_MAX`      | 4095    | 12-bit ADC full scale            |
 | `LED_PIN`            | 8       | Onboard blue LED (active LOW)    |
 | `GPS_FIX_TIMEOUT_MS` | 300000  | 5 minute GPS fix timeout         |
 | `UPLOAD_BATCH_SIZE`  | 500     | Records per HTTP batch           |
@@ -359,7 +390,7 @@ Per-car environments live in `platformio.local.ini`, which is gitignored to keep
 loopCounter = 0
 
 loop():
-  if (shutdownRequired) → saveMetrics() → executeShutdown()
+  if (isPowerLost()) → saveMetrics() → executeShutdown()
 
   syncTick()        — advance background sync state machine one step (non-blocking)
 
@@ -377,14 +408,14 @@ loop():
 
   if (loopCounter >= 10):         — once per second
     computeAccelSummary(AccelBuffer)      — max G, RMS, etc. from ~50 samples
-    updateDisplay(gps, accel, metrics)    — refresh OLED
+    updateDisplay(gps, accel, metrics, readVoltage())  — refresh OLED (incl. live voltage)
     resetAccelBuffer()
     loopCounter = 0
 
   delay(100)
 ```
 
-> **Note:** GPS records are written at 10Hz (every 100ms). The BMI160 FIFO is read each iteration (~5 samples), accumulated across 10 iterations, then summarised once per second. The OLED updates once per second to avoid wasting I2C bandwidth. `syncTick()` executes one non-blocking state-machine step per tick — it never delays the loop. The supercapacitor provides ~3.2 seconds of worst-case hold-up, so even with the flag checked every 100ms, there is ample margin.
+> **Note:** GPS records are written at 10Hz (every 100ms). The BMI160 FIFO is read each iteration (~5 samples), accumulated across 10 iterations, then summarised once per second. The OLED updates once per second to avoid wasting I2C bandwidth. `syncTick()` executes one non-blocking state-machine step per tick — it never delays the loop. The supercapacitor provides ~2.1 seconds of worst-case hold-up from the 4.1V trigger point, so even with `isPowerLost()` polled every 100ms, there is ample margin.
 
 ### 3.6 Power Loss Handling
 
@@ -392,9 +423,9 @@ Two complementary layers:
 
 - **Layer 1 — File close after every write:** SD file opened in append mode, one record written, immediately closed. Worst-case loss is a single in-progress record. No file handle is left open between loop iterations.
 
-- **Layer 2 — Supercapacitor hold-up with interrupt:** The 0.68F supercapacitor on the 5V rail provides ~3–7 seconds of hold-up energy after USB power is removed. A FALLING edge interrupt on GPIO 3 fires when the 5V rail drops to ~4.4V. ISR sets `volatile bool shutdownRequired` only — no file I/O in ISR. Main loop detects the flag, calls `saveMetrics()`, and enters deep sleep.
+- **Layer 2 — Supercapacitor hold-up with ADC polling:** The 0.68F supercapacitor on the 5V rail provides ~2–4 seconds of hold-up energy after USB power is removed. `isPowerLost()` is called once per main loop iteration (100ms). It reads `analogRead(GPIO 3)` and returns `true` when the raw value falls below `POWER_LOSS_THRESHOLD` (2709), corresponding to the 5V rail dropping below 4.1V. When detected, the main loop calls `displayShutdown(readVoltage())` to show the shutdown screen (State 6), then calls `saveMetrics()` and enters deep sleep. `readVoltage()` converts the raw ADC reading to the actual rail voltage (`V_rail = raw / 4095 × 3.1V / 0.5`) and is also called once per second to show the live voltage on the main screen (State 1, Row 4).
 
-ISR is `IRAM_ATTR` decorated to ensure execution from RAM during power instability.
+ADC polling gives a precise, software-defined trigger voltage (4.1V), unlike a digital interrupt whose trigger point is unpredictable within the VIL–VIH window.
 
 ---
 

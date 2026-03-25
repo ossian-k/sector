@@ -95,6 +95,17 @@ static void satUpdateCallback(int satCount) {
     ledOff();
 }
 
+// ── Power loss abort check — used during blocking waitForFix() ───────
+// Called every 100ms by waitForFix(); shows shutdown screen and sleeps.
+// Never returns if power loss is detected.
+static bool powerLossAbortCheck() {
+    if (!isPowerLost()) return false;
+    if (displayAvailable) displayShutdown(readVoltage());
+    if (sdAvailable) saveMetrics();
+    executeShutdown();
+    return true;  // unreachable — executeShutdown() never returns
+}
+
 // ── Day rollover check ──────────────────────────────────────────────
 static bool isNewDay(const GPSRecord &gps) {
     if (!gps.gps_valid || gps.year == 0) return false;
@@ -256,7 +267,7 @@ void setup() {
         displayWaitingForFix(0);
     }
 
-    gpsFixAcquired = waitForFix(GPS_FIX_TIMEOUT_MS, satUpdateCallback);
+    gpsFixAcquired = waitForFix(GPS_FIX_TIMEOUT_MS, satUpdateCallback, powerLossAbortCheck);
 
     if (gpsFixAcquired) {
         Serial.println("GPS fix acquired");
@@ -319,10 +330,10 @@ void setup() {
 void loop() {
     unsigned long loopStart = millis();
 
-    // ── Check shutdown flag ──────────────────────────────────────────
-    if (shutdownRequired) {
+    // ── Check for power loss ─────────────────────────────────────────
+    if (isPowerLost()) {
         Serial.println("Power loss detected — shutting down");
-        if (displayAvailable) displayError("POWER LOSS");
+        if (displayAvailable) displayShutdown(readVoltage());
         if (sdAvailable) saveMetrics();
         executeShutdown();
         // Never returns
@@ -398,7 +409,8 @@ void loop() {
                     backgroundSyncActive,
                     recordsSyncedToday,
                     imuAvailable,
-                    gpsAvailable
+                    gpsAvailable,
+                    readVoltage()
                 );
             } else {
                 displayNoFix(gpsRecord.satellites);

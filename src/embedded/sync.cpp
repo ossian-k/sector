@@ -52,15 +52,15 @@ static bool uploadLogFile(const String &filePath, const String &deviceId) {
         if (recordCount >= UPLOAD_BATCH_SIZE) {
             // Send this batch
             HTTPClient http;
-            http.begin(SYNC_ENDPOINT);
+            http.begin(SYNC_ENDPOINT + String("?device_id=") + deviceId);
             http.addHeader("Content-Type", "text/csv");
-            http.addHeader("X-Device-ID", deviceId);
             http.setTimeout(30000);
 
             int httpCode = http.POST(batch);
             http.end();
 
             if (httpCode != 200) {
+                Serial.printf("[sync] HTTP %d on batch upload\n", httpCode);
                 success = false;
                 break;
             }
@@ -75,15 +75,15 @@ static bool uploadLogFile(const String &filePath, const String &deviceId) {
     // Send remaining records
     if (success && recordCount > 0) {
         HTTPClient http;
-        http.begin(SYNC_ENDPOINT);
+        http.begin(SYNC_ENDPOINT + String("?device_id=") + deviceId);
         http.addHeader("Content-Type", "text/csv");
-        http.addHeader("X-Device-ID", deviceId);
         http.setTimeout(30000);
 
         int httpCode = http.POST(batch);
         http.end();
 
         if (httpCode != 200) {
+            Serial.printf("[sync] HTTP %d on final batch upload\n", httpCode);
             success = false;
         }
     }
@@ -99,11 +99,15 @@ int syncLogFiles(const String &deviceId,
 
     if (fileCount == 0) return 0;
 
+    Serial.printf("[sync] Found %d unsynced log file(s)\n", fileCount);
+
     int synced = 0;
     for (int i = 0; i < fileCount; i++) {
         // Extract filename from path for display
         int lastSlash = files[i].lastIndexOf('/');
         String filename = (lastSlash >= 0) ? files[i].substring(lastSlash + 1) : files[i];
+
+        Serial.printf("[sync] Uploading %s\n", filename.c_str());
 
         if (displayCallback) {
             displayCallback(filename.c_str(), i + 1, fileCount);
@@ -112,6 +116,9 @@ int syncLogFiles(const String &deviceId,
         if (uploadLogFile(files[i], deviceId)) {
             markFileSynced(files[i]);
             synced++;
+            Serial.printf("[sync] Upload OK: %s\n", filename.c_str());
+        } else {
+            Serial.printf("[sync] Upload FAILED: %s\n", filename.c_str());
         }
     }
 
@@ -134,10 +141,8 @@ static bool uploadMetricsFile(const String &filePath, const String &deviceId) {
     String date = filename.substring(0, 10);  // YYYY-MM-DD
 
     HTTPClient http;
-    http.begin(METRICS_ENDPOINT);
+    http.begin(METRICS_ENDPOINT + String("?device_id=") + deviceId + "&date=" + date);
     http.addHeader("Content-Type", "text/csv");
-    http.addHeader("X-Device-ID", deviceId);
-    http.addHeader("X-Date", date);
     http.setTimeout(15000);
 
     int httpCode = http.POST(content);
@@ -382,9 +387,8 @@ void syncTick() {
             }
 
             HTTPClient http;
-            http.begin(SYNC_ENDPOINT);
+            http.begin(SYNC_ENDPOINT + String("?device_id=") + bgDeviceId);
             http.addHeader("Content-Type", "text/csv");
-            http.addHeader("X-Device-ID", bgDeviceId);
             http.setTimeout(30000);
 
             bgHttpCode = http.POST(*batchBuffer);

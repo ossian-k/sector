@@ -12,8 +12,20 @@
 #define I2C_SDA_PIN         0       // Shared I2C SDA (BMI160 + OLED)
 #define I2C_SCL_PIN         1       // Shared I2C SCL (BMI160 + OLED)
 
-#define POWER_MONITOR_PIN   3       // Voltage divider ADC input (FALLING edge)
+#define POWER_MONITOR_PIN   3       // Voltage divider ADC input (ADC1_CH3)
 #define LED_PIN             8       // Onboard blue LED (active LOW)
+
+// ── Power Monitor ADC ────────────────────────────────────────────────
+// R1 = 10kΩ, R2 = 10kΩ → divider ratio 0.5 → V_gpio = V_rail × 0.5
+// 11dB attenuation → 0–3.1V input range → 12-bit (0–4095)
+#define POWER_R1_KOHM           10.0f       // Voltage divider top resistor (kΩ)
+#define POWER_R2_KOHM           10.0f       // Voltage divider bottom resistor (kΩ)
+#define POWER_DIVIDER_RATIO     (POWER_R2_KOHM / (POWER_R1_KOHM + POWER_R2_KOHM))
+#define POWER_ADC_VREF          3.1f        // ADC reference voltage at 11dB attenuation (V)
+#define POWER_ADC_MAX           4095        // 12-bit ADC full scale
+#define POWER_ADC_ATTENUATION   ADC_11db    // 0–3.1V input range
+#define POWER_LOSS_VOLTAGE      4.10f       // 5V rail voltage that triggers shutdown (V)
+#define POWER_LOSS_THRESHOLD    ((int)((POWER_LOSS_VOLTAGE * POWER_DIVIDER_RATIO / POWER_ADC_VREF) * POWER_ADC_MAX))
 
 // ── GPS Configuration ────────────────────────────────────────────────
 #define GPS_BAUD            9600    // NEO-M8N default baud rate
@@ -56,8 +68,8 @@
 #define METRICS_EXTENSION   ".metrics"
 
 // ── Sync endpoint (update with your Cloudflare Worker URL) ──────────
-#define SYNC_ENDPOINT       "https://your-worker.workers.dev/sync"
-#define METRICS_ENDPOINT    "https://your-worker.workers.dev/metrics"
+#define SYNC_ENDPOINT       "https://sector.example.workers.dev/sync"
+#define METRICS_ENDPOINT    "https://sector.example.workers.dev/metrics"
 
 // ── NVS Namespace ───────────────────────────────────────────────────
 #define NVS_NAMESPACE       "sector"

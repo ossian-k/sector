@@ -32,8 +32,13 @@ void configureGPS10Hz();
 void readGPS(GPSRecord &record);
 
 // Wait for GPS fix with minimum satellites. Returns true if fix acquired.
-// Updates satellite count via callback for display updates.
-bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount));
+// onSatUpdate: called when satellite count changes (display updates).
+// shouldAbort: optional — called each 100ms iteration; if it returns true,
+//              waitForFix exits immediately (returning false). The callback
+//              may itself never return (e.g. it calls executeShutdown()).
+bool waitForFix(unsigned long timeoutMs,
+                void (*onSatUpdate)(int satCount),
+                bool (*shouldAbort)() = nullptr);
 
 // Get reference to TinyGPSPlus for direct access if needed
 TinyGPSPlus& getGPS();

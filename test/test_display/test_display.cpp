@@ -25,7 +25,7 @@ static const int ROW3_Y = 44;
 
 // Convenience: call displayMainScreen with neutral values, overriding only the
 // sensor flags under test.
-static void callMainScreen(bool imuOk, bool gpsOk) {
+static void callMainScreen(bool imuOk, bool gpsOk, float voltage = 5.0f) {
     displayMainScreen(
         /*satellites*/   8,
         /*fixType*/      3,
@@ -38,7 +38,8 @@ static void callMainScreen(bool imuOk, bool gpsOk) {
         /*bgSyncActive*/ false,
         /*recordsSynced*/0,
         imuOk,
-        gpsOk
+        gpsOk,
+        voltage
     );
 }
 
@@ -109,6 +110,24 @@ void test_error_screen_shows_error_badge() {
     TEST_ASSERT_TRUE(U8G2::drawnContains("[ERROR]"));
 }
 
+void test_main_screen_shows_voltage() {
+    callMainScreen(/*imuOk*/true, /*gpsOk*/true, /*voltage*/5.1f);
+    // Row 4 (y=60) should contain the voltage string
+    const char* row4 = U8G2::drawnAtY(60);
+    TEST_ASSERT_NOT_NULL(row4);
+    TEST_ASSERT_NOT_NULL(strstr(row4, "5.1V"));
+}
+
+void test_shutdown_screen_shows_badge() {
+    displayShutdown(4.05f);
+    TEST_ASSERT_TRUE(U8G2::drawnContains("[SHUTDOWN]"));
+}
+
+void test_shutdown_screen_shows_voltage() {
+    displayShutdown(4.05f);
+    TEST_ASSERT_TRUE(U8G2::drawnContains("V_in:"));
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -121,5 +140,8 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_gps_fail_does_not_show_imu_warning);
     RUN_TEST(test_error_screen_shows_message);
     RUN_TEST(test_error_screen_shows_error_badge);
+    RUN_TEST(test_main_screen_shows_voltage);
+    RUN_TEST(test_shutdown_screen_shows_badge);
+    RUN_TEST(test_shutdown_screen_shows_voltage);
     return UNITY_END();
 }
