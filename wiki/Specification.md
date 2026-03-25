@@ -97,11 +97,11 @@ POWER_R1_KOHM = POWER_R2_KOHM = 10kΩ
 POWER_DIVIDER_RATIO = R2 / (R1 + R2) = 0.5
 
 GPIO voltage at 5.00V rail = 5.00 × 0.5 = 2.50V — below 3.3V GPIO max ✓
-GPIO voltage at 4.75V rail = 4.75 × 0.5 = 2.375V
-GPIO voltage at 4.10V rail = 4.10 × 0.5 = 2.05V — software trigger point
+GPIO voltage at 4.20V rail = 4.20 × 0.5 = 2.10V — software trigger point
+GPIO voltage at 3.50V rail = 3.50 × 0.5 = 1.75V — approx. LDO dropout
 
-ADC raw at 2.05V (12-bit, POWER_ADC_VREF = 3.1V, POWER_ADC_MAX = 4095):
-  2.05 / 3.1 × 4095 = ~2709
+ADC raw at 2.10V (12-bit, POWER_ADC_VREF = 3.1V, POWER_ADC_MAX = 4095):
+  2.10 / 3.1 × 4095 = ~2774
 
 isPowerLost() returns true when analogRead(GPIO 3) < POWER_LOSS_THRESHOLD
 POWER_LOSS_THRESHOLD is derived at compile time from POWER_LOSS_VOLTAGE,
@@ -123,9 +123,12 @@ Filters USB switching noise while responding to real power loss within one ADC p
 ```
 t = C × ΔV / I
 
-From trigger (4.1V) to regulator dropout (~3.5V):
-  Worst case: 0.68 × (4.1 - 3.5) / 0.191 = ~2.14 seconds
-  Typical:    0.68 × (4.1 - 3.5) / 0.092 = ~4.43 seconds
+From USB removal to trigger (5.0V → 4.2V):
+  Worst case: 0.68 × (5.0 - 4.2) / 0.191 = ~2.85 seconds  (time before firmware acts)
+
+From trigger (4.2V) to regulator dropout (~3.5V):
+  Worst case: 0.68 × (4.2 - 3.5) / 0.191 = ~2.49 seconds
+  Typical:    0.68 × (4.2 - 3.5) / 0.092 = ~5.17 seconds
 ```
 
 **Shutdown sequence timing:**
@@ -133,11 +136,12 @@ From trigger (4.1V) to regulator dropout (~3.5V):
 ```
 1. ADC poll detects power loss (within 100ms)     0–100ms
 2. saveMetrics() — write .metrics file            ~15ms
-3. esp_deep_sleep_start()                         ~1ms
+3. displayShutdown() — I2C frame buffer send      ~20ms
+4. ledOff() + esp_deep_sleep_start()              ~1ms
 
-Total:                                            ~116ms worst case
-Available hold-up from trigger:                   ~2140ms worst case
-Margin:                                           ~2024ms
+Total:                                            ~136ms worst case
+Available hold-up from trigger:                   ~2490ms worst case
+Margin:                                           ~2354ms
 ```
 
 > **Note:** With 10Hz logging, `isPowerLost()` is called every 100ms. The .log file is already closed (close-after-every-write pattern), so no `file.close()` is needed in the shutdown path.
@@ -423,7 +427,7 @@ Two complementary layers:
 
 - **Layer 1 — File close after every write:** SD file opened in append mode, one record written, immediately closed. Worst-case loss is a single in-progress record. No file handle is left open between loop iterations.
 
-- **Layer 2 — Supercapacitor hold-up with ADC polling:** The 0.68F supercapacitor on the 5V rail provides ~2–4 seconds of hold-up energy after USB power is removed. `isPowerLost()` is called once per main loop iteration (100ms). It reads `analogRead(GPIO 3)` and returns `true` when the raw value falls below `POWER_LOSS_THRESHOLD` (2709), corresponding to the 5V rail dropping below 4.1V. When detected, the main loop calls `displayShutdown(readVoltage())` to show the shutdown screen (State 6), then calls `saveMetrics()` and enters deep sleep. `readVoltage()` converts the raw ADC reading to the actual rail voltage (`V_rail = raw / 4095 × 3.1V / 0.5`) and is also called once per second to show the live voltage on the main screen (State 1, Row 4).
+- **Layer 2 — Supercapacitor hold-up with ADC polling:** The 0.68F supercapacitor on the 5V rail provides ~2–4 seconds of hold-up energy after USB power is removed. `isPowerLost()` is called once per main loop iteration (100ms). It reads `analogRead(GPIO 3)` and returns `true` when the raw value falls below `POWER_LOSS_THRESHOLD` (~2774), corresponding to the 5V rail dropping below 4.2V. When detected, the main loop calls `displayShutdown(readVoltage())` to show the shutdown screen (State 6), then calls `saveMetrics()` and enters deep sleep. `readVoltage()` converts the raw ADC reading to the actual rail voltage (`V_rail = raw / 4095 × 3.1V / 0.5`) and is also called once per second to show the live voltage on the main screen (State 1, Row 4).
 
 ADC polling gives a precise, software-defined trigger voltage (4.1V), unlike a digital interrupt whose trigger point is unpredictable within the VIL–VIH window.
 

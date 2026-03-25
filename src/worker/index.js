@@ -13,6 +13,7 @@
 import { Client } from "pg";
 import { scheduledSync } from "./sync.js";
 
+
 export default {
   async scheduled(_event, env, ctx) {
     ctx.waitUntil(scheduledSync(env));
@@ -408,7 +409,12 @@ async function handleQuery(request, env) {
 
   // Execute against MotherDuck using the shared connection string.
   const client = new Client({
-    connectionString: env.MOTHERDUCK_CONNECTION_STRING,
+    host: "pg.eu-central-1-aws.motherduck.com",
+    port: 5432,
+    user: "postgres",
+    password: env.MOTHERDUCK_TOKEN,
+    database: env.MOTHERDUCK_DATABASE,
+    ssl: true,
     connectionTimeoutMillis: 10_000,
     query_timeout: 25_000,
   });

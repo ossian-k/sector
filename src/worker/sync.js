@@ -53,7 +53,14 @@ const TRIP_METRICS_COLUMNS = [
 // ---------------------------------------------------------------------------
 export async function scheduledSync(env) {
   const start = Date.now();
-  const client = new Client({ connectionString: env.MOTHERDUCK_CONNECTION_STRING });
+  const client = new Client({
+    host: "pg.eu-central-1-aws.motherduck.com",
+    port: 5432,
+    user: "postgres",
+    password: env.MOTHERDUCK_TOKEN,
+    database: env.MOTHERDUCK_DATABASE,
+    ssl: true,
+  });
 
   try {
     await client.connect();

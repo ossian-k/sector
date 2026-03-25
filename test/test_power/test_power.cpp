@@ -5,11 +5,16 @@
 // ── Stub globals (defined once, here, for the whole TU) ───────────────────────
 #include <Arduino.h>   // found in stubs/ — also provides GPIO and ADC mocks
 #include <esp_sleep.h> // found in stubs/ — provides _mock_deep_sleep_called
+#include <Wire.h>
 
+TwoWire Wire;
 unsigned long _mock_millis_val = 0;
 
 // ── Stubs for functions called by power.cpp but defined elsewhere ─────────────
 void saveMetrics() {}
+
+// display.cpp is pulled in transitively via power.cpp → display.h
+#include "display.cpp"
 
 // ── Unit under test ───────────────────────────────────────────────────────────
 #include "power.cpp"
@@ -38,8 +43,8 @@ void test_init_power_configures_adc_attenuation() {
 }
 
 void test_is_power_lost_returns_false_above_threshold() {
-    // ADC raw well above POWER_LOSS_THRESHOLD (2709) — rail healthy
-    _mock_adc_value = 3000;
+    // ADC raw well above POWER_LOSS_THRESHOLD — rail healthy
+    _mock_adc_value = 3200;
 
     TEST_ASSERT_FALSE(isPowerLost());
 }

@@ -1,6 +1,7 @@
 #include "power.h"
 #include "config.h"
 #include "metrics.h"
+#include "display.h"
 #include <esp_sleep.h>
 
 bool initPower() {
@@ -34,15 +35,6 @@ void ledFlashPattern(int count) {
         delay(500);
         ledOff();
         delay(500);
-    } else if (count == -1) {
-        // Rapid flash then off (clean shutdown)
-        for (int i = 0; i < 6; i++) {
-            ledOn();
-            delay(50);
-            ledOff();
-            delay(50);
-        }
-        ledOff();
     } else {
         // N flashes + 1s pause (error patterns)
         for (int i = 0; i < count; i++) {
@@ -57,6 +49,7 @@ void ledFlashPattern(int count) {
 
 void executeShutdown() {
     saveMetrics();
-    ledFlashPattern(-1);  // Rapid flash — clean shutdown indicator
+    displayShutdown(readVoltage());
+    ledOff();
     esp_deep_sleep_start();
 }

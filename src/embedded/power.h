@@ -15,12 +15,12 @@ void ledOn();
 void ledOff();
 
 // LED flash patterns for status/error indication
-// count=0 means slow flash (GPS waiting), count=-1 means rapid flash then off (shutdown)
+// count=0 means slow flash (GPS waiting); count=N means N flashes + 1s pause (error)
 void ledFlashPattern(int count);
 
 // Read the 5V rail voltage via the ADC voltage divider
 // Returns voltage in volts (e.g. 5.0 = healthy, <4.1 = power loss)
 float readVoltage();
 
-// Execute clean shutdown: saveMetrics() then deep sleep
+// Execute clean shutdown: show shutdown screen, saveMetrics(), then deep sleep
 void executeShutdown();

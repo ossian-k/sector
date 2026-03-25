@@ -96,12 +96,9 @@ static void satUpdateCallback(int satCount) {
 }
 
 // ── Power loss abort check — used during blocking waitForFix() ───────
-// Called every 100ms by waitForFix(); shows shutdown screen and sleeps.
-// Never returns if power loss is detected.
+// Called every 100ms by waitForFix(); never returns if power loss is detected.
 static bool powerLossAbortCheck() {
     if (!isPowerLost()) return false;
-    if (displayAvailable) displayShutdown(readVoltage());
-    if (sdAvailable) saveMetrics();
     executeShutdown();
     return true;  // unreachable — executeShutdown() never returns
 }
@@ -333,8 +330,6 @@ void loop() {
     // ── Check for power loss ─────────────────────────────────────────
     if (isPowerLost()) {
         Serial.println("Power loss detected — shutting down");
-        if (displayAvailable) displayShutdown(readVoltage());
-        if (sdAvailable) saveMetrics();
         executeShutdown();
         // Never returns
     }

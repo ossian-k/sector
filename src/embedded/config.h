@@ -24,7 +24,7 @@
 #define POWER_ADC_VREF          3.1f        // ADC reference voltage at 11dB attenuation (V)
 #define POWER_ADC_MAX           4095        // 12-bit ADC full scale
 #define POWER_ADC_ATTENUATION   ADC_11db    // 0–3.1V input range
-#define POWER_LOSS_VOLTAGE      4.10f       // 5V rail voltage that triggers shutdown (V)
+#define POWER_LOSS_VOLTAGE      4.20f       // 5V rail voltage that triggers shutdown (V)
 #define POWER_LOSS_THRESHOLD    ((int)((POWER_LOSS_VOLTAGE * POWER_DIVIDER_RATIO / POWER_ADC_VREF) * POWER_ADC_MAX))
 
 // ── GPS Configuration ────────────────────────────────────────────────
@@ -87,6 +87,8 @@
 #define GCM_NONCE_SALT_LEN    8           // random bytes held in RAM per boot
 
 // ── LED Status Codes ─────────────────────────────────────────────────
+// Solid on                       →  GPS fix acquired, logging active
+// Slow flash (500ms)             →  Waiting for GPS fix
 // 1 flash  + 1s pause, repeat  →  ERROR: SD card failed
 // 2 flashes + 1s pause, repeat  →  ERROR: mkdir failed
 // 3 flashes + 1s pause, repeat  →  ERROR: GPS UART failed
@@ -94,6 +96,7 @@
 // 5 flashes + 1s pause, repeat  →  ERROR: IMU failed
 // 6 flashes + 1s pause, repeat  →  ERROR: power monitor failed
 // 7 flashes + 1s pause, repeat  →  ERROR: AES key missing or invalid
+// LED off                        →  Deep sleep (clean shutdown)
 
 // ── Performance Metrics ─────────────────────────────────────────────
 #define QUARTER_MILE_METRES 402.336 // 1/4 mile in metres
