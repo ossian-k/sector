@@ -28,6 +28,7 @@ void disconnectWiFi() {
 
 // Upload a single .log file in 500-record batches via chunked HTTP
 static bool uploadLogFile(const String &filePath, const String &deviceId, const String &mac) {
+    if (!isSDMounted()) return false;
     File file = SD.open(filePath, FILE_READ);
     if (!file) return false;
 
@@ -94,6 +95,7 @@ static bool uploadLogFile(const String &filePath, const String &deviceId, const 
 
 int syncLogFiles(const String &deviceId, const String &mac,
                  void (*displayCallback)(const char *filename, int current, int total)) {
+    if (!isSDMounted()) return 0;
     String files[32];
     int fileCount = getUnsyncedFiles(files, 32);
 
@@ -127,6 +129,7 @@ int syncLogFiles(const String &deviceId, const String &mac,
 
 // Upload a single .metrics file
 static bool uploadMetricsFile(const String &filePath, const String &deviceId, const String &mac) {
+    if (!isSDMounted()) return false;
     File file = SD.open(filePath, FILE_READ);
     if (!file) return false;
 
@@ -152,6 +155,7 @@ static bool uploadMetricsFile(const String &filePath, const String &deviceId, co
 }
 
 int syncMetricsFiles(const String &deviceId, const String &mac) {
+    if (!isSDMounted()) return 0;
     String files[32];
     int fileCount = getUnsyncedMetricsFiles(files, 32);
 
@@ -267,7 +271,23 @@ void resetSyncOffset(int year, uint8_t month, uint8_t day) {
     prefs.end();
 }
 
+void ensureSyncDate(int year, uint8_t month, uint8_t day) {
+    char buf[11];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
+    String desiredDate = String(buf);
+    if (syncDate != desiredDate) {
+        resetSyncOffset(year, month, day);
+    }
+}
+
 void syncTick() {
+    if (!isSDMounted()) {
+        if (backgroundSyncActive) {
+            resetToIdle();
+        }
+        return;
+    }
+
     switch (syncState) {
 
         case SYNC_IDLE: {

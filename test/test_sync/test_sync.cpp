@@ -34,6 +34,7 @@ String  getLogPath(int y, uint8_t m, uint8_t d) {
 }
 String  getMetricsPath(int, uint8_t, uint8_t) { return String(); }
 bool    initSD()                               { return true; }
+bool    isSDMounted()                          { return true; }
 bool    initLogsDir()                          { return true; }
 float   getSDFreeSpaceGB()                     { return 8.0f; }
 int     countUnsyncedFiles()                   { return 0; }
@@ -332,6 +333,24 @@ void test_reset_sync_offset_clears_nvs() {
     TEST_ASSERT_EQUAL(0, (int)recordsSyncedToday);
 }
 
+// If background sync was initialised against the wrong date before GPS/RTC
+// settled, ensureSyncDate() must retarget it to the final log date.
+void test_ensure_sync_date_retargets_background_sync_day() {
+    {
+        Preferences _p;
+        _p.begin("x", false);
+        _p.putString(NVS_KEY_SYNC_DATE,   "2026-03-17");
+        _p.putUInt  (NVS_KEY_SYNC_OFFSET, 12345);
+        _p.end();
+    }
+
+    initBackgroundSync("device1", "AA:BB:CC:DD:EE:FF", "TestSSID", "TestPass");
+    ensureSyncDate(2026, 3, 18);
+
+    TEST_ASSERT_EQUAL_UINT32(0, _prefs_get_uint(NVS_KEY_SYNC_OFFSET));
+    TEST_ASSERT_TRUE(String("2026-03-18") == _prefs_get_str(NVS_KEY_SYNC_DATE));
+}
+
 // initBackgroundSync resets offset when stored date does not match today.
 void test_init_resets_offset_on_date_mismatch() {
     // Override prefs to look like yesterday
@@ -389,6 +408,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_full_pipeline_one_batch);
     RUN_TEST(test_multi_batch_pipeline);
     RUN_TEST(test_reset_sync_offset_clears_nvs);
+    RUN_TEST(test_ensure_sync_date_retargets_background_sync_day);
     RUN_TEST(test_init_resets_offset_on_date_mismatch);
     RUN_TEST(test_background_sync_active_flag);
     return UNITY_END();

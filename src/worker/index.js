@@ -106,6 +106,14 @@ async function upsertDevice(db, deviceId, mac) {
   ]);
 }
 
+async function hashRecord(deviceId, normalizedLine) {
+  const data = new TextEncoder().encode(`${deviceId}|${normalizedLine}`);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 // ---------------------------------------------------------------------------
 // POST /sync
 //
@@ -116,7 +124,7 @@ async function upsertDevice(db, deviceId, mac) {
 //
 // Query params: device_id (required), mac (optional — eFuse MAC address)
 //
-// INSERT OR IGNORE silently skips duplicate (device_id, seq) pairs —
+// INSERT OR IGNORE silently skips duplicate (device_id, record_hash) pairs —
 // safe to retry the same batch on network error without producing duplicates.
 //
 // Batched in groups of 500 to stay within D1's per-call execution limits.
@@ -186,8 +194,12 @@ async function handleSync(request, db) {
 
     const decomposed = decomposeG(avg_x, avg_y, gps_valid === 1);
 
+    const normalizedLine = parts.join(",");
+    const record_hash = await hashRecord(deviceId, normalizedLine);
+
     records.push({
       device_id: deviceId,
+      record_hash,
       seq: parseInt(seq, 10),
       timestamp,
       latitude: parseFloat(latitude),
@@ -218,10 +230,10 @@ async function handleSync(request, db) {
 
   const stmt = db.prepare(
     `INSERT OR IGNORE INTO gps_logs
-       (device_id, seq, timestamp, latitude, longitude, altitude, speed, heading,
+       (device_id, record_hash, seq, timestamp, latitude, longitude, altitude, speed, heading,
         satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
         gps_valid, avg_x, avg_y, avg_z, longitudinal_g, lateral_g, braking_g)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
   );
 
   // D1 db.batch() is limited to 500 statements per call — chunk accordingly.
@@ -234,7 +246,7 @@ async function handleSync(request, db) {
       const results = await db.batch(
         chunk.map((r) =>
           stmt.bind(
-            r.device_id, r.seq, r.timestamp, r.latitude, r.longitude, r.altitude,
+            r.device_id, r.record_hash, r.seq, r.timestamp, r.latitude, r.longitude, r.altitude,
             r.speed, r.heading, r.satellites, r.hdop, r.max_g_force, r.max_lateral_g,
             r.rms_vibration, r.avg_g_force, r.gps_valid, r.avg_x, r.avg_y, r.avg_z,
             r.longitudinal_g, r.lateral_g, r.braking_g

@@ -26,6 +26,7 @@ SDClass       SD;                     // backs extern SDClass SD in SD.h stub
 String getMetricsPath(int /*y*/, uint8_t /*m*/, uint8_t /*d*/) { return "/test/metrics"; }
 String getLogPath    (int /*y*/, uint8_t /*m*/, uint8_t /*d*/) { return "/test/log"; }
 bool   initSD()                                                 { return true; }
+bool   isSDMounted()                                            { return true; }
 bool   initLogsDir()                                            { return true; }
 float  getSDFreeSpaceGB()                                       { return 0.0f; }
 int    countUnsyncedFiles()                                     { return 0; }

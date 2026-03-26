@@ -178,7 +178,7 @@ void updateSpeedBands(float currentSpeedMph) {
 }
 
 void saveMetrics() {
-    if (metricsYear == 0) return;  // No date set yet
+    if (metricsYear == 0 || !isSDMounted()) return;  // No date set yet or no mounted SD
 
     String path = getMetricsPath(metricsYear, metricsMonth, metricsDay);
     File file = SD.open(path, FILE_WRITE);

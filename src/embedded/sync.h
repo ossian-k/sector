@@ -34,6 +34,10 @@ void syncTick();
 // Reset the NVS sync offset for a new day (call on day rollover).
 void resetSyncOffset(int year, uint8_t month, uint8_t day);
 
+// Ensure background sync is tracking the supplied date. If the tracked date
+// differs, reset the offset so the correct day's file is tailed.
+void ensureSyncDate(int year, uint8_t month, uint8_t day);
+
 // True when the state machine is in any state other than SYNC_IDLE
 extern bool backgroundSyncActive;
 

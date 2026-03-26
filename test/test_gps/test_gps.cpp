@@ -1,112 +1,149 @@
 // Native unit tests for src/embedded/gps.cpp
 //
-// Run with:  pio test -e native
-//
-// Strategy: include gps.cpp directly into this translation unit so that the
-// static TinyGPSPlus and HardwareSerial instances, and all mock globals, share
-// the same TU.  Mock state is driven by the _mock_* globals defined in the
-// extended stubs/TinyGPSPlus.h and stubs/Arduino.h — no real NMEA bytes are
-// needed.
+// Run with: pio test -e native
 
-// ── Stub globals (defined once, here, for the whole TU) ───────────────
-#include <Arduino.h>   // found in stubs/ — provides HardwareSerial, millis()
+#include <Arduino.h>
 
-unsigned long _mock_millis_val = 0;  // backs millis() in Arduino.h stub
+unsigned long _mock_millis_val = 0;
 
-// ── Unit under test ───────────────────────────────────────────────────
 #include "config.h"
-#include "gps.cpp"   // brings in: static TinyGPSPlus gps, static HardwareSerial GPSSerial(0)
-                     // also pulls in gps.h → TinyGPSPlus.h (mock globals)
+#include "gps.cpp"
 
-// ── Test framework ────────────────────────────────────────────────────
+#include <math.h>
 #include <unity.h>
 
-// ── Unity lifecycle ───────────────────────────────────────────────────
-
 void setUp() {
-    stub_reset();              // zero all TinyGPSPlus mock globals
-    _mock_serial_rx_len   = 0;
-    _mock_serial_rx_pos   = 0;
-    _mock_serial_tx_len   = 0;
+    _mock_serial_rx_len = 0;
+    _mock_serial_rx_pos = 0;
+    _mock_serial_tx_len = 0;
     _mock_serial_last_baud = 0;
-    _mock_millis_val      = 0;
-    hasLastTimeSignature = false;
-    lastTimeSignature = 0;
-    hasLastFallbackSignature = false;
-    lastLat = 0.0;
-    lastLon = 0.0;
-    lastSatellites = -1;
+    _mock_millis_val = 0;
+    resetGpsState();
 }
 
 void tearDown() {}
 
-static void appendAck(uint8_t cls, uint8_t id, bool ack = true) {
-    uint8_t packet[10] = {
-        0xB5, 0x62,
-        0x05, (uint8_t)(ack ? 0x01 : 0x00),
-        0x02, 0x00,
-        cls, id,
-        0x00, 0x00
+static void appendRxByte(uint8_t value) {
+    _mock_serial_rx_buf[_mock_serial_rx_len++] = value;
+}
+
+static void appendUbxPacket(uint8_t msgClass, uint8_t msgId,
+                            const uint8_t *payload, uint16_t payloadLen) {
+    uint8_t packet[256] = {
+        UBX_SYNC_1, UBX_SYNC_2, msgClass, msgId,
+        (uint8_t)(payloadLen & 0xFF),
+        (uint8_t)(payloadLen >> 8)
     };
 
-    uint8_t ckA = 0;
-    uint8_t ckB = 0;
-    for (int i = 2; i < 8; i++) {
-        ckA = (uint8_t)(ckA + packet[i]);
-        ckB = (uint8_t)(ckB + ckA);
+    for (uint16_t i = 0; i < payloadLen; i++) {
+        packet[6 + i] = payload[i];
     }
-    packet[8] = ckA;
-    packet[9] = ckB;
+    appendUbxChecksum(packet, payloadLen);
 
-    for (int i = 0; i < 10; i++) {
-        _mock_serial_rx_buf[_mock_serial_rx_len++] = packet[i];
+    for (uint16_t i = 0; i < payloadLen + 8; i++) {
+        appendRxByte(packet[i]);
     }
+}
+
+static void appendAck(uint8_t cls, uint8_t id, bool ack = true) {
+    uint8_t payload[2] = { cls, id };
+    appendUbxPacket(UBX_CLASS_ACK, ack ? UBX_ID_ACK_ACK : UBX_ID_ACK_NAK, payload, sizeof(payload));
 }
 
 static void queueConfigureAcks() {
-    appendAck(0x06, 0x01);  // CFG-MSG GGA
-    appendAck(0x06, 0x01);  // CFG-MSG RMC
-    appendAck(0x06, 0x01);  // CFG-MSG VTG
-    appendAck(0x06, 0x01);  // CFG-MSG GLL
-    appendAck(0x06, 0x01);  // CFG-MSG GSA
-    appendAck(0x06, 0x01);  // CFG-MSG GSV
+    appendAck(0x06, 0x01);  // disable GGA
+    appendAck(0x06, 0x01);  // disable RMC
+    appendAck(0x06, 0x01);  // disable VTG
+    appendAck(0x06, 0x01);  // disable GLL
+    appendAck(0x06, 0x01);  // disable GSA
+    appendAck(0x06, 0x01);  // disable GSV
+    appendAck(0x06, 0x01);  // enable NAV-DOP
+    appendAck(0x06, 0x01);  // enable NAV-PVT
     appendAck(0x06, 0x08);  // CFG-RATE
 }
 
-// ── Tests: knots-to-mph conversion ───────────────────────────────────
+static void appendNavDop(uint32_t iTow, uint16_t hDopX100) {
+    uint8_t payload[18] = {};
+    payload[0] = (uint8_t)(iTow & 0xFF);
+    payload[1] = (uint8_t)((iTow >> 8) & 0xFF);
+    payload[2] = (uint8_t)((iTow >> 16) & 0xFF);
+    payload[3] = (uint8_t)((iTow >> 24) & 0xFF);
+    payload[12] = (uint8_t)(hDopX100 & 0xFF);
+    payload[13] = (uint8_t)((hDopX100 >> 8) & 0xFF);
+    appendUbxPacket(UBX_CLASS_NAV, UBX_ID_NAV_DOP, payload, sizeof(payload));
+}
 
-// With a valid fix, speed_mph must equal knots * KNOTS_TO_MPH.
-void test_knots_to_mph_1knot() {
-    _mock_location_valid   = true;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = MIN_SATELLITES;
-    _mock_speed_valid      = true;
-    _mock_speed_knots      = 1.0f;
+static void appendNavPvt(uint32_t iTow,
+                         uint16_t year, uint8_t month, uint8_t day,
+                         uint8_t hour, uint8_t minute, uint8_t second,
+                         int32_t nano,
+                         uint8_t fixType, uint8_t flags, uint8_t numSv,
+                         int32_t lon1e7, int32_t lat1e7,
+                         int32_t hMslMm,
+                         int32_t gSpeedMmPerS,
+                         int32_t headMot1e5,
+                         uint16_t flags3 = 0,
+                         uint8_t validFlags = (NAV_PVT_VALID_DATE | NAV_PVT_VALID_TIME)) {
+    uint8_t payload[92] = {};
+    payload[0] = (uint8_t)(iTow & 0xFF);
+    payload[1] = (uint8_t)((iTow >> 8) & 0xFF);
+    payload[2] = (uint8_t)((iTow >> 16) & 0xFF);
+    payload[3] = (uint8_t)((iTow >> 24) & 0xFF);
+    payload[4] = (uint8_t)(year & 0xFF);
+    payload[5] = (uint8_t)(year >> 8);
+    payload[6] = month;
+    payload[7] = day;
+    payload[8] = hour;
+    payload[9] = minute;
+    payload[10] = second;
+    payload[11] = validFlags;
+    payload[16] = (uint8_t)(nano & 0xFF);
+    payload[17] = (uint8_t)((nano >> 8) & 0xFF);
+    payload[18] = (uint8_t)((nano >> 16) & 0xFF);
+    payload[19] = (uint8_t)((nano >> 24) & 0xFF);
+    payload[20] = fixType;
+    payload[21] = flags;
+    payload[23] = numSv;
+    payload[24] = (uint8_t)(lon1e7 & 0xFF);
+    payload[25] = (uint8_t)((lon1e7 >> 8) & 0xFF);
+    payload[26] = (uint8_t)((lon1e7 >> 16) & 0xFF);
+    payload[27] = (uint8_t)((lon1e7 >> 24) & 0xFF);
+    payload[28] = (uint8_t)(lat1e7 & 0xFF);
+    payload[29] = (uint8_t)((lat1e7 >> 8) & 0xFF);
+    payload[30] = (uint8_t)((lat1e7 >> 16) & 0xFF);
+    payload[31] = (uint8_t)((lat1e7 >> 24) & 0xFF);
+    payload[36] = (uint8_t)(hMslMm & 0xFF);
+    payload[37] = (uint8_t)((hMslMm >> 8) & 0xFF);
+    payload[38] = (uint8_t)((hMslMm >> 16) & 0xFF);
+    payload[39] = (uint8_t)((hMslMm >> 24) & 0xFF);
+    payload[60] = (uint8_t)(gSpeedMmPerS & 0xFF);
+    payload[61] = (uint8_t)((gSpeedMmPerS >> 8) & 0xFF);
+    payload[62] = (uint8_t)((gSpeedMmPerS >> 16) & 0xFF);
+    payload[63] = (uint8_t)((gSpeedMmPerS >> 24) & 0xFF);
+    payload[64] = (uint8_t)(headMot1e5 & 0xFF);
+    payload[65] = (uint8_t)((headMot1e5 >> 8) & 0xFF);
+    payload[66] = (uint8_t)((headMot1e5 >> 16) & 0xFF);
+    payload[67] = (uint8_t)((headMot1e5 >> 24) & 0xFF);
+    payload[78] = (uint8_t)(flags3 & 0xFF);
+    payload[79] = (uint8_t)(flags3 >> 8);
+
+    appendUbxPacket(UBX_CLASS_NAV, UBX_ID_NAV_PVT, payload, sizeof(payload));
+}
+
+void test_speed_conversion_from_nav_pvt() {
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 30867, 9000000);
 
     GPSRecord r = {};
     readGPS(r);
-    TEST_ASSERT_FLOAT_WITHIN(0.0001f, (float)KNOTS_TO_MPH, r.speed_mph);
+
+    TEST_ASSERT_TRUE(r.gps_valid);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 69.05f, r.speed_mph);
 }
-
-void test_knots_to_mph_60knots() {
-    _mock_location_valid   = true;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = MIN_SATELLITES;
-    _mock_speed_valid      = true;
-    _mock_speed_knots      = 60.0f;
-
-    GPSRecord r = {};
-    readGPS(r);
-    // 60 × 1.15078 = 69.0468 mph
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 60.0f * (float)KNOTS_TO_MPH, r.speed_mph);
-}
-
-// ── Tests: gps_valid satellite threshold ─────────────────────────────
 
 void test_gps_valid_below_min_satellites() {
-    _mock_location_valid   = true;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = MIN_SATELLITES - 1;  // 3
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES - 1,
+                 -1278000, 515074000, 10000, 0, 0);
 
     GPSRecord r = {};
     readGPS(r);
@@ -114,77 +151,47 @@ void test_gps_valid_below_min_satellites() {
 }
 
 void test_gps_valid_at_min_satellites() {
-    _mock_location_valid   = true;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = MIN_SATELLITES;  // 4
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
 
     GPSRecord r = {};
     readGPS(r);
     TEST_ASSERT_TRUE(r.gps_valid);
 }
 
-// ── Tests: gps_valid when location is invalid ─────────────────────────
-
-void test_gps_valid_false_when_location_invalid() {
-    _mock_satellites_valid = true;
-    _mock_satellites_value = 8;
-    _mock_location_valid   = false;
+void test_gps_valid_false_when_llh_invalid() {
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, 8,
+                 -1278000, 515074000, 10000, 0, 0, NAV_PVT_FLAG3_INVALID_LLH);
 
     GPSRecord r = {};
     readGPS(r);
     TEST_ASSERT_FALSE(r.gps_valid);
 }
 
-// ── Tests: fix_type assignment ────────────────────────────────────────
-
 void test_fix_type_3_when_valid() {
-    _mock_location_valid   = true;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = MIN_SATELLITES;
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
 
     GPSRecord r = {};
     readGPS(r);
     TEST_ASSERT_EQUAL(3, (int)r.fix_type);
 }
 
-// satellites > 0 but location invalid → fix_type 0 (tracking sats ≠ 2D fix)
-void test_fix_type_0_when_location_invalid_with_satellites() {
-    _mock_location_valid   = false;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = 8;
+void test_fix_type_0_when_no_fix() {
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 0, 0, 0, 0,
+                 -1278000, 515074000, 10000, 0, 0);
 
     GPSRecord r = {};
     readGPS(r);
     TEST_ASSERT_EQUAL(0, (int)r.fix_type);
 }
-
-// no satellites → fix_type 0
-void test_fix_type_0_when_no_satellites() {
-    _mock_location_valid   = false;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = 0;
-
-    GPSRecord r = {};
-    readGPS(r);
-    TEST_ASSERT_EQUAL(0, (int)r.fix_type);
-}
-
-// ── Tests: zero-fill of position/speed fields when invalid ────────────
 
 void test_zero_fill_when_gps_invalid() {
-    // satellites = 0 → gps_valid = false regardless of speed/altitude mocks
-    _mock_satellites_valid = true;
-    _mock_satellites_value = 0;
-    _mock_location_valid   = false;
-    _mock_speed_valid      = true;
-    _mock_speed_knots      = 10.0f;
-    _mock_altitude_valid   = true;
-    _mock_altitude_metres  = 100.0f;
-    _mock_course_valid     = true;
-    _mock_course_deg       = 45.0f;
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 0, 0, 0, 0,
+                 -1278000, 515074000, 10000, 1000, 4500000);
 
     GPSRecord r = {};
-    r.latitude  = 99.0;  // pre-dirty to confirm zero-fill overwrites
+    r.latitude = 99.0;
     r.longitude = 99.0;
     readGPS(r);
 
@@ -195,42 +202,29 @@ void test_zero_fill_when_gps_invalid() {
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, r.altitude_m);
 }
 
-// ── Tests: time field population ─────────────────────────────────────
-
 void test_time_population() {
-    _mock_location_valid   = true;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = MIN_SATELLITES;
-    _mock_date_valid       = true;
-    _mock_date_year        = 2026;
-    _mock_date_month       = 3;
-    _mock_date_day         = 18;
-    _mock_time_valid       = true;
-    _mock_time_hour        = 14;
-    _mock_time_minute      = 30;
-    _mock_time_second      = 45;
-    _mock_time_centisecond = 7;
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 70000000, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
 
     GPSRecord r = {};
     readGPS(r);
 
     TEST_ASSERT_EQUAL(2026, r.year);
-    TEST_ASSERT_EQUAL(3,    (int)r.month);
-    TEST_ASSERT_EQUAL(18,   (int)r.day);
-    TEST_ASSERT_EQUAL(14,   (int)r.hour);
-    TEST_ASSERT_EQUAL(30,   (int)r.minute);
-    TEST_ASSERT_EQUAL(45,   (int)r.second);
-    TEST_ASSERT_EQUAL(7,    (int)r.centisecond);
+    TEST_ASSERT_EQUAL(3, (int)r.month);
+    TEST_ASSERT_EQUAL(18, (int)r.day);
+    TEST_ASSERT_EQUAL(14, (int)r.hour);
+    TEST_ASSERT_EQUAL(30, (int)r.minute);
+    TEST_ASSERT_EQUAL(45, (int)r.second);
+    TEST_ASSERT_EQUAL(7, (int)r.centisecond);
     TEST_ASSERT_TRUE(r.fresh_update);
 }
 
-// When date or time is invalid all time fields must be zero-filled.
 void test_time_zero_fill_when_invalid() {
-    _mock_date_valid = false;
-    _mock_time_valid = false;
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0, 0, 0);
 
     GPSRecord r = {};
-    r.year  = 2099;  // pre-dirty
+    r.year = 2099;
     r.month = 12;
     readGPS(r);
 
@@ -241,57 +235,41 @@ void test_time_zero_fill_when_invalid() {
     TEST_ASSERT_EQUAL(0, (int)r.minute);
     TEST_ASSERT_EQUAL(0, (int)r.second);
     TEST_ASSERT_EQUAL(0, (int)r.centisecond);
-    TEST_ASSERT_FALSE(r.fresh_update);
 }
 
-// ── Tests: UBX command sequence from configureGPS10Hz() ───────────────
-
-// configureGPS10Hz() must first send UBX-CFG-PRT (baud → 115200, 28 bytes)
-// then UBX-CFG-RATE (10Hz, 14 bytes) — 42 bytes total in that order.
 void test_configure_gps_10hz_ubx_bytes() {
     queueConfigureAcks();
     TEST_ASSERT_TRUE(configureGPS10Hz());
 
-    uint8_t expected[108] = {
-        // UBX-CFG-PRT: switch UART1 to 115200 baud, 8N1 (28 bytes)
-        0xB5, 0x62,                         // UBX sync chars
-        0x06, 0x00,                         // CFG-PRT class/id
-        0x14, 0x00,                         // payload length = 20
-        0x01,                               // portID = 1 (UART1)
-        0x00,                               // reserved1
-        0x00, 0x00,                         // txReady = disabled
-        0xC0, 0x08, 0x00, 0x00,             // mode = 8N1
-        0x00, 0xC2, 0x01, 0x00,             // baudRate = 115200
-        0x07, 0x00,                         // inProtoMask = UBX|NMEA|RTCM
-        0x03, 0x00,                         // outProtoMask = UBX|NMEA
-        0x00, 0x00,                         // flags
-        0x00, 0x00,                         // reserved2
-        0xB0, 0x7E                          // checksum
+    uint8_t expected[130] = {};
+    int pos = 0;
+
+    auto appendExpectedCfgMsg = [&](uint8_t cls, uint8_t id, uint8_t rate) {
+        uint8_t cfgMsg[11] = { UBX_SYNC_1, UBX_SYNC_2, 0x06, 0x01, 0x03, 0x00, cls, id, rate, 0x00, 0x00 };
+        appendUbxChecksum(cfgMsg, 3);
+        memcpy(expected + pos, cfgMsg, sizeof(cfgMsg));
+        pos += (int)sizeof(cfgMsg);
     };
 
-    uint8_t cfgMsg[11] = { 0xB5, 0x62, 0x06, 0x01, 0x03, 0x00, 0xF0, 0x00, 0x01, 0x00, 0x00 };
-    appendUbxChecksum(cfgMsg, 3);
-    memcpy(expected + 28, cfgMsg, sizeof(cfgMsg));
-    cfgMsg[7] = 0x04; cfgMsg[8] = 0x01; appendUbxChecksum(cfgMsg, 3);
-    memcpy(expected + 39, cfgMsg, sizeof(cfgMsg));
-    cfgMsg[7] = 0x05; cfgMsg[8] = 0x01; appendUbxChecksum(cfgMsg, 3);
-    memcpy(expected + 50, cfgMsg, sizeof(cfgMsg));
-    cfgMsg[7] = 0x01; cfgMsg[8] = 0x00; appendUbxChecksum(cfgMsg, 3);
-    memcpy(expected + 61, cfgMsg, sizeof(cfgMsg));
-    cfgMsg[7] = 0x02; cfgMsg[8] = 0x00; appendUbxChecksum(cfgMsg, 3);
-    memcpy(expected + 72, cfgMsg, sizeof(cfgMsg));
-    cfgMsg[7] = 0x03; cfgMsg[8] = 0x00; appendUbxChecksum(cfgMsg, 3);
-    memcpy(expected + 83, cfgMsg, sizeof(cfgMsg));
-    memcpy(expected + 94, UBX_CFG_RATE_10HZ, sizeof(UBX_CFG_RATE_10HZ));
+    appendExpectedCfgMsg(0xF0, 0x00, 0);
+    appendExpectedCfgMsg(0xF0, 0x04, 0);
+    appendExpectedCfgMsg(0xF0, 0x05, 0);
+    appendExpectedCfgMsg(0xF0, 0x01, 0);
+    appendExpectedCfgMsg(0xF0, 0x02, 0);
+    appendExpectedCfgMsg(0xF0, 0x03, 0);
+    appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 1);
+    appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_PVT, 1);
+    memcpy(expected + pos, UBX_CFG_RATE_10HZ, sizeof(UBX_CFG_RATE_10HZ));
+    pos += (int)sizeof(UBX_CFG_RATE_10HZ);
+    memcpy(expected + pos, UBX_CFG_PRT_115200, sizeof(UBX_CFG_PRT_115200));
+    pos += (int)sizeof(UBX_CFG_PRT_115200);
 
-    TEST_ASSERT_EQUAL(108, _mock_serial_tx_len);
-    for (int i = 0; i < 108; i++) {
+    TEST_ASSERT_EQUAL(pos, _mock_serial_tx_len);
+    for (int i = 0; i < pos; i++) {
         TEST_ASSERT_EQUAL_HEX8(expected[i], _mock_serial_tx_buf[i]);
     }
 }
 
-// configureGPS10Hz() must reinitialise the UART at GPS_BAUD_HIGH (115200),
-// not at the initial 9600 default — wrong baud here means garbled comms at 10Hz.
 void test_configure_gps_10hz_reinits_uart_at_high_baud() {
     queueConfigureAcks();
     TEST_ASSERT_TRUE(configureGPS10Hz());
@@ -302,41 +280,10 @@ void test_configure_gps_10hz_returns_false_on_missing_ack() {
     TEST_ASSERT_FALSE(configureGPS10Hz());
 }
 
-// ── Tests: HDOP ───────────────────────────────────────────────────────
-
-void test_hdop_populated_when_valid() {
-    _mock_location_valid   = true;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = MIN_SATELLITES;
-    _mock_hdop_valid       = true;
-    _mock_hdop_value       = 120;  // 1.2 × 100 — matches TinyGPSDecimal::value() scale
-
-    GPSRecord r = {};
-    readGPS(r);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.2f, r.hdop);
-}
-
-void test_hdop_minus_one_when_invalid() {
-    _mock_hdop_valid = false;
-
-    GPSRecord r = {};
-    readGPS(r);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f, -1.0f, r.hdop);
-}
-
-// ── Tests: timestamp_ms ───────────────────────────────────────────────
-
 void test_timestamp_ms_from_millis() {
     _mock_millis_val = 12345;
-    _mock_date_valid = true;
-    _mock_date_year = 2026;
-    _mock_date_month = 3;
-    _mock_date_day = 18;
-    _mock_time_valid = true;
-    _mock_time_hour = 12;
-    _mock_time_minute = 0;
-    _mock_time_second = 0;
-    _mock_time_centisecond = 0;
+    appendNavPvt(100, 2026, 3, 18, 12, 0, 0, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
 
     GPSRecord r = {};
     readGPS(r);
@@ -344,19 +291,28 @@ void test_timestamp_ms_from_millis() {
     TEST_ASSERT_EQUAL(12345UL, r.timestamp_ms);
 }
 
-void test_fresh_update_false_when_time_repeats() {
-    _mock_location_valid   = true;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = MIN_SATELLITES;
-    _mock_date_valid       = true;
-    _mock_date_year        = 2026;
-    _mock_date_month       = 3;
-    _mock_date_day         = 18;
-    _mock_time_valid       = true;
-    _mock_time_hour        = 14;
-    _mock_time_minute      = 30;
-    _mock_time_second      = 45;
-    _mock_time_centisecond = 7;
+void test_hdop_populated_when_matching_nav_dop_seen() {
+    appendNavDop(100, 120);
+    appendNavPvt(100, 2026, 3, 18, 12, 0, 0, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
+
+    GPSRecord r = {};
+    readGPS(r);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.2f, r.hdop);
+}
+
+void test_hdop_minus_one_when_nav_dop_missing() {
+    appendNavPvt(100, 2026, 3, 18, 12, 0, 0, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
+
+    GPSRecord r = {};
+    readGPS(r);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -1.0f, r.hdop);
+}
+
+void test_fresh_update_false_when_no_new_nav_message() {
+    appendNavPvt(100, 2026, 3, 18, 14, 30, 45, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
 
     GPSRecord first = {};
     readGPS(first);
@@ -367,10 +323,24 @@ void test_fresh_update_false_when_time_repeats() {
     TEST_ASSERT_FALSE(second.fresh_update);
 }
 
-// ── Tests: waitForFix shouldAbort callback ────────────────────────────
+void test_fresh_update_true_when_new_nav_message_shares_same_second() {
+    appendNavPvt(100, 2026, 3, 26, 15, 31, 27, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -924000, 514845000, 22000, 100, 0);
+
+    GPSRecord first = {};
+    readGPS(first);
+    TEST_ASSERT_TRUE(first.fresh_update);
+
+    appendNavPvt(200, 2026, 3, 26, 15, 31, 27, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -924418, 514845152, 22100, 200, 0);
+
+    GPSRecord second = {};
+    readGPS(second);
+    TEST_ASSERT_TRUE(second.fresh_update);
+}
 
 static bool _abort_called = false;
-static int  _abort_call_count = 0;
+static int _abort_call_count = 0;
 
 static bool abortImmediately() {
     _abort_called = true;
@@ -381,11 +351,8 @@ static bool abortImmediately() {
 static bool abortNever() { return false; }
 
 void test_wait_for_fix_exits_when_abort_returns_true() {
-    // No fix available; abort callback returns true immediately
-    _abort_called      = false;
-    _abort_call_count  = 0;
-    _mock_location_valid   = false;
-    _mock_satellites_value = 0;
+    _abort_called = false;
+    _abort_call_count = 0;
 
     bool result = waitForFix(5000, nullptr, abortImmediately);
 
@@ -394,28 +361,22 @@ void test_wait_for_fix_exits_when_abort_returns_true() {
 }
 
 void test_wait_for_fix_succeeds_when_abort_returns_false() {
-    // Fix available immediately; abort callback returns false
-    _mock_location_valid   = true;
-    _mock_satellites_valid = true;
-    _mock_satellites_value = MIN_SATELLITES;
+    appendNavPvt(100, 2026, 3, 18, 12, 0, 0, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
 
     bool result = waitForFix(5000, nullptr, abortNever);
 
     TEST_ASSERT_TRUE(result);
 }
 
-// ── Entry point ───────────────────────────────────────────────────────
-
 int main(int /*argc*/, char** /*argv*/) {
     UNITY_BEGIN();
-    RUN_TEST(test_knots_to_mph_1knot);
-    RUN_TEST(test_knots_to_mph_60knots);
+    RUN_TEST(test_speed_conversion_from_nav_pvt);
     RUN_TEST(test_gps_valid_below_min_satellites);
     RUN_TEST(test_gps_valid_at_min_satellites);
-    RUN_TEST(test_gps_valid_false_when_location_invalid);
+    RUN_TEST(test_gps_valid_false_when_llh_invalid);
     RUN_TEST(test_fix_type_3_when_valid);
-    RUN_TEST(test_fix_type_0_when_location_invalid_with_satellites);
-    RUN_TEST(test_fix_type_0_when_no_satellites);
+    RUN_TEST(test_fix_type_0_when_no_fix);
     RUN_TEST(test_zero_fill_when_gps_invalid);
     RUN_TEST(test_time_population);
     RUN_TEST(test_time_zero_fill_when_invalid);
@@ -423,9 +384,10 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_configure_gps_10hz_reinits_uart_at_high_baud);
     RUN_TEST(test_configure_gps_10hz_returns_false_on_missing_ack);
     RUN_TEST(test_timestamp_ms_from_millis);
-    RUN_TEST(test_hdop_populated_when_valid);
-    RUN_TEST(test_hdop_minus_one_when_invalid);
-    RUN_TEST(test_fresh_update_false_when_time_repeats);
+    RUN_TEST(test_hdop_populated_when_matching_nav_dop_seen);
+    RUN_TEST(test_hdop_minus_one_when_nav_dop_missing);
+    RUN_TEST(test_fresh_update_false_when_no_new_nav_message);
+    RUN_TEST(test_fresh_update_true_when_new_nav_message_shares_same_second);
     RUN_TEST(test_wait_for_fix_exits_when_abort_returns_true);
     RUN_TEST(test_wait_for_fix_succeeds_when_abort_returns_false);
     return UNITY_END();

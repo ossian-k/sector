@@ -111,6 +111,18 @@ static bool isNewDay(const GPSRecord &gps) {
     return (gps.day != currentDay || gps.month != currentMonth || gps.year != currentYear);
 }
 
+static bool isPlausibleDate(int year, int month, int day) {
+    return year >= 2020 && year <= 2100 &&
+           month >= 1 && month <= 12 &&
+           day >= 1 && day <= 31;
+}
+
+static void setFallbackLogDate() {
+    currentYear = 2026;
+    currentMonth = 1;
+    currentDay = 1;
+}
+
 // ── Sync RTC from GPS UTC time ──────────────────────────────────────
 static void syncRTCFromGPS(const GPSRecord &gps) {
     struct tm timeinfo;
@@ -269,6 +281,11 @@ void setup() {
     // ── Step 10: Wait for GPS fix ────────────────────────────────────
     if (gpsAvailable) {
         bool gpsConfigured = configureGPS10Hz();
+        if (!gpsConfigured) {
+            Serial.println("Retrying GPS 10Hz configuration...");
+            delay(250);
+            gpsConfigured = configureGPS10Hz();
+        }
         if (gpsConfigured) {
             Serial.println("GPS configured for 10Hz");
         } else {
@@ -289,11 +306,14 @@ void setup() {
         // ── Step 11: Sync RTC from GPS ───────────────────────────────
         GPSRecord initialRecord;
         readGPS(initialRecord);
-        if (initialRecord.year > 2000) {
+        if (isPlausibleDate(initialRecord.year, initialRecord.month, initialRecord.day)) {
             syncRTCFromGPS(initialRecord);
             currentYear = initialRecord.year;
             currentMonth = initialRecord.month;
             currentDay = initialRecord.day;
+        } else {
+            Serial.println("WARNING: GPS fix acquired without a valid date, using fallback log date");
+            setFallbackLogDate();
         }
     } else {
         if (gpsAvailable) {
@@ -314,6 +334,12 @@ void setup() {
             currentDay = 1;
         }
 
+        if (!isPlausibleDate(currentYear, currentMonth, currentDay)) {
+            Serial.printf("WARNING: Boot date %04d-%02d-%02d is implausible, using fallback log date\n",
+                          currentYear, currentMonth, currentDay);
+            setFallbackLogDate();
+        }
+
         if (displayAvailable) {
             displayNoFix(0);
         }
@@ -322,6 +348,7 @@ void setup() {
     // ── Step 12: Configure GPS 10Hz ──────────────────────────────────
     // ── Step 13: Begin logging ───────────────────────────────────────
     initMetrics();
+    ensureSyncDate(currentYear, currentMonth, currentDay);
     if (sdAvailable) {
         setMetricsDate(currentYear, currentMonth, currentDay);
         currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
@@ -355,6 +382,7 @@ void loop() {
     // ── Read GPS ─────────────────────────────────────────────────────
     GPSRecord gpsRecord;
     readGPS(gpsRecord);
+    GPSRecord logRecord = gpsRecord;
 
     // Check if GPS fix was acquired after initial timeout
     if (!gpsFixAcquired && gpsRecord.gps_valid) {
@@ -391,6 +419,26 @@ void loop() {
 
     loopCounter++;
     bool perSecondTick = (loopCounter >= DISPLAY_UPDATE_INTERVAL);
+    bool shouldLog = gpsRecord.fresh_update || imuAvailable;
+
+    if (!gpsRecord.fresh_update) {
+        logRecord.latitude = 0.0;
+        logRecord.longitude = 0.0;
+        logRecord.altitude_m = 0.0f;
+        logRecord.speed_mph = 0.0f;
+        logRecord.heading_deg = 0.0f;
+        logRecord.satellites = 0;
+        logRecord.hdop = -1.0f;
+        logRecord.gps_valid = false;
+        logRecord.fix_type = 0;
+        logRecord.year = 0;
+        logRecord.month = 0;
+        logRecord.day = 0;
+        logRecord.hour = 0;
+        logRecord.minute = 0;
+        logRecord.second = 0;
+        logRecord.centisecond = 0;
+    }
 
     // ── Update metrics ───────────────────────────────────────────────
     if (gpsRecord.fresh_update) {
@@ -398,8 +446,8 @@ void loop() {
     }
 
     // ── Write record to SD card ──────────────────────────────────────
-    if (sdAvailable && gpsRecord.fresh_update) {
-        writeRecord(currentLogPath, gpsRecord, lastAccelSummary);
+    if (sdAvailable && shouldLog) {
+        writeRecord(currentLogPath, logRecord, lastAccelSummary);
     }
 
     // ── Per-second display and speed updates ─────────────────────────

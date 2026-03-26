@@ -194,15 +194,14 @@ gps_valid, avg_x, avg_y, avg_z
 5. Init OLED display
 6. Connect to WiFi → sync unsynced logs and metrics → release connection (radio stays active)
 7. Init background sync state machine
-8. Init GPS and wait for fix (5 min timeout)
-9. Sync RTC from GPS UTC time
-10. Configure GPS for 10 Hz
+8. Init GPS and configure UBX navigation output for 10 Hz
+9. Wait for fix (5 min timeout)
+10. Sync RTC from GPS UTC time
 11. Begin logging loop at 10 Hz
 
 ## Dependencies
 
 Managed by PlatformIO:
 
-- `mikalhart/TinyGPSPlus` — NMEA parsing
 - `DFRobot/DFRobot_BMI160` — IMU driver
 - `olikraus/U8g2` — OLED display

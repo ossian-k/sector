@@ -1,48 +1,80 @@
 #include "gps.h"
 #include "config.h"
 
-static TinyGPSPlus gps;
 static HardwareSerial GPSSerial(0);  // UART0
-static uint64_t lastTimeSignature = 0;
-static bool hasLastTimeSignature = false;
-static double lastLat = 0.0;
-static double lastLon = 0.0;
-static int lastSatellites = -1;
-static bool hasLastFallbackSignature = false;
 
 static constexpr uint8_t UBX_SYNC_1 = 0xB5;
 static constexpr uint8_t UBX_SYNC_2 = 0x62;
 static constexpr uint8_t UBX_CLASS_ACK = 0x05;
 static constexpr uint8_t UBX_ID_ACK_NAK = 0x00;
 static constexpr uint8_t UBX_ID_ACK_ACK = 0x01;
+static constexpr uint8_t UBX_CLASS_NAV = 0x01;
+static constexpr uint8_t UBX_ID_NAV_DOP = 0x04;
+static constexpr uint8_t UBX_ID_NAV_PVT = 0x07;
+static constexpr uint8_t NAV_PVT_VALID_DATE = 0x01;
+static constexpr uint8_t NAV_PVT_VALID_TIME = 0x02;
+static constexpr uint8_t NAV_PVT_FLAG_GNSSFIXOK = 0x01;
+static constexpr uint16_t NAV_PVT_FLAG3_INVALID_LLH = 0x0001;
+static constexpr float MMPS_TO_MPH = 0.0022369363f;
+
+struct UbxParserState {
+    enum ParseState {
+        WAIT_SYNC1,
+        WAIT_SYNC2,
+        WAIT_CLASS,
+        WAIT_ID,
+        WAIT_LEN1,
+        WAIT_LEN2,
+        WAIT_PAYLOAD,
+        WAIT_CKA,
+        WAIT_CKB
+    } state = WAIT_SYNC1;
+
+    uint8_t msgClass = 0;
+    uint8_t msgId = 0;
+    uint16_t payloadLen = 0;
+    uint16_t payloadPos = 0;
+    uint8_t payload[128] = {};
+    uint8_t ckA = 0;
+    uint8_t ckB = 0;
+    uint8_t rxCkA = 0;
+};
+
+static UbxParserState navParser;
+static GPSRecord latestRecord = {};
+static bool hasLatestRecord = false;
+static bool latestRecordFresh = false;
+static uint32_t lastNavITow = 0;
+static bool hasLastNavITow = false;
+static float latestHdop = -1.0f;
+static uint32_t latestHdopITow = 0;
 
 // UBX-CFG-PRT: switch UART1 to 115200 baud, 8N1, UBX+NMEA in/out
-// 9600 baud cannot sustain 10Hz NMEA output (~4-5 KB/s needed vs ~960 bytes/s available)
 static const uint8_t UBX_CFG_PRT_115200[] = {
-    0xB5, 0x62,                   // UBX sync chars
-    0x06, 0x00,                   // CFG-PRT class/id
-    0x14, 0x00,                   // payload length = 20
-    0x01,                         // portID = 1 (UART1)
-    0x00,                         // reserved1
-    0x00, 0x00,                   // txReady = disabled
-    0xC0, 0x08, 0x00, 0x00,       // mode = 8N1 (0x000008C0)
-    0x00, 0xC2, 0x01, 0x00,       // baudRate = 115200 (0x0001C200 LE)
-    0x07, 0x00,                   // inProtoMask = UBX|NMEA|RTCM
-    0x03, 0x00,                   // outProtoMask = UBX|NMEA
-    0x00, 0x00,                   // flags
-    0x00, 0x00,                   // reserved2
-    0xB0, 0x7E                    // checksum (CK_A, CK_B)
+    0xB5, 0x62,
+    0x06, 0x00,
+    0x14, 0x00,
+    0x01,
+    0x00,
+    0x00, 0x00,
+    0xC0, 0x08, 0x00, 0x00,
+    0x00, 0xC2, 0x01, 0x00,
+    0x07, 0x00,
+    0x03, 0x00,
+    0x00, 0x00,
+    0x00, 0x00,
+    0xB0, 0x7E
 };
 
 // UBX-CFG-RATE command: measRate=100ms (10Hz), navRate=1, timeRef=UTC
 static const uint8_t UBX_CFG_RATE_10HZ[] = {
-    0xB5, 0x62,       // UBX sync chars
-    0x06, 0x08,       // CFG-RATE class/id
-    0x06, 0x00,       // payload length = 6
-    0x64, 0x00,       // measRate = 100ms (little-endian)
-    0x01, 0x00,       // navRate = 1
-    0x01, 0x00,       // timeRef = 1 (UTC)
-    0x7A, 0x12        // checksum (CK_A, CK_B)
+    0xB5, 0x62,
+    0x06, 0x08,
+    0x06, 0x00,
+    0x64, 0x00,
+    0x01, 0x00,
+    0x01, 0x00,
+    0x7A, 0x12
 };
 
 static void flushGPSInput() {
@@ -64,28 +96,59 @@ static void appendUbxChecksum(uint8_t *buf, size_t payloadLen) {
     buf[payloadLen + 7] = ckB;
 }
 
-static bool waitForUbxAck(uint8_t expectedClass, uint8_t expectedId, unsigned long timeoutMs) {
-    enum ParseState {
-        WAIT_SYNC1,
-        WAIT_SYNC2,
-        WAIT_CLASS,
-        WAIT_ID,
-        WAIT_LEN1,
-        WAIT_LEN2,
-        WAIT_PAYLOAD,
-        WAIT_CKA,
-        WAIT_CKB
-    };
+static uint16_t readLeU2(const uint8_t *buf, size_t offset) {
+    return (uint16_t)buf[offset] | ((uint16_t)buf[offset + 1] << 8);
+}
 
-    ParseState state = WAIT_SYNC1;
-    uint8_t msgClass = 0;
-    uint8_t msgId = 0;
-    uint16_t payloadLen = 0;
-    uint16_t payloadPos = 0;
-    uint8_t payload[8] = {};
-    uint8_t ckA = 0;
-    uint8_t ckB = 0;
-    uint8_t rxCkA = 0;
+static uint32_t readLeU4(const uint8_t *buf, size_t offset) {
+    return (uint32_t)buf[offset] |
+           ((uint32_t)buf[offset + 1] << 8) |
+           ((uint32_t)buf[offset + 2] << 16) |
+           ((uint32_t)buf[offset + 3] << 24);
+}
+
+static int32_t readLeI4(const uint8_t *buf, size_t offset) {
+    return (int32_t)readLeU4(buf, offset);
+}
+
+static int16_t readLeI2(const uint8_t *buf, size_t offset) {
+    return (int16_t)readLeU2(buf, offset);
+}
+
+static void clearRecordDynamicFields(GPSRecord &record) {
+    record.latitude = 0.0;
+    record.longitude = 0.0;
+    record.altitude_m = 0.0f;
+    record.speed_mph = 0.0f;
+    record.heading_deg = 0.0f;
+    record.satellites = 0;
+    record.hdop = -1.0f;
+    record.gps_valid = false;
+    record.fix_type = 0;
+    record.timestamp_ms = 0;
+    record.year = 0;
+    record.month = 0;
+    record.day = 0;
+    record.hour = 0;
+    record.minute = 0;
+    record.second = 0;
+    record.centisecond = 0;
+    record.fresh_update = false;
+}
+
+static void resetGpsState() {
+    navParser = {};
+    latestRecord = {};
+    hasLatestRecord = false;
+    latestRecordFresh = false;
+    lastNavITow = 0;
+    hasLastNavITow = false;
+    latestHdop = -1.0f;
+    latestHdopITow = 0;
+}
+
+static bool waitForUbxAck(uint8_t expectedClass, uint8_t expectedId, unsigned long timeoutMs) {
+    UbxParserState parser = {};
     unsigned long start = millis();
 
     while (millis() - start < timeoutMs) {
@@ -96,79 +159,79 @@ static bool waitForUbxAck(uint8_t expectedClass, uint8_t expectedId, unsigned lo
 
         uint8_t b = (uint8_t)GPSSerial.read();
 
-        switch (state) {
-            case WAIT_SYNC1:
-                if (b == UBX_SYNC_1) state = WAIT_SYNC2;
+        switch (parser.state) {
+            case UbxParserState::WAIT_SYNC1:
+                if (b == UBX_SYNC_1) parser.state = UbxParserState::WAIT_SYNC2;
                 break;
 
-            case WAIT_SYNC2:
+            case UbxParserState::WAIT_SYNC2:
                 if (b == UBX_SYNC_2) {
-                    state = WAIT_CLASS;
-                    ckA = 0;
-                    ckB = 0;
+                    parser.state = UbxParserState::WAIT_CLASS;
+                    parser.ckA = 0;
+                    parser.ckB = 0;
                 } else {
-                    state = WAIT_SYNC1;
+                    parser.state = UbxParserState::WAIT_SYNC1;
                 }
                 break;
 
-            case WAIT_CLASS:
-                msgClass = b;
-                ckA = (uint8_t)(ckA + b);
-                ckB = (uint8_t)(ckB + ckA);
-                state = WAIT_ID;
+            case UbxParserState::WAIT_CLASS:
+                parser.msgClass = b;
+                parser.ckA = (uint8_t)(parser.ckA + b);
+                parser.ckB = (uint8_t)(parser.ckB + parser.ckA);
+                parser.state = UbxParserState::WAIT_ID;
                 break;
 
-            case WAIT_ID:
-                msgId = b;
-                ckA = (uint8_t)(ckA + b);
-                ckB = (uint8_t)(ckB + ckA);
-                state = WAIT_LEN1;
+            case UbxParserState::WAIT_ID:
+                parser.msgId = b;
+                parser.ckA = (uint8_t)(parser.ckA + b);
+                parser.ckB = (uint8_t)(parser.ckB + parser.ckA);
+                parser.state = UbxParserState::WAIT_LEN1;
                 break;
 
-            case WAIT_LEN1:
-                payloadLen = b;
-                ckA = (uint8_t)(ckA + b);
-                ckB = (uint8_t)(ckB + ckA);
-                state = WAIT_LEN2;
+            case UbxParserState::WAIT_LEN1:
+                parser.payloadLen = b;
+                parser.ckA = (uint8_t)(parser.ckA + b);
+                parser.ckB = (uint8_t)(parser.ckB + parser.ckA);
+                parser.state = UbxParserState::WAIT_LEN2;
                 break;
 
-            case WAIT_LEN2:
-                payloadLen |= (uint16_t)b << 8;
-                ckA = (uint8_t)(ckA + b);
-                ckB = (uint8_t)(ckB + ckA);
-                payloadPos = 0;
-                if (payloadLen > sizeof(payload)) {
-                    state = WAIT_SYNC1;
-                } else if (payloadLen == 0) {
-                    state = WAIT_CKA;
+            case UbxParserState::WAIT_LEN2:
+                parser.payloadLen |= (uint16_t)b << 8;
+                parser.ckA = (uint8_t)(parser.ckA + b);
+                parser.ckB = (uint8_t)(parser.ckB + parser.ckA);
+                parser.payloadPos = 0;
+                if (parser.payloadLen > sizeof(parser.payload)) {
+                    parser.state = UbxParserState::WAIT_SYNC1;
+                } else if (parser.payloadLen == 0) {
+                    parser.state = UbxParserState::WAIT_CKA;
                 } else {
-                    state = WAIT_PAYLOAD;
+                    parser.state = UbxParserState::WAIT_PAYLOAD;
                 }
                 break;
 
-            case WAIT_PAYLOAD:
-                payload[payloadPos++] = b;
-                ckA = (uint8_t)(ckA + b);
-                ckB = (uint8_t)(ckB + ckA);
-                if (payloadPos >= payloadLen) {
-                    state = WAIT_CKA;
+            case UbxParserState::WAIT_PAYLOAD:
+                parser.payload[parser.payloadPos++] = b;
+                parser.ckA = (uint8_t)(parser.ckA + b);
+                parser.ckB = (uint8_t)(parser.ckB + parser.ckA);
+                if (parser.payloadPos >= parser.payloadLen) {
+                    parser.state = UbxParserState::WAIT_CKA;
                 }
                 break;
 
-            case WAIT_CKA:
-                rxCkA = b;
-                state = WAIT_CKB;
+            case UbxParserState::WAIT_CKA:
+                parser.rxCkA = b;
+                parser.state = UbxParserState::WAIT_CKB;
                 break;
 
-            case WAIT_CKB:
-                if (rxCkA == ckA && b == ckB &&
-                    msgClass == UBX_CLASS_ACK &&
-                    payloadLen == 2 &&
-                    payload[0] == expectedClass &&
-                    payload[1] == expectedId) {
-                    return msgId == UBX_ID_ACK_ACK;
+            case UbxParserState::WAIT_CKB:
+                if (parser.rxCkA == parser.ckA && b == parser.ckB &&
+                    parser.msgClass == UBX_CLASS_ACK &&
+                    parser.payloadLen == 2 &&
+                    parser.payload[0] == expectedClass &&
+                    parser.payload[1] == expectedId) {
+                    return parser.msgId == UBX_ID_ACK_ACK;
                 }
-                state = WAIT_SYNC1;
+                parser.state = UbxParserState::WAIT_SYNC1;
                 break;
         }
     }
@@ -184,6 +247,11 @@ static bool sendUbxCommandAndWaitForAck(const uint8_t *command, size_t len) {
     return waitForUbxAck(command[2], command[3], 250);
 }
 
+static void sendUbxCommandNoAck(const uint8_t *command, size_t len) {
+    GPSSerial.write(command, len);
+    GPSSerial.flush();
+}
+
 static bool sendCfgMsgRate(uint8_t msgClass, uint8_t msgId, uint8_t rate) {
     uint8_t cmd[11] = {
         UBX_SYNC_1, UBX_SYNC_2,
@@ -196,44 +264,194 @@ static bool sendCfgMsgRate(uint8_t msgClass, uint8_t msgId, uint8_t rate) {
     return sendUbxCommandAndWaitForAck(cmd, sizeof(cmd));
 }
 
-static uint64_t buildTimeSignature(const GPSRecord &record) {
-    uint64_t signature = 0;
-    signature |= ((uint64_t)(uint16_t)record.year) << 40;
-    signature |= ((uint64_t)record.month) << 32;
-    signature |= ((uint64_t)record.day) << 24;
-    signature |= ((uint64_t)record.hour) << 16;
-    signature |= ((uint64_t)record.minute) << 8;
-    signature |= (uint64_t)record.second;
-    signature = (signature << 8) | record.centisecond;
-    return signature;
+static bool logConfigStepResult(bool ok, const char *stepName) {
+    if (!ok) {
+        Serial.printf("GPS config failed: %s\n", stepName);
+    }
+    return ok;
 }
 
-static bool isFreshGPSUpdate(const GPSRecord &record) {
-    if (record.year > 2000 && record.month > 0 && record.day > 0) {
-        uint64_t signature = buildTimeSignature(record);
-        bool fresh = !hasLastTimeSignature || signature != lastTimeSignature;
-        lastTimeSignature = signature;
-        hasLastTimeSignature = true;
-        return fresh;
+static void settleAndFlushGPS(unsigned long settleMs) {
+    if (settleMs > 0) {
+        delay(settleMs);
+    }
+#ifndef UNIT_TEST
+    flushGPSInput();
+#endif
+}
+
+static uint8_t normaliseFixType(uint8_t fixType) {
+    if (fixType == 2) return 2;
+    if (fixType >= 3 && fixType <= 4) return 3;
+    return 0;
+}
+
+static uint8_t centisecondFromNano(int32_t nano) {
+    if (nano <= 0) return 0;
+    uint32_t centisecond = (uint32_t)nano / 10000000UL;
+    if (centisecond > 99U) centisecond = 99U;
+    return (uint8_t)centisecond;
+}
+
+static void handleNavDop(const uint8_t *payload, uint16_t payloadLen) {
+    if (payloadLen != 18) return;
+
+    latestHdopITow = readLeU4(payload, 0);
+    latestHdop = (float)readLeU2(payload, 12) / 100.0f;
+}
+
+static void handleNavPvt(const uint8_t *payload, uint16_t payloadLen) {
+    if (payloadLen != 92) return;
+
+    GPSRecord record = {};
+    clearRecordDynamicFields(record);
+
+    uint32_t iTow = readLeU4(payload, 0);
+    uint16_t year = readLeU2(payload, 4);
+    uint8_t month = payload[6];
+    uint8_t day = payload[7];
+    uint8_t hour = payload[8];
+    uint8_t minute = payload[9];
+    uint8_t second = payload[10];
+    uint8_t valid = payload[11];
+    int32_t nano = readLeI4(payload, 16);
+    uint8_t rawFixType = payload[20];
+    uint8_t flags = payload[21];
+    uint8_t numSv = payload[23];
+    int32_t lon = readLeI4(payload, 24);
+    int32_t lat = readLeI4(payload, 28);
+    int32_t hMsl = readLeI4(payload, 36);
+    int32_t gSpeed = readLeI4(payload, 60);
+    int32_t headMot = readLeI4(payload, 64);
+    uint16_t flags3 = readLeU2(payload, 78);
+
+    record.satellites = (int)numSv;
+    record.fix_type = normaliseFixType(rawFixType);
+    record.hdop = (latestHdopITow == iTow) ? latestHdop : -1.0f;
+
+    bool timeValid = (valid & (NAV_PVT_VALID_DATE | NAV_PVT_VALID_TIME)) ==
+                     (NAV_PVT_VALID_DATE | NAV_PVT_VALID_TIME);
+    if (timeValid) {
+        record.year = year;
+        record.month = month;
+        record.day = day;
+        record.hour = hour;
+        record.minute = minute;
+        record.second = second;
+        record.centisecond = centisecondFromNano(nano);
     }
 
-    if (!record.gps_valid) return false;
+    bool llhValid = (flags3 & NAV_PVT_FLAG3_INVALID_LLH) == 0;
+    bool fixOk = (flags & NAV_PVT_FLAG_GNSSFIXOK) != 0;
+    record.gps_valid = llhValid && fixOk && record.fix_type >= 2 &&
+                       record.satellites >= MIN_SATELLITES;
 
-    bool fresh = !hasLastFallbackSignature ||
-                 record.latitude != lastLat ||
-                 record.longitude != lastLon ||
-                 record.satellites != lastSatellites;
-    lastLat = record.latitude;
-    lastLon = record.longitude;
-    lastSatellites = record.satellites;
-    hasLastFallbackSignature = true;
-    return fresh;
+    if (record.gps_valid) {
+        record.longitude = (double)lon / 10000000.0;
+        record.latitude = (double)lat / 10000000.0;
+        record.altitude_m = (float)hMsl / 1000.0f;
+        record.speed_mph = (float)gSpeed * MMPS_TO_MPH;
+        record.heading_deg = (float)headMot / 100000.0f;
+    }
+
+    bool fresh = !hasLastNavITow || iTow != lastNavITow;
+    lastNavITow = iTow;
+    hasLastNavITow = true;
+    latestRecord = record;
+    hasLatestRecord = true;
+    latestRecordFresh = fresh;
+}
+
+static void dispatchUbxMessage(uint8_t msgClass, uint8_t msgId,
+                               const uint8_t *payload, uint16_t payloadLen) {
+    if (msgClass != UBX_CLASS_NAV) return;
+
+    if (msgId == UBX_ID_NAV_DOP) {
+        handleNavDop(payload, payloadLen);
+    } else if (msgId == UBX_ID_NAV_PVT) {
+        handleNavPvt(payload, payloadLen);
+    }
+}
+
+static void processGpsByte(uint8_t b) {
+    switch (navParser.state) {
+        case UbxParserState::WAIT_SYNC1:
+            if (b == UBX_SYNC_1) navParser.state = UbxParserState::WAIT_SYNC2;
+            break;
+
+        case UbxParserState::WAIT_SYNC2:
+            if (b == UBX_SYNC_2) {
+                navParser.state = UbxParserState::WAIT_CLASS;
+                navParser.ckA = 0;
+                navParser.ckB = 0;
+            } else {
+                navParser.state = UbxParserState::WAIT_SYNC1;
+            }
+            break;
+
+        case UbxParserState::WAIT_CLASS:
+            navParser.msgClass = b;
+            navParser.ckA = (uint8_t)(navParser.ckA + b);
+            navParser.ckB = (uint8_t)(navParser.ckB + navParser.ckA);
+            navParser.state = UbxParserState::WAIT_ID;
+            break;
+
+        case UbxParserState::WAIT_ID:
+            navParser.msgId = b;
+            navParser.ckA = (uint8_t)(navParser.ckA + b);
+            navParser.ckB = (uint8_t)(navParser.ckB + navParser.ckA);
+            navParser.state = UbxParserState::WAIT_LEN1;
+            break;
+
+        case UbxParserState::WAIT_LEN1:
+            navParser.payloadLen = b;
+            navParser.ckA = (uint8_t)(navParser.ckA + b);
+            navParser.ckB = (uint8_t)(navParser.ckB + navParser.ckA);
+            navParser.state = UbxParserState::WAIT_LEN2;
+            break;
+
+        case UbxParserState::WAIT_LEN2:
+            navParser.payloadLen |= (uint16_t)b << 8;
+            navParser.ckA = (uint8_t)(navParser.ckA + b);
+            navParser.ckB = (uint8_t)(navParser.ckB + navParser.ckA);
+            navParser.payloadPos = 0;
+            if (navParser.payloadLen > sizeof(navParser.payload)) {
+                navParser.state = UbxParserState::WAIT_SYNC1;
+            } else if (navParser.payloadLen == 0) {
+                navParser.state = UbxParserState::WAIT_CKA;
+            } else {
+                navParser.state = UbxParserState::WAIT_PAYLOAD;
+            }
+            break;
+
+        case UbxParserState::WAIT_PAYLOAD:
+            navParser.payload[navParser.payloadPos++] = b;
+            navParser.ckA = (uint8_t)(navParser.ckA + b);
+            navParser.ckB = (uint8_t)(navParser.ckB + navParser.ckA);
+            if (navParser.payloadPos >= navParser.payloadLen) {
+                navParser.state = UbxParserState::WAIT_CKA;
+            }
+            break;
+
+        case UbxParserState::WAIT_CKA:
+            navParser.rxCkA = b;
+            navParser.state = UbxParserState::WAIT_CKB;
+            break;
+
+        case UbxParserState::WAIT_CKB:
+            if (navParser.rxCkA == navParser.ckA && b == navParser.ckB) {
+                dispatchUbxMessage(navParser.msgClass, navParser.msgId,
+                                   navParser.payload, navParser.payloadLen);
+            }
+            navParser.state = UbxParserState::WAIT_SYNC1;
+            break;
+    }
 }
 
 bool initGPS() {
+    resetGpsState();
     GPSSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
 
-    // Brief check: wait up to 2s for any data from GPS module
     unsigned long start = millis();
     while (millis() - start < 2000) {
         if (GPSSerial.available()) {
@@ -245,73 +463,40 @@ bool initGPS() {
 }
 
 bool configureGPS10Hz() {
-    // Step 1: Tell the module to switch from 9600 to 115200 baud
-    GPSSerial.write(UBX_CFG_PRT_115200, sizeof(UBX_CFG_PRT_115200));
-    GPSSerial.flush();
-    delay(100);  // Allow the module to apply the new baud rate
+    settleAndFlushGPS(200);
 
-    // Step 2: Re-initialise the ESP32 UART to match
+    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x00, 0), "CFG-MSG disable GGA")) return false;
+    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x04, 0), "CFG-MSG disable RMC")) return false;
+    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x05, 0), "CFG-MSG disable VTG")) return false;
+    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x01, 0), "CFG-MSG disable GLL")) return false;
+    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x02, 0), "CFG-MSG disable GSA")) return false;
+    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x03, 0), "CFG-MSG disable GSV")) return false;
+    if (!logConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 1), "CFG-MSG enable NAV-DOP")) return false;
+    if (!logConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_PVT, 1), "CFG-MSG enable NAV-PVT")) return false;
+    if (!logConfigStepResult(sendUbxCommandAndWaitForAck(UBX_CFG_RATE_10HZ, sizeof(UBX_CFG_RATE_10HZ)),
+                             "CFG-RATE 10Hz")) return false;
+
+    sendUbxCommandNoAck(UBX_CFG_PRT_115200, sizeof(UBX_CFG_PRT_115200));
+    delay(100);
     GPSSerial.begin(GPS_BAUD_HIGH, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
-    delay(10);
-
-    // Step 3: Reduce NMEA traffic to only the messages TinyGPSPlus needs.
-    if (!sendCfgMsgRate(0xF0, 0x00, 1)) return false;  // GGA
-    if (!sendCfgMsgRate(0xF0, 0x04, 1)) return false;  // RMC
-    if (!sendCfgMsgRate(0xF0, 0x05, 1)) return false;  // VTG
-    if (!sendCfgMsgRate(0xF0, 0x01, 0)) return false;  // GLL
-    if (!sendCfgMsgRate(0xF0, 0x02, 0)) return false;  // GSA
-    if (!sendCfgMsgRate(0xF0, 0x03, 0)) return false;  // GSV
-
-    // Step 4: Set 10Hz navigation rate
-    return sendUbxCommandAndWaitForAck(UBX_CFG_RATE_10HZ, sizeof(UBX_CFG_RATE_10HZ));
+    settleAndFlushGPS(50);
+    resetGpsState();
+    return true;
 }
 
 void readGPS(GPSRecord &record) {
-    // Feed all available bytes to TinyGPSPlus parser
+    latestRecordFresh = false;
     while (GPSSerial.available() > 0) {
-        gps.encode(GPSSerial.read());
+        processGpsByte((uint8_t)GPSSerial.read());
     }
 
-    record.satellites = gps.satellites.isValid() ? gps.satellites.value() : 0;
-    record.hdop = gps.hdop.isValid() ? gps.hdop.value() / 100.0f : -1.0f;
-    record.gps_valid = (record.satellites >= MIN_SATELLITES) && gps.location.isValid();
-
-    if (record.gps_valid) {
-        record.latitude = gps.location.lat();
-        record.longitude = gps.location.lng();
-        record.altitude_m = gps.altitude.isValid() ? gps.altitude.meters() : 0.0f;
-        record.speed_mph = gps.speed.isValid() ? gps.speed.knots() * KNOTS_TO_MPH : 0.0f;
-        record.heading_deg = gps.course.isValid() ? gps.course.deg() : 0.0f;
-        record.fix_type = 3;  // TinyGPSPlus doesn't expose fix type; assume 3D if valid
+    if (hasLatestRecord) {
+        record = latestRecord;
     } else {
-        record.latitude = 0.0;
-        record.longitude = 0.0;
-        record.altitude_m = 0.0f;
-        record.speed_mph = 0.0f;
-        record.heading_deg = 0.0f;
-        record.fix_type = 0;
+        clearRecordDynamicFields(record);
     }
 
-    // Time data
-    if (gps.date.isValid() && gps.time.isValid()) {
-        record.year = gps.date.year();
-        record.month = gps.date.month();
-        record.day = gps.date.day();
-        record.hour = gps.time.hour();
-        record.minute = gps.time.minute();
-        record.second = gps.time.second();
-        record.centisecond = gps.time.centisecond();
-    } else {
-        record.year = 0;
-        record.month = 0;
-        record.day = 0;
-        record.hour = 0;
-        record.minute = 0;
-        record.second = 0;
-        record.centisecond = 0;
-    }
-
-    record.fresh_update = isFreshGPSUpdate(record);
+    record.fresh_update = latestRecordFresh;
     record.timestamp_ms = millis();
 }
 
@@ -325,29 +510,21 @@ bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount),
             return false;
         }
 
-        while (GPSSerial.available() > 0) {
-            gps.encode(GPSSerial.read());
-        }
+        GPSRecord record = {};
+        readGPS(record);
 
-        int satCount = gps.satellites.isValid() ? gps.satellites.value() : 0;
-        bool hasFix = (satCount >= MIN_SATELLITES) && gps.location.isValid();
-
-        if (satCount != lastSatCount) {
-            lastSatCount = satCount;
+        if (record.satellites != lastSatCount) {
+            lastSatCount = record.satellites;
             if (onSatUpdate) {
-                onSatUpdate(satCount);
+                onSatUpdate(record.satellites);
             }
         }
 
-        if (hasFix) {
+        if (record.gps_valid) {
             return true;
         }
 
         delay(100);
     }
     return false;
-}
-
-TinyGPSPlus& getGPS() {
-    return gps;
 }

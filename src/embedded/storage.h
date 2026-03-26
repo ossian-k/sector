@@ -14,6 +14,9 @@ extern volatile bool sdBusy;
 // Returns false on failure
 bool initSD();
 
+// True when the SD card filesystem was mounted successfully.
+bool isSDMounted();
+
 // Create /logs directory if missing
 // Returns false on failure
 bool initLogsDir();

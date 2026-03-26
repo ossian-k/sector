@@ -1,7 +1,6 @@
 #pragma once
 
 #include <Arduino.h>
-#include <TinyGPSPlus.h>
 
 struct GPSRecord {
     double latitude;
@@ -25,12 +24,11 @@ struct GPSRecord {
 // Returns false if no data received within a brief check
 bool initGPS();
 
-// Configure baud rate, message set, and navigation rate for 10Hz operation.
-// Returns true when all required UBX commands are ACKed by the receiver.
+// Configure baud rate, UBX message set, and navigation rate for 10Hz operation.
+// Returns true when the receiver ACKs the pre-baud-switch configuration steps.
 bool configureGPS10Hz();
 
-// Read available NMEA data from GPS, update internal TinyGPSPlus state
-// Populates record with latest data
+// Read available UBX data from GPS and populate record with the latest solution.
 void readGPS(GPSRecord &record);
 
 // Wait for GPS fix with minimum satellites. Returns true if fix acquired.
@@ -41,6 +39,3 @@ void readGPS(GPSRecord &record);
 bool waitForFix(unsigned long timeoutMs,
                 void (*onSatUpdate)(int satCount),
                 bool (*shouldAbort)() = nullptr);
-
-// Get reference to TinyGPSPlus for direct access if needed
-TinyGPSPlus& getGPS();

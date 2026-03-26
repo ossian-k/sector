@@ -150,9 +150,9 @@ Margin:                                           ~2354ms
 
 The u-blox NEO-M8N provides multi-constellation support (GPS, GLONASS, Galileo, BeiDou) with -167dBm tracking sensitivity and typical 2.0m CEP accuracy. The integrated patch antenna is sufficient for dashboard or windscreen mounting.
 
-The NEO-M8N outputs 3.3V logic directly compatible with ESP32-C3 GPIO. No level shifting required. Default baud rate 9600. On boot, the firmware switches the receiver UART to 115200 baud, configures the required NMEA message set explicitly via UBX-CFG-MSG, and then sets the navigation update rate to 10Hz (100ms measurement period) via UBX-CFG-RATE. Each configuration command is ACK-checked before logging continues. At 10Hz with concurrent GPS+GLONASS, the M8N maintains full multi-constellation tracking.
+The NEO-M8N outputs 3.3V logic directly compatible with ESP32-C3 GPIO. No level shifting required. Default baud rate 9600. On boot, the firmware configures the receiver over UBX at 9600 baud, disables the legacy NMEA sentence stream, enables `UBX-NAV-PVT` and `UBX-NAV-DOP`, sets the navigation update rate to 10Hz (100ms measurement period), and only then switches the receiver UART to 115200 baud for runtime operation. The pre-baud-switch configuration commands are ACK-checked before logging continues. At 10Hz with concurrent GPS+GLONASS, the M8N maintains full multi-constellation tracking.
 
-On boot, firmware waits up to 5 minutes for a valid fix with minimum 4 satellites. After timeout, logging begins with `gps_valid=0` in each record until a fix is subsequently acquired. During normal operation, the main loop only writes a GPS log record when a fresh GPS update is observed; stale parser state is no longer logged repeatedly just because the loop itself runs at 100ms.
+On boot, firmware waits up to 5 minutes for a valid fix with minimum 4 satellites. After timeout, logging begins with `gps_valid=0` in each record until a fix is subsequently acquired. During normal operation, each fresh `UBX-NAV-PVT` solution produces a new GPS sample, while IMU-only rows continue to be logged if the accelerometer is available but GPS is stale or absent.
 
 ### 2.5 IMU Notes
 
@@ -272,7 +272,7 @@ project/
 └── src/
     ├── main.cpp            — Setup, main loop, boot sequence
     ├── config.h            — All constants and pin definitions
-    ├── gps.cpp / .h        — GPS parsing via TinyGPSPlus
+    ├── gps.cpp / .h        — UBX GPS configuration and NAV-PVT/NAV-DOP parsing
     ├── storage.cpp / .h    — SD card, file management
     ├── sync.cpp / .h       — WiFi connection, chunked batch upload
     ├── power.cpp / .h      — ADC power monitor, supercapacitor shutdown, LED signals
@@ -785,7 +785,6 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 
 | Library        | PlatformIO ID               | Purpose                          |
 |----------------|-----------------------------|----------------------------------|
-| TinyGPSPlus    | `mikalhart/TinyGPSPlus`     | NMEA GPS sentence parsing        |
 | DFRobot BMI160 | `dfrobot/DFRobot_BMI160`    | BMI160 accelerometer/gyro driver |
 | U8g2           | `olikraus/U8g2`             | SSD1315 OLED display driver      |
 | SD             | Built-in ESP32 Arduino core | Micro SD card via SPI            |
@@ -823,3 +822,4 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 2.9     | March 2026 | Added HDOP (horizontal dilution of precision) logging. `hdop` field added to `GPSRecord`, CSV log format (field 8, after `satellites`), D1/MotherDuck `gps_logs` table, and the `/sync` Worker endpoint (15→16 fields). Value is `-1` when the GPS module does not report a valid HDOP. D1 migration `002_add_hdop.sql` added. |
 | 3.0     | March 2026 | Added `/query` endpoint to Cloudflare Worker. Accepts arbitrary read-only SQL against MotherDuck via POST with `X-Query-Password` authentication. Read-only guard rejects write keywords. CORS enabled for Cloudflare Pages origin. Grafana removed from stack — MotherDuck is now the sole analytical layer. Custom web app (Cloudflare Pages) replaces Grafana as the dashboard and visualisation layer. `QUERY_PASSWORD` added as Worker secret. Read-only enforcement uses `SET motherduck_readonly = true` at session level via the shared `MOTHERDUCK_CONNECTION_STRING` — no separate read-only token required (not available on MotherDuck free tier). |
 | 3.1     | March 2026 | GPS configuration hardened with UBX ACK checks and explicit NMEA message-rate configuration at 115200 baud. Main loop now writes records only when a fresh GPS update is observed. Added per-device `seq` to every GPS log row, changing cloud dedupe from `UNIQUE(device_id, timestamp)` to `UNIQUE(device_id, seq)`. CSV log format updated from 16 to 17 fields. |
+| 3.2     | March 2026 | Firmware GPS path migrated from TinyGPSPlus/NMEA parsing to native u-blox UBX binary parsing. `UBX-NAV-PVT` now provides time, position, speed, heading, fix status, and satellites; `UBX-NAV-DOP` provides `hdop`. Receiver configuration is now performed at 9600 baud with the baud switch to 115200 last. README and specification updated to reflect the new GPS architecture. |

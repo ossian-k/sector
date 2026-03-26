@@ -15,6 +15,11 @@ static uint32_t nonceCounter = 0;
 static SPIClass spiSD(FSPI);
 static int64_t lastLoggedEpochMs = -1;
 static uint32_t nextRecordSequence = 1;
+#ifdef UNIT_TEST
+static bool sdMounted = true;
+#else
+static bool sdMounted = false;
+#endif
 
 static bool buildRecordEpochMs(const GPSRecord &gps, int64_t &epochMsOut) {
     if (gps.year > 2000 && gps.month >= 1 && gps.month <= 12 &&
@@ -76,14 +81,39 @@ static void formatEpochMsIso8601(int64_t epochMs, char *out, size_t outLen) {
 volatile bool sdBusy = false;
 
 bool initSD() {
+    sdMounted = false;
     spiSD.begin(SD_CLK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
-    if (!SD.begin(SD_CS_PIN, spiSD)) {
-        return false;
+
+#ifndef UNIT_TEST
+    delay(100);
+#endif
+
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        if (SD.begin(SD_CS_PIN, spiSD)) {
+            sdMounted = true;
+#ifndef UNIT_TEST
+            if (attempt > 1) {
+                Serial.printf("SD init succeeded on attempt %d\n", attempt);
+            }
+#endif
+            return true;
+        }
+
+#ifndef UNIT_TEST
+        Serial.printf("SD init failed on attempt %d\n", attempt);
+        delay(100);
+#endif
     }
-    return true;
+
+    return false;
+}
+
+bool isSDMounted() {
+    return sdMounted;
 }
 
 bool initLogsDir() {
+    if (!sdMounted) return false;
     if (!SD.exists(LOG_DIR)) {
         return SD.mkdir(LOG_DIR);
     }
@@ -151,6 +181,7 @@ bool initEncryption(const String &aesKeyHex) {
 #endif
 
 bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel) {
+    if (!sdMounted) return false;
     sdBusy = true;
     File file = SD.open(logPath, FILE_APPEND);
     if (!file) {
@@ -295,12 +326,14 @@ int readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen) {
 #endif
 
 float getSDFreeSpaceGB() {
+    if (!sdMounted) return 0.0f;
     uint64_t totalBytes = SD.totalBytes();
     uint64_t usedBytes = SD.usedBytes();
     return (float)(totalBytes - usedBytes) / (1024.0f * 1024.0f * 1024.0f);
 }
 
 int countUnsyncedFiles() {
+    if (!sdMounted) return 0;
     int count = 0;
     File dir = SD.open(LOG_DIR);
     if (!dir) return 0;
@@ -318,6 +351,7 @@ int countUnsyncedFiles() {
 }
 
 int countSyncedFiles() {
+    if (!sdMounted) return 0;
     int count = 0;
     File dir = SD.open(LOG_DIR);
     if (!dir) return 0;
@@ -335,6 +369,7 @@ int countSyncedFiles() {
 }
 
 int getUnsyncedFiles(String *paths, int maxFiles) {
+    if (!sdMounted) return 0;
     int count = 0;
     File dir = SD.open(LOG_DIR);
     if (!dir) return 0;
@@ -354,12 +389,14 @@ int getUnsyncedFiles(String *paths, int maxFiles) {
 }
 
 bool markFileSynced(const String &logPath) {
+    if (!sdMounted) return false;
     String syncedPath = logPath + ".synced";
     // SD library rename: remove leading slash issues
     return SD.rename(logPath.c_str(), syncedPath.c_str());
 }
 
 int getUnsyncedMetricsFiles(String *paths, int maxFiles) {
+    if (!sdMounted) return 0;
     int count = 0;
     File dir = SD.open(LOG_DIR);
     if (!dir) return 0;
