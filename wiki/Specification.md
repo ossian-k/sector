@@ -150,9 +150,9 @@ Margin:                                           ~2354ms
 
 The u-blox NEO-M8N provides multi-constellation support (GPS, GLONASS, Galileo, BeiDou) with -167dBm tracking sensitivity and typical 2.0m CEP accuracy. The integrated patch antenna is sufficient for dashboard or windscreen mounting.
 
-The NEO-M8N outputs 3.3V logic directly compatible with ESP32-C3 GPIO. No level shifting required. Default baud rate 9600. On boot, the firmware sends a UBX-CFG-RATE command to set the navigation update rate to 10Hz (100ms measurement period). At 10Hz with concurrent GPS+GLONASS, the M8N maintains full multi-constellation tracking.
+The NEO-M8N outputs 3.3V logic directly compatible with ESP32-C3 GPIO. No level shifting required. Default baud rate 9600. On boot, the firmware switches the receiver UART to 115200 baud, configures the required NMEA message set explicitly via UBX-CFG-MSG, and then sets the navigation update rate to 10Hz (100ms measurement period) via UBX-CFG-RATE. Each configuration command is ACK-checked before logging continues. At 10Hz with concurrent GPS+GLONASS, the M8N maintains full multi-constellation tracking.
 
-On boot, firmware waits up to 5 minutes for a valid fix with minimum 4 satellites. After timeout, logging begins with `gps_valid=0` in each record until a fix is subsequently acquired.
+On boot, firmware waits up to 5 minutes for a valid fix with minimum 4 satellites. After timeout, logging begins with `gps_valid=0` in each record until a fix is subsequently acquired. During normal operation, the main loop only writes a GPS log record when a fresh GPS update is observed; stale parser state is no longer logged repeatedly just because the loop itself runs at 100ms.
 
 ### 2.5 IMU Notes
 
@@ -443,15 +443,17 @@ Synced:  /logs/YYYY-MM-DD.log.synced
 Metrics: /logs/YYYY-MM-DD.metrics
 ```
 
-CSV record format — one line per 100ms (10Hz):
+CSV record format — one line per fresh GPS update (target 10Hz):
 
-```
-timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
+``` 
+seq, timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
 satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
 gps_valid, avg_x, avg_y, avg_z
 ```
 
 `hdop` is the horizontal dilution of precision reported by the GPS module. A value of `-1` indicates the GPS did not provide a valid HDOP reading for that record.
+
+`seq` is a per-device monotonically increasing record sequence number assigned on the ESP32 at write time. Cloud ingest uses `(device_id, seq)` as the uniqueness key, so retries and replayed batches do not depend on timestamp uniqueness.
 
 > **Note:** All speed values throughout the system are stored and transmitted in mph. The NEO-M8N outputs speed in knots; the firmware converts to mph (multiply by 1.15078) immediately on read.
 
@@ -485,7 +487,7 @@ The BMI160 axes are logged in device frame (raw, uncorrected for mounting orient
 
 Coordinate frame decomposition is performed server-side using GPS heading (course over ground) at each record. This approach means that even if a device is incorrectly mounted or moves during a trip, the raw axis data is preserved and can be reprocessed offline. The transform is only applied to records where speed_mph > 5 and gps_valid = true.
 
-The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the Cloudflare Worker during sync ingestion and stored in Supabase alongside the raw axis values.
+The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the Cloudflare Worker during sync ingestion and stored in D1 / MotherDuck alongside the raw axis values.
 
 ---
 
@@ -514,7 +516,7 @@ Records stream directly from SD card to WiFi socket in 500-record batches using 
 
 - Files only renamed to `.synced` after confirmed HTTP 200
 - No files are ever deleted from the SD card — storage capacity is not a concern at 8GB
-- D1 `INSERT OR IGNORE` on `(device_id, timestamp)` prevents duplicates on retry
+- D1 `INSERT OR IGNORE` on `(device_id, seq)` prevents duplicates on retry
 
 ### 5.4 Background Sync
 
@@ -546,7 +548,7 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 
 **Sync progress persistence:** The current sync date and byte offset are saved to NVS (`sync_date`, `sync_offset`) after each confirmed batch. On reboot the state machine resumes from the last confirmed offset. The offset resets to zero on day rollover.
 
-**Duplicate safety:** The server-side upsert on `UNIQUE(device_id, timestamp)` (§5.3) means that even if a batch is re-uploaded after a crash, no duplicate rows are inserted.
+**Duplicate safety:** The server-side upsert on `UNIQUE(device_id, seq)` (§5.3) means that even if a batch is re-uploaded after a crash, no duplicate rows are inserted. Timestamp collisions no longer cause dropped rows.
 
 ---
 
@@ -597,6 +599,7 @@ MotherDuck → Cloudflare Worker (/query) → Custom web app (Cloudflare Pages)
 CREATE TABLE IF NOT EXISTS gps_logs (
   id              INTEGER PRIMARY KEY,
   device_id       TEXT,               -- references devices(device_id)
+  seq             INTEGER NOT NULL,   -- per-device monotonic record sequence
   timestamp       TEXT,               -- ISO8601
   latitude        REAL,
   longitude       REAL,
@@ -616,10 +619,11 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   longitudinal_g  REAL,               -- GPS-heading-rotated longitudinal G (null if speed ≤ 5 or gps_valid = 0)
   lateral_g       REAL,               -- GPS-heading-rotated lateral G
   braking_g       REAL,               -- magnitude of longitudinal_g when negative, else 0
-  UNIQUE (device_id, timestamp)
+  UNIQUE (device_id, seq)
 );
 
 CREATE INDEX IF NOT EXISTS idx_gps_device_time ON gps_logs (device_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_gps_device_seq  ON gps_logs (device_id, seq);
 CREATE INDEX IF NOT EXISTS idx_gps_valid ON gps_logs (device_id, gps_valid, timestamp);
 ```
 
@@ -738,7 +742,8 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | No RTC before GPS fix                | RTC synced from GPS UTC on first valid fix. Pre-fix records may have incorrect date.                        |
 | SD card missing on boot              | Explicit `SD.begin()` check. Halt with 1-flash error pattern.                                               |
 | /logs missing on first boot          | `SD.mkdir('/logs')` called in `initStorage()`. Halt with 2-flash if mkdir fails.                            |
-| Duplicate records on sync retry      | D1 `INSERT OR IGNORE` on `UNIQUE(device_id, timestamp)`.                                                    |
+| Duplicate records on sync retry      | D1 `INSERT OR IGNORE` on `UNIQUE(device_id, seq)`.                                                          |
+| Stale GPS parser state at 10Hz loop  | Firmware logs only on fresh GPS updates; repeated UTC timestamps no longer generate duplicate/stale rows.   |
 | Cloudflare Worker CPU limit          | 500 records per batch. Well within 10ms CPU limit per invocation.                                           |
 | ESP32-C3 RAM during upload           | Chunked HTTP streaming. Max ~1KB in memory regardless of file size.                                         |
 | Watchdog reset during upload         | `yield()` every 100 records. Watchdog reset at start of each batch.                                         |
@@ -817,3 +822,4 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 2.8     | March 2026 | Added D1 → MotherDuck sync via scheduled Cloudflare Worker running every 5 minutes using Postgres wire protocol. Loop-until-caught-up logic handles boot sync catch-up scenario where a full day of data arrives at once. 25-second CPU guard ensures clean exit within Worker limits. `sync_state` table tracks per-table sync offset for resumable, idempotent sync across invocations. MotherDuck schema migration added. `wrangler.toml` updated with cron trigger and `nodejs_compat` flag. |
 | 2.9     | March 2026 | Added HDOP (horizontal dilution of precision) logging. `hdop` field added to `GPSRecord`, CSV log format (field 8, after `satellites`), D1/MotherDuck `gps_logs` table, and the `/sync` Worker endpoint (15→16 fields). Value is `-1` when the GPS module does not report a valid HDOP. D1 migration `002_add_hdop.sql` added. |
 | 3.0     | March 2026 | Added `/query` endpoint to Cloudflare Worker. Accepts arbitrary read-only SQL against MotherDuck via POST with `X-Query-Password` authentication. Read-only guard rejects write keywords. CORS enabled for Cloudflare Pages origin. Grafana removed from stack — MotherDuck is now the sole analytical layer. Custom web app (Cloudflare Pages) replaces Grafana as the dashboard and visualisation layer. `QUERY_PASSWORD` added as Worker secret. Read-only enforcement uses `SET motherduck_readonly = true` at session level via the shared `MOTHERDUCK_CONNECTION_STRING` — no separate read-only token required (not available on MotherDuck free tier). |
+| 3.1     | March 2026 | GPS configuration hardened with UBX ACK checks and explicit NMEA message-rate configuration at 115200 baud. Main loop now writes records only when a fresh GPS update is observed. Added per-device `seq` to every GPS log row, changing cloud dedupe from `UNIQUE(device_id, timestamp)` to `UNIQUE(device_id, seq)`. CSV log format updated from 16 to 17 fields. |

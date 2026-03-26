@@ -24,7 +24,10 @@ String getLogPath(int year, uint8_t month, uint8_t day);
 // Get the metrics file path for a given date: /logs/YYYY-MM-DD.metrics
 String getMetricsPath(int year, uint8_t month, uint8_t day);
 
-// Write a single CSV record to the log file (open, append, close pattern)
+// Write a single CSV record to the log file (open, append, close pattern).
+// Stored plaintext columns: seq,timestamp,latitude,longitude,altitude_m,
+// speed_mph,heading_deg,satellites,hdop,max_g,max_lateral_g,rms_vibration,
+// avg_g,gps_valid,avg_x,avg_y,avg_z
 bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel);
 
 // Get SD card free space in GB

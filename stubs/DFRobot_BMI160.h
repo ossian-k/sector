@@ -9,6 +9,12 @@
 #define BMI160_OK       0
 #define BMI160_I2C_ADDR 0x68
 
+#define BMI160_ACCEL_RANGE_ADDR  0x41
+#define BMI160_ACCEL_RANGE_2G    0x03
+#define BMI160_ACCEL_RANGE_4G    0x05
+#define BMI160_ACCEL_RANGE_8G    0x08
+#define BMI160_ACCEL_RANGE_16G   0x0C
+
 class DFRobot_BMI160 {
 public:
     int softReset()                    { return BMI160_OK; }

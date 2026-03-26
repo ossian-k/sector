@@ -23,7 +23,7 @@ const GPS_LOGS_BATCH_SIZE = 5000;
 const TRIP_METRICS_BATCH_SIZE = 500;
 
 // Multi-row INSERT sub-chunk sizes — keep total params well within
-// pg's 65535 parameter limit. 20 columns × 200 rows = 4000 params.
+// pg's 65535 parameter limit. 21 columns × 200 rows = 4200 params.
 const GPS_LOGS_INSERT_CHUNK = 200;
 const TRIP_METRICS_INSERT_CHUNK = 500; // 20 cols × 500 rows = 10000 params
 
@@ -34,7 +34,7 @@ const CPU_LIMIT_MS = 25_000;
 
 // Column lists must exactly match both the D1 schema and MotherDuck schema.
 const GPS_LOGS_COLUMNS = [
-  "id", "device_id", "timestamp", "latitude", "longitude", "altitude",
+  "id", "device_id", "seq", "timestamp", "latitude", "longitude", "altitude",
   "speed", "heading", "satellites", "hdop", "max_g_force", "max_lateral_g",
   "rms_vibration", "avg_g_force", "gps_valid", "avg_x", "avg_y", "avg_z",
   "longitudinal_g", "lateral_g", "braking_g",
@@ -109,7 +109,7 @@ async function syncGpsLogs(db, client, start) {
         "gps_logs",
         GPS_LOGS_COLUMNS,
         chunk,
-        "ON CONFLICT (device_id, timestamp) DO NOTHING"
+        "ON CONFLICT (device_id, seq) DO NOTHING"
       );
       await client.query(sql, params);
     }

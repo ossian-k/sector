@@ -2,6 +2,7 @@
 #include "config.h"
 #include <SD.h>
 #include <SPI.h>
+#include <time.h>
 
 #ifndef UNIT_TEST
 #include "mbedtls/gcm.h"
@@ -12,6 +13,65 @@ static uint32_t nonceCounter = 0;
 #endif
 
 static SPIClass spiSD(FSPI);
+static int64_t lastLoggedEpochMs = -1;
+static uint32_t nextRecordSequence = 1;
+
+static bool buildRecordEpochMs(const GPSRecord &gps, int64_t &epochMsOut) {
+    if (gps.year > 2000 && gps.month >= 1 && gps.month <= 12 &&
+        gps.day >= 1 && gps.day <= 31) {
+        struct tm timeinfo = {};
+        timeinfo.tm_year = gps.year - 1900;
+        timeinfo.tm_mon = gps.month - 1;
+        timeinfo.tm_mday = gps.day;
+        timeinfo.tm_hour = gps.hour;
+        timeinfo.tm_min = gps.minute;
+        timeinfo.tm_sec = gps.second;
+
+        time_t epoch = mktime(&timeinfo);
+        if (epoch >= 0) {
+            epochMsOut = ((int64_t)epoch * 1000LL) + ((int64_t)gps.centisecond * 10LL);
+            return true;
+        }
+    }
+
+    struct tm rtcTime = {};
+    if (getLocalTime(&rtcTime, 0)) {
+        time_t epoch = mktime(&rtcTime);
+        if (epoch >= 0) {
+            epochMsOut = ((int64_t)epoch * 1000LL) + (int64_t)(millis() % 1000UL);
+            return true;
+        }
+    }
+
+    if (lastLoggedEpochMs >= 0) {
+        epochMsOut = lastLoggedEpochMs + LOOP_INTERVAL_MS;
+        return true;
+    }
+
+    return false;
+}
+
+static void formatEpochMsIso8601(int64_t epochMs, char *out, size_t outLen) {
+    time_t epochSec = (time_t)(epochMs / 1000LL);
+    int milli = (int)(epochMs % 1000LL);
+    if (milli < 0) milli += 1000;
+
+    struct tm timeinfo = {};
+#ifdef _WIN32
+    gmtime_s(&timeinfo, &epochSec);
+#else
+    gmtime_r(&epochSec, &timeinfo);
+#endif
+
+    snprintf(out, outLen, "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+             timeinfo.tm_year + 1900,
+             timeinfo.tm_mon + 1,
+             timeinfo.tm_mday,
+             timeinfo.tm_hour,
+             timeinfo.tm_min,
+             timeinfo.tm_sec,
+             milli);
+}
 
 volatile bool sdBusy = false;
 
@@ -98,19 +158,26 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
         return false;
     }
 
-    // Format plaintext CSV
-    // CSV: timestamp, lat, lon, alt_m, speed_mph, heading_deg,
-    //      satellites, hdop, max_g, max_lat_g, rms_vib, avg_g, gps_valid,
-    //      avg_x, avg_y, avg_z
     char timestamp[32];
-    snprintf(timestamp, sizeof(timestamp), "%04d-%02d-%02dT%02d:%02d:%02d.%02dZ",
-             gps.year, gps.month, gps.day,
-             gps.hour, gps.minute, gps.second, gps.centisecond);
+    int64_t epochMs = 0;
+    if (buildRecordEpochMs(gps, epochMs)) {
+        if (lastLoggedEpochMs >= 0 && epochMs <= lastLoggedEpochMs) {
+            epochMs = lastLoggedEpochMs + LOOP_INTERVAL_MS;
+        }
+        lastLoggedEpochMs = epochMs;
+        formatEpochMsIso8601(epochMs, timestamp, sizeof(timestamp));
+    } else {
+        snprintf(timestamp, sizeof(timestamp), "%04d-%02d-%02dT%02d:%02d:%02d.%02d0Z",
+                 gps.year, gps.month, gps.day,
+                 gps.hour, gps.minute, gps.second, gps.centisecond);
+    }
+
+    uint32_t seq = nextRecordSequence++;
 
     char plaintext[256];
     int ptLen = snprintf(plaintext, sizeof(plaintext),
-                "%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.1f,%.3f,%.3f,%.4f,%.3f,%d,%.4f,%.4f,%.4f",
-                timestamp,
+                "%lu,%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.1f,%.3f,%.3f,%.4f,%.3f,%d,%.4f,%.4f,%.4f",
+                (unsigned long)seq, timestamp,
                 gps.latitude, gps.longitude,
                 gps.altitude_m, gps.speed_mph, gps.heading_deg,
                 gps.satellites, gps.hdop,
@@ -122,6 +189,11 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
                 accel.valid ? accel.avg_x : 0.0f,
                 accel.valid ? accel.avg_y : 0.0f,
                 accel.valid ? accel.avg_z : 0.0f);
+    if (ptLen < 0 || ptLen >= (int)sizeof(plaintext)) {
+        file.close();
+        sdBusy = false;
+        return false;
+    }
 
 #ifdef UNIT_TEST
     // Native test build: write raw CSV so existing tests remain valid
@@ -271,7 +343,9 @@ int getUnsyncedFiles(String *paths, int maxFiles) {
     while ((entry = dir.openNextFile()) && count < maxFiles) {
         String name = entry.name();
         if (name.endsWith(LOG_EXTENSION) && !name.endsWith(SYNCED_EXTENSION)) {
-            paths[count++] = String(LOG_DIR) + "/" + name;
+            // entry.name() returns full path on newer ESP32 SD lib (/logs/file.log)
+            // and just the filename on older versions (file.log)
+            paths[count++] = (name.length() > 0 && name.c_str()[0] == '/') ? name : String(LOG_DIR) + "/" + name;
         }
         entry.close();
     }
@@ -297,7 +371,7 @@ int getUnsyncedMetricsFiles(String *paths, int maxFiles) {
             // Check if there's a corresponding .synced marker
             // Metrics don't get renamed, so we track via a simple approach:
             // upload all .metrics files each boot (server upserts)
-            paths[count++] = String(LOG_DIR) + "/" + name;
+            paths[count++] = (name.length() > 0 && name.c_str()[0] == '/') ? name : String(LOG_DIR) + "/" + name;
         }
         entry.close();
     }

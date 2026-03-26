@@ -52,6 +52,10 @@ void setUp() {
     SD.reset();
     _mock_millis_val = 0;
     sdBusy = false;
+    lastLoggedEpochMs = -1;
+    nextRecordSequence = 1;
+    _mock_getLocalTime_result = false;
+    _mock_local_time = {};
 }
 
 void tearDown() {}
@@ -164,7 +168,7 @@ void test_get_unsynced_metrics_files() {
 
 // ── Tests: writeRecord ────────────────────────────────────────────────
 
-// The CSV line must contain exactly 15 commas (16 fields).
+// The CSV line must contain exactly 16 commas (17 fields).
 void test_write_record_column_count() {
     GPSRecord gps = {};
     gps.year = 2026; gps.month = 3; gps.day = 18;
@@ -177,8 +181,8 @@ void test_write_record_column_count() {
 
     writeRecord("/test.log", gps, accel);
 
-    // 16 fields → 15 commas.
-    TEST_ASSERT_EQUAL(15, countChar(File::captured(), ','));
+    // 17 fields → 16 commas.
+    TEST_ASSERT_EQUAL(16, countChar(File::captured(), ','));
 }
 
 // sdBusy must be false before writeRecord and cleared to false after.
@@ -191,6 +195,25 @@ void test_write_record_sdbusy_cleared() {
     writeRecord("/test.log", gps, accel);
 
     TEST_ASSERT_FALSE(sdBusy);
+}
+
+void test_write_record_assigns_monotonic_timestamp_to_repeated_fix() {
+    GPSRecord gps = {};
+    gps.year = 2026; gps.month = 3; gps.day = 26;
+    gps.hour = 14;   gps.minute = 5; gps.second = 27; gps.centisecond = 50;
+    gps.latitude = 51.0; gps.longitude = -0.1;
+    gps.satellites = 5; gps.hdop = 1.0f; gps.gps_valid = true;
+
+    AccelSummary accel = {};
+
+    writeRecord("/test.log", gps, accel);
+    const char* first = File::captured();
+    TEST_ASSERT_NOT_EQUAL(nullptr, strstr(first, "2026-03-26T14:05:27.500Z"));
+
+    File::reset();
+    writeRecord("/test.log", gps, accel);
+    const char* second = File::captured();
+    TEST_ASSERT_NOT_EQUAL(nullptr, strstr(second, "2026-03-26T14:05:27.600Z"));
 }
 
 // ── Tests: path formatting ────────────────────────────────────────────
@@ -230,6 +253,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_get_unsynced_metrics_files);
     RUN_TEST(test_write_record_column_count);
     RUN_TEST(test_write_record_sdbusy_cleared);
+    RUN_TEST(test_write_record_assigns_monotonic_timestamp_to_repeated_fix);
     RUN_TEST(test_log_path_format);
     RUN_TEST(test_log_path_zero_pads_month);
     RUN_TEST(test_metrics_path_format);

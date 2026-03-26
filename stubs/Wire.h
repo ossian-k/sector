@@ -7,6 +7,9 @@
 class TwoWire {
 public:
     void begin(int /*sda*/, int /*scl*/) {}
+    void beginTransmission(uint8_t /*addr*/) {}
+    void write(uint8_t /*val*/) {}
+    uint8_t endTransmission() { return 0; }
 };
 
 extern TwoWire Wire;

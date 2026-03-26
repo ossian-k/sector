@@ -28,7 +28,7 @@ static bool imuAvailable = false;
 static bool gpsAvailable = false;
 static int loopCounter = 0;
 static String currentLogPath;
-static AccelSummary lastAccelSummary = {0, 0, 0, 0, false};
+static AccelSummary lastAccelSummary = {};  // retained for display (updated every tick)
 
 // Current date tracking for day rollover
 static int currentYear = 0;
@@ -267,12 +267,20 @@ void setup() {
     }
 
     // ── Step 10: Wait for GPS fix ────────────────────────────────────
-    Serial.println("Waiting for GPS fix...");
-    if (displayAvailable) {
-        displayWaitingForFix(0);
-    }
+    if (gpsAvailable) {
+        bool gpsConfigured = configureGPS10Hz();
+        if (gpsConfigured) {
+            Serial.println("GPS configured for 10Hz");
+        } else {
+            Serial.println("WARNING: GPS 10Hz configuration failed, continuing with receiver defaults");
+        }
 
-    gpsFixAcquired = waitForFix(GPS_FIX_TIMEOUT_MS, satUpdateCallback, powerLossAbortCheck);
+        Serial.println("Waiting for GPS fix...");
+        if (displayAvailable) {
+            displayWaitingForFix(0);
+        }
+        gpsFixAcquired = waitForFix(GPS_FIX_TIMEOUT_MS, satUpdateCallback, powerLossAbortCheck);
+    }
 
     if (gpsFixAcquired) {
         Serial.println("GPS fix acquired");
@@ -288,8 +296,10 @@ void setup() {
             currentDay = initialRecord.day;
         }
     } else {
-        Serial.println("GPS fix timeout — logging with gps_valid=0");
-        ledFlashPattern(4);  // 4 flashes = fix timeout
+        if (gpsAvailable) {
+            Serial.println("GPS fix timeout — logging with gps_valid=0");
+            ledFlashPattern(4);  // 4 flashes = fix timeout
+        }
 
         // Use RTC time if available, otherwise fallback
         struct tm timeinfo;
@@ -310,9 +320,6 @@ void setup() {
     }
 
     // ── Step 12: Configure GPS 10Hz ──────────────────────────────────
-    configureGPS10Hz();
-    Serial.println("GPS configured for 10Hz");
-
     // ── Step 13: Begin logging ───────────────────────────────────────
     initMetrics();
     if (sdAvailable) {
@@ -357,8 +364,8 @@ void loop() {
         Serial.println("GPS fix acquired (post-timeout)");
     }
 
-    // Update date tracking from GPS
-    if (gpsRecord.gps_valid && gpsRecord.year > 2000) {
+    // Update date tracking from fresh GPS samples only
+    if (gpsRecord.fresh_update && gpsRecord.gps_valid && gpsRecord.year > 2000) {
         // ── Day rollover check ───────────────────────────────────────
         if (isNewDay(gpsRecord)) {
             Serial.println("Day rollover detected");
@@ -378,25 +385,27 @@ void loop() {
     // ── Read BMI160 FIFO ─────────────────────────────────────────────
     if (imuAvailable) readAccelFIFO();  // ~5 samples accumulated
 
+    // ── Accel summary: computed every tick so each GPS record gets its own window ──
+    lastAccelSummary = computeAccelSummary();
+    resetAccelBuffer();
+
+    loopCounter++;
+    bool perSecondTick = (loopCounter >= DISPLAY_UPDATE_INTERVAL);
+
     // ── Update metrics ───────────────────────────────────────────────
-    updateMetrics(gpsRecord, lastAccelSummary);
+    if (gpsRecord.fresh_update) {
+        updateMetrics(gpsRecord, lastAccelSummary);
+    }
 
     // ── Write record to SD card ──────────────────────────────────────
-    if (sdAvailable) {
+    if (sdAvailable && gpsRecord.fresh_update) {
         writeRecord(currentLogPath, gpsRecord, lastAccelSummary);
     }
 
-    // ── Per-second processing (every 10th iteration) ─────────────────
-    loopCounter++;
-    if (loopCounter >= DISPLAY_UPDATE_INTERVAL) {
-        // Compute accel summary from ~50 accumulated samples
-        lastAccelSummary = computeAccelSummary();
-        resetAccelBuffer();
-
-        // Update speed bands (1-second resolution)
+    // ── Per-second display and speed updates ─────────────────────────
+    if (perSecondTick) {
         updateSpeedBands(gpsRecord.speed_mph);
 
-        // Update OLED display
         if (displayAvailable) {
             if (gpsFixAcquired || gpsRecord.gps_valid) {
                 const TripMetrics &m = getCurrentMetrics();

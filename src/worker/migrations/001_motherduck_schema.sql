@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE TABLE IF NOT EXISTS gps_logs (
   id              INTEGER PRIMARY KEY,
   device_id       VARCHAR,
+  seq             BIGINT NOT NULL,
   timestamp       TIMESTAMP,
   latitude        DOUBLE,            -- coordinate precision requires DOUBLE
   longitude       DOUBLE,
@@ -43,11 +44,14 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   longitudinal_g  FLOAT,             -- GPS-heading-rotated longitudinal G
   lateral_g       FLOAT,             -- GPS-heading-rotated lateral G
   braking_g       FLOAT,             -- magnitude of longitudinal_g when negative, else 0
-  UNIQUE (device_id, timestamp)
+  UNIQUE (device_id, seq)
 );
 
 CREATE INDEX IF NOT EXISTS idx_gps_device_time
   ON gps_logs (device_id, timestamp);
+
+CREATE INDEX IF NOT EXISTS idx_gps_device_seq
+  ON gps_logs (device_id, seq);
 
 CREATE INDEX IF NOT EXISTS idx_gps_valid
   ON gps_logs (device_id, gps_valid, timestamp);

@@ -10,29 +10,51 @@ static AccelSample sampleBuffer[ACCEL_SAMPLES_PER_SEC + 20];  // Generous buffer
 static int sampleCount = 0;
 static AccelSample latestSample = {0, 0, 0};
 
-// BMI160 accelerometer scale factor for +/-4G range
-// Raw value is 16-bit signed. At +/-4G: 1G = 8192 LSB
-static const float ACCEL_SCALE = 4.0f / 32768.0f;
+// BMI160 accelerometer scale factor — derived from ACCEL_FULL_SCALE_G in config.h
+// Raw value is 16-bit signed, full-scale = 32768 LSB
+static const float ACCEL_SCALE = (float)ACCEL_FULL_SCALE_G / 32768.0f;
 
 bool initAccel() {
     if (bmi160.I2cInit(BMI160_I2C_ADDR) != BMI160_OK) {
         return false;
     }
-    return true;
+    // The library hardcodes BMI160_ACCEL_RANGE_2G in setSensConf — override it
+    // to match ACCEL_FULL_SCALE_G from config.h.
+#if   ACCEL_FULL_SCALE_G == 2
+    const uint8_t kRangeReg = BMI160_ACCEL_RANGE_2G;
+#elif ACCEL_FULL_SCALE_G == 4
+    const uint8_t kRangeReg = BMI160_ACCEL_RANGE_4G;
+#elif ACCEL_FULL_SCALE_G == 8
+    const uint8_t kRangeReg = BMI160_ACCEL_RANGE_8G;
+#elif ACCEL_FULL_SCALE_G == 16
+    const uint8_t kRangeReg = BMI160_ACCEL_RANGE_16G;
+#else
+#error "ACCEL_FULL_SCALE_G must be 2, 4, 8, or 16"
+#endif
+    Wire.beginTransmission(BMI160_I2C_ADDR);
+    Wire.write(BMI160_ACCEL_RANGE_ADDR);
+    Wire.write(kRangeReg);
+    return Wire.endTransmission() == 0;
 }
 
 void readAccelFIFO() {
-    int16_t accelData[6];  // ax, ay, az, gx, gy, gz
+    int16_t accelData[6];  // gx, gy, gz, ax, ay, az
     // Read multiple samples from the BMI160
     // The DFRobot library reads one sample at a time via getAccelGyroData
     for (int i = 0; i < ACCEL_SAMPLES_PER_READ; i++) {
         int result = bmi160.getAccelGyroData(accelData);
         if (result == 0) {
             AccelSample sample;
-            // accelData[0..2] = accel x, y, z  (indices 3..5 = gyro)
-            sample.x = accelData[0] * ACCEL_SCALE;
-            sample.y = accelData[1] * ACCEL_SCALE;
-            sample.z = accelData[2] * ACCEL_SCALE;
+            // accelData[0..2] = gyro x, y, z  (indices 3..5 = accel)
+            float raw[3] = {
+                accelData[3] * ACCEL_SCALE,
+                accelData[4] * ACCEL_SCALE,
+                accelData[5] * ACCEL_SCALE
+            };
+            sample.x  = raw[ACCEL_FORWARD_AXIS]  * ACCEL_FORWARD_SIGN;
+            sample.y  = raw[ACCEL_LATERAL_AXIS]  * ACCEL_LATERAL_SIGN;
+            sample.z  = raw[ACCEL_VERTICAL_AXIS] * ACCEL_VERTICAL_SIGN;
+            sample.ts = (uint32_t)millis();
 
             latestSample = sample;
 
@@ -44,7 +66,7 @@ void readAccelFIFO() {
 }
 
 AccelSummary computeAccelSummary() {
-    AccelSummary summary = {0, 0, 0, 0, 0, 0, 0, false};
+    AccelSummary summary = {};
 
     if (sampleCount == 0) {
         return summary;
@@ -81,8 +103,11 @@ AccelSummary computeAccelSummary() {
         sumZ += gz;
 
         if (hasPrevG) {
-            float jerk = fabsf(totalG - prevTotalG) / (1.0f / ACCEL_SAMPLE_RATE_HZ);
-            if (jerk > maxJerk) maxJerk = jerk;
+            uint32_t dtMs = sampleBuffer[i].ts - sampleBuffer[i - 1].ts;
+            if (dtMs > 0) {
+                float jerk = fabsf(totalG - prevTotalG) / (dtMs / 1000.0f);
+                if (jerk > maxJerk) maxJerk = jerk;
+            }
         }
         prevTotalG = totalG;
         hasPrevG = true;

@@ -64,25 +64,23 @@ function checkAuth(request, env) {
 // ---------------------------------------------------------------------------
 // decomposeG
 //
-// Rotates device-frame IMU axes into vehicle-frame using GPS heading.
-// Returns null for all three values when GPS is invalid or speed is too low
-// to have a reliable heading (≤ 5 mph).
+// avg_x and avg_y arrive already in vehicle frame: the firmware's
+// ACCEL_FORWARD_AXIS / ACCEL_LATERAL_AXIS remapping in readAccelFIFO()
+// converts raw device axes into the vehicle's forward/lateral axes before
+// the AccelSummary is computed. No GPS-heading rotation is needed here.
 //
-// Copied verbatim from the original draft — do not modify.
+// Returns null for all three values when GPS is invalid (no reliable fix).
 // ---------------------------------------------------------------------------
-function decomposeG(avgX, avgY, headingDeg, speedMph, gpsValid) {
-  if (!gpsValid || speedMph <= 5) {
+function decomposeG(avgX, avgY, gpsValid) {
+  if (!gpsValid) {
     return { longitudinal_g: null, lateral_g: null, braking_g: null };
   }
 
-  const headingRad = (headingDeg * Math.PI) / 180;
-  const longitudinal = avgX * Math.cos(headingRad) + avgY * Math.sin(headingRad);
-  const lateral = avgX * Math.sin(headingRad) - avgY * Math.cos(headingRad);
-  const braking = longitudinal < 0 ? Math.abs(longitudinal) : 0;
+  const braking = avgX < 0 ? Math.abs(avgX) : 0;
 
   return {
-    longitudinal_g: Math.round(longitudinal * 1000) / 1000,
-    lateral_g: Math.round(lateral * 1000) / 1000,
+    longitudinal_g: Math.round(avgX * 1000) / 1000,
+    lateral_g: Math.round(avgY * 1000) / 1000,
     braking_g: Math.round(braking * 1000) / 1000,
   };
 }
@@ -111,14 +109,14 @@ async function upsertDevice(db, deviceId, mac) {
 // ---------------------------------------------------------------------------
 // POST /sync
 //
-// Body: newline-delimited CSV, exactly 16 fields per line:
-//   timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
+// Body: newline-delimited CSV, exactly 17 fields per line:
+//   seq, timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
 //   satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
 //   gps_valid, avg_x, avg_y, avg_z
 //
 // Query params: device_id (required), mac (optional — eFuse MAC address)
 //
-// INSERT OR IGNORE silently skips duplicate (device_id, timestamp) pairs —
+// INSERT OR IGNORE silently skips duplicate (device_id, seq) pairs —
 // safe to retry the same batch on network error without producing duplicates.
 //
 // Batched in groups of 500 to stay within D1's per-call execution limits.
@@ -148,12 +146,13 @@ async function handleSync(request, db) {
     if (!trimmed) continue;
 
     const parts = trimmed.split(",").map((s) => s.trim());
-    if (parts.length !== 16) {
+    if (parts.length !== 17) {
       skipped++;
       continue;
     }
 
     const [
+      seq,
       timestamp,
       latitude,
       longitude,
@@ -172,7 +171,8 @@ async function handleSync(request, db) {
       avg_z_raw,
     ] = parts;
 
-    if (!timestamp || isNaN(parseFloat(latitude)) || isNaN(parseFloat(longitude))) {
+    if (isNaN(parseInt(seq, 10)) || !timestamp ||
+        isNaN(parseFloat(latitude)) || isNaN(parseFloat(longitude))) {
       skipped++;
       continue;
     }
@@ -184,10 +184,11 @@ async function handleSync(request, db) {
     const speedMph = parseFloat(speed);
     const headingDeg = parseFloat(heading);
 
-    const decomposed = decomposeG(avg_x, avg_y, headingDeg, speedMph, gps_valid === 1);
+    const decomposed = decomposeG(avg_x, avg_y, gps_valid === 1);
 
     records.push({
       device_id: deviceId,
+      seq: parseInt(seq, 10),
       timestamp,
       latitude: parseFloat(latitude),
       longitude: parseFloat(longitude),
@@ -217,10 +218,10 @@ async function handleSync(request, db) {
 
   const stmt = db.prepare(
     `INSERT OR IGNORE INTO gps_logs
-       (device_id, timestamp, latitude, longitude, altitude, speed, heading,
+       (device_id, seq, timestamp, latitude, longitude, altitude, speed, heading,
         satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
         gps_valid, avg_x, avg_y, avg_z, longitudinal_g, lateral_g, braking_g)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
   );
 
   // D1 db.batch() is limited to 500 statements per call — chunk accordingly.
@@ -233,7 +234,7 @@ async function handleSync(request, db) {
       const results = await db.batch(
         chunk.map((r) =>
           stmt.bind(
-            r.device_id, r.timestamp, r.latitude, r.longitude, r.altitude,
+            r.device_id, r.seq, r.timestamp, r.latitude, r.longitude, r.altitude,
             r.speed, r.heading, r.satellites, r.hdop, r.max_g_force, r.max_lateral_g,
             r.rms_vibration, r.avg_g_force, r.gps_valid, r.avg_x, r.avg_y, r.avg_z,
             r.longitudinal_g, r.lateral_g, r.braking_g

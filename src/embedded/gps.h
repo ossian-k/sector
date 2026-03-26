@@ -18,14 +18,16 @@ struct GPSRecord {
     int year;
     uint8_t month, day, hour, minute, second;
     uint8_t centisecond;
+    bool fresh_update;      // true when this read observed a newly parsed GPS update
 };
 
 // Initialise GPS on UART0 at 9600 baud
 // Returns false if no data received within a brief check
 bool initGPS();
 
-// Send UBX-CFG-RATE to set 10Hz navigation rate
-void configureGPS10Hz();
+// Configure baud rate, message set, and navigation rate for 10Hz operation.
+// Returns true when all required UBX commands are ACKed by the receiver.
+bool configureGPS10Hz();
 
 // Read available NMEA data from GPS, update internal TinyGPSPlus state
 // Populates record with latest data

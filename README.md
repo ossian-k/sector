@@ -161,7 +161,7 @@ Paste the deployed Worker URL into `config.h` as above.
 
 | Method | Path | Params | Body | Auth header |
 |--------|------|--------|------|-------------|
-| POST | `/sync` | `device_id` | Newline-delimited CSV, 16 fields per line | `X-API-Key` |
+| POST | `/sync` | `device_id` | Newline-delimited CSV, 17 fields per line | `X-API-Key` |
 | POST | `/metrics` | `device_id`, `date` (YYYY-MM-DD) | Single CSV line, 17 fields | `X-API-Key` |
 | POST | `/query` | — | SQL string (`text/plain`) | `X-Query-Password` |
 
@@ -175,10 +175,10 @@ The scheduled handler runs every 5 minutes, reading rows from D1 where `id > las
 
 ## Log Format
 
-Each line in a `.log` file is a CSV record (16 fields):
+Each line in a `.log` file is a CSV record (17 fields):
 
 ```
-timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
+seq, timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
 satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
 gps_valid, avg_x, avg_y, avg_z
 ```

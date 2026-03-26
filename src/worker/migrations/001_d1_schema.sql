@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS devices (
 CREATE TABLE IF NOT EXISTS gps_logs (
   id              INTEGER PRIMARY KEY,
   device_id       TEXT,               -- references devices(device_id)
+  seq             INTEGER NOT NULL,   -- per-device monotonic record sequence
   timestamp       TEXT,               -- ISO8601
   latitude        REAL,
   longitude       REAL,
@@ -42,11 +43,14 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   longitudinal_g  REAL,               -- GPS-heading-rotated longitudinal G (null if speed ≤ 5 or gps_valid = 0)
   lateral_g       REAL,               -- GPS-heading-rotated lateral G
   braking_g       REAL,               -- magnitude of longitudinal_g when negative, else 0
-  UNIQUE (device_id, timestamp)
+  UNIQUE (device_id, seq)
 );
 
 CREATE INDEX IF NOT EXISTS idx_gps_device_time
   ON gps_logs (device_id, timestamp);
+
+CREATE INDEX IF NOT EXISTS idx_gps_device_seq
+  ON gps_logs (device_id, seq);
 
 CREATE INDEX IF NOT EXISTS idx_gps_valid
   ON gps_logs (device_id, gps_valid, timestamp);

@@ -27,9 +27,10 @@ static float _mock_course_deg         = 0.0f;
 static bool _mock_satellites_valid    = false;
 static int  _mock_satellites_value    = 0;
 
-// HDOP
-static bool  _mock_hdop_valid         = false;
-static float _mock_hdop_value         = 0.0f;
+// HDOP — value() returns int32_t scaled ×100, matching real TinyGPSDecimal::value()
+// e.g. HDOP 1.2 → set _mock_hdop_value = 120
+static bool    _mock_hdop_valid       = false;
+static int32_t _mock_hdop_value       = 0;
 
 // Date
 static bool    _mock_date_valid       = false;
@@ -58,7 +59,7 @@ inline void stub_reset() {
     _mock_satellites_valid  = false;
     _mock_satellites_value  = 0;
     _mock_hdop_valid        = false;
-    _mock_hdop_value        = 0.0f;
+    _mock_hdop_value        = 0;
     _mock_date_valid        = false;
     _mock_date_year         = 0;
     _mock_date_month        = 0;
@@ -102,8 +103,8 @@ public:
     } satellites;
 
     struct HdopType {
-        bool  isValid() const { return _mock_hdop_valid; }
-        float value()   const { return _mock_hdop_value; }
+        bool    isValid() const { return _mock_hdop_valid; }
+        int32_t value()   const { return _mock_hdop_value; }
     } hdop;
 
     struct DateType {

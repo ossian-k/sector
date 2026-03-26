@@ -28,7 +28,8 @@
 #define POWER_LOSS_THRESHOLD    ((int)((POWER_LOSS_VOLTAGE * POWER_DIVIDER_RATIO / POWER_ADC_VREF) * POWER_ADC_MAX))
 
 // ── GPS Configuration ────────────────────────────────────────────────
-#define GPS_BAUD            9600    // NEO-M8N default baud rate
+#define GPS_BAUD            9600    // NEO-M8N power-on default baud rate (used for initial contact)
+#define GPS_BAUD_HIGH       115200  // Operating baud rate after configuration (required for 10Hz)
 #define GPS_NAV_RATE_HZ     10      // Navigation update rate
 #define GPS_FIX_TIMEOUT_MS  300000  // 5 minute GPS fix timeout
 #define MIN_SATELLITES      4       // Minimum satellites for valid fix
@@ -38,6 +39,17 @@
 #define BMI160_I2C_ADDR     0x68
 #define ACCEL_SAMPLE_RATE_HZ 50     // BMI160 internal ODR
 #define ACCEL_FULL_SCALE_G  4       // +/-4G range
+
+// IMU axis remapping — permutation + sign flip
+// ACCEL_*_AXIS: which raw device axis (0=X, 1=Y, 2=Z) maps to each vehicle axis
+// ACCEL_*_SIGN: 1 or -1 to correct for reversed mounting
+// Default values assume device X=forward, Y=lateral(right), Z=up — adjust after physical test.
+#define ACCEL_FORWARD_AXIS   0
+#define ACCEL_FORWARD_SIGN   1
+#define ACCEL_LATERAL_AXIS   1
+#define ACCEL_LATERAL_SIGN  -1
+#define ACCEL_VERTICAL_AXIS  2
+#define ACCEL_VERTICAL_SIGN  1
 #define ACCEL_SAMPLES_PER_READ 5    // ~5 samples per 100ms FIFO read
 #define ACCEL_SAMPLES_PER_SEC 50    // ~50 samples per second (10 reads)
 

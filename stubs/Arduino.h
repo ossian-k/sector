@@ -46,7 +46,7 @@ public:
 // The definition lives in each test TU (test_metrics.cpp, test_sync.cpp, etc.)
 extern unsigned long _mock_millis_val;
 inline unsigned long millis() { return _mock_millis_val; }
-inline void delay(unsigned long) {}
+inline void delay(unsigned long ms) { _mock_millis_val += ms; }
 inline void yield() {}
 
 #ifndef PI
@@ -81,15 +81,18 @@ inline bool getLocalTime(struct tm* info, uint32_t /*ms*/ = 5000) {
 static uint8_t _mock_serial_rx_buf[256] = {};
 static int     _mock_serial_rx_len      = 0;
 static int     _mock_serial_rx_pos      = 0;
-static uint8_t _mock_serial_tx_buf[256] = {};
-static int     _mock_serial_tx_len      = 0;
+static uint8_t        _mock_serial_tx_buf[256] = {};
+static int            _mock_serial_tx_len      = 0;
+static unsigned long  _mock_serial_last_baud   = 0;
 
 class HardwareSerial {
 public:
     explicit HardwareSerial(int /*uart_num*/) {}
 
-    void begin(unsigned long /*baud*/, uint32_t /*config*/ = 0,
-               int /*rx_pin*/ = -1, int /*tx_pin*/ = -1) {}
+    void begin(unsigned long baud, uint32_t /*config*/ = 0,
+               int /*rx_pin*/ = -1, int /*tx_pin*/ = -1) {
+        _mock_serial_last_baud = baud;
+    }
 
     int available() const {
         return _mock_serial_rx_len - _mock_serial_rx_pos;

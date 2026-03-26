@@ -3,9 +3,10 @@
 #include <Arduino.h>
 
 struct AccelSample {
-    float x;  // longitudinal G (forward/backward)
-    float y;  // lateral G (left/right)
-    float z;  // vertical G (up/down)
+    float x;       // longitudinal G (forward/backward)
+    float y;       // lateral G (left/right)
+    float z;       // vertical G (up/down)
+    uint32_t ts;   // capture time (millis())
 };
 
 struct AccelSummary {
@@ -20,7 +21,7 @@ struct AccelSummary {
     float peak_jerk;        // Peak rate of change of G magnitude between consecutive samples, G/s
 };
 
-// Initialise BMI160 over I2C, configure +/-4G range, enable FIFO at 50Hz
+// Initialise BMI160 over I2C, configure +/-2G range, poll at 50Hz
 // Returns false on failure
 bool initAccel();
 

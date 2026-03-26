@@ -124,7 +124,7 @@ void setUp() {
     _p.end();
 
     // Initialise (or reset) the state machine for this test.
-    initBackgroundSync("device1", "TestSSID", "TestPass");
+    initBackgroundSync("device1", "AA:BB:CC:DD:EE:FF", "TestSSID", "TestPass");
 }
 
 void tearDown() {}
@@ -349,7 +349,7 @@ void test_init_resets_offset_on_date_mismatch() {
     _mock_local_time.tm_mon         = 3 - 1;   // March
     _mock_local_time.tm_mday        = 18;
 
-    initBackgroundSync("device1", "TestSSID", "TestPass");
+    initBackgroundSync("device1", "AA:BB:CC:DD:EE:FF", "TestSSID", "TestPass");
 
     TEST_ASSERT_EQUAL_UINT32(0,          _prefs_get_uint(NVS_KEY_SYNC_OFFSET));
     TEST_ASSERT_TRUE(String("2026-03-18") == _prefs_get_str(NVS_KEY_SYNC_DATE));
