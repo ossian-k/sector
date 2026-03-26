@@ -61,10 +61,11 @@ static int postCsv(const String &url, const String &body, uint32_t timeoutMs, ui
 
         HTTPClient http;
         http.begin(client, url);
+        http.useHTTP10(true);
         addSyncHeaders(http);
         http.setTimeout((int)timeoutMs);
 
-        lastCode = http.POST(body);
+        lastCode = http.POST(reinterpret_cast<uint8_t *>(const_cast<char *>(body.c_str())), body.length());
         if (responseBody != nullptr) {
             *responseBody = http.getString();
         }
@@ -75,8 +76,8 @@ static int postCsv(const String &url, const String &body, uint32_t timeoutMs, ui
         }
 
         if (lastCode < 0) {
-            Serial.printf("[sync] HTTP transport error %d (%s), attempt %u/%u\n",
-                          lastCode, httpErrorToString(lastCode), attempt, maxAttempts);
+            Serial.printf("[sync] HTTP transport error %d (%s), body=%u bytes, attempt %u/%u\n",
+                          lastCode, httpErrorToString(lastCode), (unsigned)body.length(), attempt, maxAttempts);
             if (attempt < maxAttempts) {
                 delay(1000 * attempt);
                 continue;
@@ -119,7 +120,11 @@ static bool uploadLogFile(const String &filePath, const String &deviceId, const 
             String responseBody;
             int httpCode = postCsv(url, batch, 30000, 3, &responseBody);
 
-            if (httpCode != 200) {
+            if (httpCode == 200) {
+                if (responseBody.length() > 0) {
+                    Serial.printf("[sync] Batch OK: %s\n", responseBody.c_str());
+                }
+            } else {
                 if (httpCode > 0) {
                     Serial.printf("[sync] HTTP %d on batch upload\n", httpCode);
                     if (responseBody.length() > 0) {
@@ -143,7 +148,11 @@ static bool uploadLogFile(const String &filePath, const String &deviceId, const 
         String responseBody;
         int httpCode = postCsv(url, batch, 30000, 3, &responseBody);
 
-        if (httpCode != 200) {
+        if (httpCode == 200) {
+            if (responseBody.length() > 0) {
+                Serial.printf("[sync] Final batch OK: %s\n", responseBody.c_str());
+            }
+        } else {
             if (httpCode > 0) {
                 Serial.printf("[sync] HTTP %d on final batch upload\n", httpCode);
                 if (responseBody.length() > 0) {
