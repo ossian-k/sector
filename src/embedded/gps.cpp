@@ -465,12 +465,6 @@ bool initGPS() {
 bool configureGPS10Hz() {
     settleAndFlushGPS(200);
 
-    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x00, 0), "CFG-MSG disable GGA")) return false;
-    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x04, 0), "CFG-MSG disable RMC")) return false;
-    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x05, 0), "CFG-MSG disable VTG")) return false;
-    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x01, 0), "CFG-MSG disable GLL")) return false;
-    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x02, 0), "CFG-MSG disable GSA")) return false;
-    if (!logConfigStepResult(sendCfgMsgRate(0xF0, 0x03, 0), "CFG-MSG disable GSV")) return false;
     if (!logConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 1), "CFG-MSG enable NAV-DOP")) return false;
     if (!logConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_PVT, 1), "CFG-MSG enable NAV-PVT")) return false;
     if (!logConfigStepResult(sendUbxCommandAndWaitForAck(UBX_CFG_RATE_10HZ, sizeof(UBX_CFG_RATE_10HZ)),

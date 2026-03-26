@@ -51,12 +51,6 @@ static void appendAck(uint8_t cls, uint8_t id, bool ack = true) {
 }
 
 static void queueConfigureAcks() {
-    appendAck(0x06, 0x01);  // disable GGA
-    appendAck(0x06, 0x01);  // disable RMC
-    appendAck(0x06, 0x01);  // disable VTG
-    appendAck(0x06, 0x01);  // disable GLL
-    appendAck(0x06, 0x01);  // disable GSA
-    appendAck(0x06, 0x01);  // disable GSV
     appendAck(0x06, 0x01);  // enable NAV-DOP
     appendAck(0x06, 0x01);  // enable NAV-PVT
     appendAck(0x06, 0x08);  // CFG-RATE
@@ -241,7 +235,7 @@ void test_configure_gps_10hz_ubx_bytes() {
     queueConfigureAcks();
     TEST_ASSERT_TRUE(configureGPS10Hz());
 
-    uint8_t expected[130] = {};
+    uint8_t expected[64] = {};
     int pos = 0;
 
     auto appendExpectedCfgMsg = [&](uint8_t cls, uint8_t id, uint8_t rate) {
@@ -251,12 +245,6 @@ void test_configure_gps_10hz_ubx_bytes() {
         pos += (int)sizeof(cfgMsg);
     };
 
-    appendExpectedCfgMsg(0xF0, 0x00, 0);
-    appendExpectedCfgMsg(0xF0, 0x04, 0);
-    appendExpectedCfgMsg(0xF0, 0x05, 0);
-    appendExpectedCfgMsg(0xF0, 0x01, 0);
-    appendExpectedCfgMsg(0xF0, 0x02, 0);
-    appendExpectedCfgMsg(0xF0, 0x03, 0);
     appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 1);
     appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_PVT, 1);
     memcpy(expected + pos, UBX_CFG_RATE_10HZ, sizeof(UBX_CFG_RATE_10HZ));

@@ -146,8 +146,36 @@ async function handleSync(request, db) {
   }
 
   const lines = body.trim().split("\n");
+  console.log("/sync ingest start", {
+    deviceId,
+    mac,
+    lineCount: lines.length,
+    bodyBytes: body.length,
+  });
   const records = [];
   let skipped = 0;
+  let firstInvalid = null;
+
+  const rejectLine = (reason, line, extra = {}) => {
+    skipped++;
+    if (!firstInvalid) {
+      firstInvalid = {
+        reason,
+        sample: line.slice(0, 200),
+        ...extra,
+      };
+    }
+  };
+
+  const parseFiniteFloat = (raw) => {
+    const value = parseFloat(raw);
+    return Number.isFinite(value) ? value : null;
+  };
+
+  const parseFiniteInt = (raw) => {
+    const value = parseInt(raw, 10);
+    return Number.isFinite(value) ? value : null;
+  };
 
   for (const line of lines) {
     const trimmed = line.trim();
@@ -155,7 +183,7 @@ async function handleSync(request, db) {
 
     const parts = trimmed.split(",").map((s) => s.trim());
     if (parts.length !== 17) {
-      skipped++;
+      rejectLine("wrong_field_count", trimmed, { fieldCount: parts.length });
       continue;
     }
 
@@ -179,20 +207,48 @@ async function handleSync(request, db) {
       avg_z_raw,
     ] = parts;
 
-    if (isNaN(parseInt(seq, 10)) || !timestamp ||
-        isNaN(parseFloat(latitude)) || isNaN(parseFloat(longitude))) {
-      skipped++;
+    const seqNum = parseFiniteInt(seq);
+    const latitudeNum = parseFiniteFloat(latitude);
+    const longitudeNum = parseFiniteFloat(longitude);
+    const altitudeNum = parseFiniteFloat(altitude);
+    const speedMph = parseFiniteFloat(speed);
+    const headingDeg = parseFiniteFloat(heading);
+    const satellitesNum = parseFiniteInt(satellites);
+    const hdopNum = parseFiniteFloat(hdop);
+    const maxGForceNum = parseFiniteFloat(max_g_force);
+    const maxLateralGNum = parseFiniteFloat(max_lateral_g);
+    const rmsVibrationNum = parseFiniteFloat(rms_vibration);
+    const avgGForceNum = parseFiniteFloat(avg_g_force);
+    const avgX = parseFiniteFloat(avg_x_raw);
+    const avgY = parseFiniteFloat(avg_y_raw);
+    const avgZ = parseFiniteFloat(avg_z_raw);
+
+    if (seqNum === null) {
+      rejectLine("invalid_seq", trimmed);
+      continue;
+    }
+    if (!timestamp) {
+      rejectLine("missing_timestamp", trimmed);
+      continue;
+    }
+    if (latitudeNum === null) {
+      rejectLine("invalid_latitude", trimmed, { latitude });
+      continue;
+    }
+    if (longitudeNum === null) {
+      rejectLine("invalid_longitude", trimmed, { longitude });
+      continue;
+    }
+    if (altitudeNum === null || speedMph === null || headingDeg === null ||
+        satellitesNum === null || hdopNum === null || maxGForceNum === null ||
+        maxLateralGNum === null || rmsVibrationNum === null || avgGForceNum === null ||
+        avgX === null || avgY === null || avgZ === null) {
+      rejectLine("invalid_numeric_field", trimmed);
       continue;
     }
 
     const gps_valid = gps_valid_raw === "1" || gps_valid_raw === "true" ? 1 : 0;
-    const avg_x = parseFloat(avg_x_raw);
-    const avg_y = parseFloat(avg_y_raw);
-    const avg_z = parseFloat(avg_z_raw);
-    const speedMph = parseFloat(speed);
-    const headingDeg = parseFloat(heading);
-
-    const decomposed = decomposeG(avg_x, avg_y, gps_valid === 1);
+    const decomposed = decomposeG(avgX, avgY, gps_valid === 1);
 
     const normalizedLine = parts.join(",");
     const record_hash = await hashRecord(deviceId, normalizedLine);
@@ -200,30 +256,37 @@ async function handleSync(request, db) {
     records.push({
       device_id: deviceId,
       record_hash,
-      seq: parseInt(seq, 10),
+      seq: seqNum,
       timestamp,
-      latitude: parseFloat(latitude),
-      longitude: parseFloat(longitude),
-      altitude: parseFloat(altitude),
+      latitude: latitudeNum,
+      longitude: longitudeNum,
+      altitude: altitudeNum,
       speed: speedMph,
       heading: headingDeg,
-      satellites: parseInt(satellites, 10),
-      hdop: parseFloat(hdop),
-      max_g_force: parseFloat(max_g_force),
-      max_lateral_g: parseFloat(max_lateral_g),
-      rms_vibration: parseFloat(rms_vibration),
-      avg_g_force: parseFloat(avg_g_force),
+      satellites: satellitesNum,
+      hdop: hdopNum,
+      max_g_force: maxGForceNum,
+      max_lateral_g: maxLateralGNum,
+      rms_vibration: rmsVibrationNum,
+      avg_g_force: avgGForceNum,
       gps_valid,
-      avg_x,
-      avg_y,
-      avg_z,
+      avg_x: avgX,
+      avg_y: avgY,
+      avg_z: avgZ,
       ...decomposed,
     });
   }
 
   if (records.length === 0) {
+    console.warn("/sync rejected batch", {
+      deviceId,
+      mac,
+      lineCount: lines.length,
+      skipped,
+      firstInvalid,
+    });
     return new Response(
-      JSON.stringify({ error: "No valid records parsed", skipped }),
+      JSON.stringify({ error: "No valid records parsed", skipped, firstInvalid }),
       { status: 400, headers: { "Content-Type": "application/json" } }
     );
   }
@@ -264,6 +327,15 @@ async function handleSync(request, db) {
       { status: 500, headers: { "Content-Type": "application/json" } }
     );
   }
+
+  console.log("/sync ingest complete", {
+    deviceId,
+    mac,
+    lineCount: lines.length,
+    parsed: records.length,
+    inserted,
+    skipped,
+  });
 
   return new Response(
     JSON.stringify({ inserted, skipped }),

@@ -100,6 +100,9 @@ void setUp() {
     _mock_http_code           = 200;
     _mock_http_last_body      = String();
     _mock_http_last_url       = String();
+    _mock_http_header_name    = String();
+    _mock_http_header_value   = String();
+    _mock_http_response_body  = String();
 
     // Reset Preferences mock
     _prefs_clear();

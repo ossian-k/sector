@@ -82,6 +82,7 @@
 // ── Sync endpoint (update with your Cloudflare Worker URL) ──────────
 #define SYNC_ENDPOINT       "https://sector.example.workers.dev/sync"
 #define METRICS_ENDPOINT    "https://sector.example.workers.dev/metrics"
+#define SYNC_API_KEY        ""      // Optional Cloudflare Worker API key
 
 // ── NVS Namespace ───────────────────────────────────────────────────
 #define NVS_NAMESPACE       "sector"

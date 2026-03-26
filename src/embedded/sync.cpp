@@ -2,6 +2,7 @@
 #include "config.h"
 #include "storage.h"
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <SD.h>
 #include <Preferences.h>
@@ -24,6 +25,68 @@ bool connectWiFi(const String &ssid, const String &password) {
 void disconnectWiFi() {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
+}
+
+static const char *httpErrorToString(int httpCode) {
+    switch (httpCode) {
+        case -1: return "connection refused";
+        case -2: return "send header failed";
+        case -3: return "send payload failed";
+        case -4: return "not connected";
+        case -5: return "connection lost";
+        case -6: return "no stream";
+        case -7: return "no HTTP server";
+        case -8: return "too little RAM";
+        case -9: return "encoding";
+        case -10: return "stream write";
+        case -11: return "read timeout";
+        default: return "unknown transport error";
+    }
+}
+
+static void addSyncHeaders(HTTPClient &http) {
+    http.addHeader("Content-Type", "text/csv");
+    if (String(SYNC_API_KEY).length() > 0) {
+        http.addHeader("X-API-Key", SYNC_API_KEY);
+    }
+}
+
+static int postCsv(const String &url, const String &body, uint32_t timeoutMs, uint8_t maxAttempts,
+                   String *responseBody = nullptr) {
+    int lastCode = 0;
+
+    for (uint8_t attempt = 1; attempt <= maxAttempts; attempt++) {
+        WiFiClientSecure client;
+        client.setInsecure();
+
+        HTTPClient http;
+        http.begin(client, url);
+        addSyncHeaders(http);
+        http.setTimeout((int)timeoutMs);
+
+        lastCode = http.POST(body);
+        if (responseBody != nullptr) {
+            *responseBody = http.getString();
+        }
+        http.end();
+
+        if (lastCode == 200) {
+            return lastCode;
+        }
+
+        if (lastCode < 0) {
+            Serial.printf("[sync] HTTP transport error %d (%s), attempt %u/%u\n",
+                          lastCode, httpErrorToString(lastCode), attempt, maxAttempts);
+            if (attempt < maxAttempts) {
+                delay(1000 * attempt);
+                continue;
+            }
+        }
+
+        return lastCode;
+    }
+
+    return lastCode;
 }
 
 // Upload a single .log file in 500-record batches via chunked HTTP
@@ -52,16 +115,17 @@ static bool uploadLogFile(const String &filePath, const String &deviceId, const 
 
         if (recordCount >= UPLOAD_BATCH_SIZE) {
             // Send this batch
-            HTTPClient http;
-            http.begin(SYNC_ENDPOINT + String("?device_id=") + deviceId + "&mac=" + mac);
-            http.addHeader("Content-Type", "text/csv");
-            http.setTimeout(30000);
-
-            int httpCode = http.POST(batch);
-            http.end();
+            const String url = String(SYNC_ENDPOINT) + "?device_id=" + deviceId + "&mac=" + mac;
+            String responseBody;
+            int httpCode = postCsv(url, batch, 30000, 3, &responseBody);
 
             if (httpCode != 200) {
-                Serial.printf("[sync] HTTP %d on batch upload\n", httpCode);
+                if (httpCode > 0) {
+                    Serial.printf("[sync] HTTP %d on batch upload\n", httpCode);
+                    if (responseBody.length() > 0) {
+                        Serial.printf("[sync] Response: %s\n", responseBody.c_str());
+                    }
+                }
                 success = false;
                 break;
             }
@@ -75,16 +139,17 @@ static bool uploadLogFile(const String &filePath, const String &deviceId, const 
 
     // Send remaining records
     if (success && recordCount > 0) {
-        HTTPClient http;
-        http.begin(SYNC_ENDPOINT + String("?device_id=") + deviceId + "&mac=" + mac);
-        http.addHeader("Content-Type", "text/csv");
-        http.setTimeout(30000);
-
-        int httpCode = http.POST(batch);
-        http.end();
+        const String url = String(SYNC_ENDPOINT) + "?device_id=" + deviceId + "&mac=" + mac;
+        String responseBody;
+        int httpCode = postCsv(url, batch, 30000, 3, &responseBody);
 
         if (httpCode != 200) {
-            Serial.printf("[sync] HTTP %d on final batch upload\n", httpCode);
+            if (httpCode > 0) {
+                Serial.printf("[sync] HTTP %d on final batch upload\n", httpCode);
+                if (responseBody.length() > 0) {
+                    Serial.printf("[sync] Response: %s\n", responseBody.c_str());
+                }
+            }
             success = false;
         }
     }
@@ -143,13 +208,8 @@ static bool uploadMetricsFile(const String &filePath, const String &deviceId, co
     String filename = (lastSlash >= 0) ? filePath.substring(lastSlash + 1) : filePath;
     String date = filename.substring(0, 10);  // YYYY-MM-DD
 
-    HTTPClient http;
-    http.begin(METRICS_ENDPOINT + String("?device_id=") + deviceId + "&mac=" + mac + "&date=" + date);
-    http.addHeader("Content-Type", "text/csv");
-    http.setTimeout(15000);
-
-    int httpCode = http.POST(content);
-    http.end();
+    const String url = String(METRICS_ENDPOINT) + "?device_id=" + deviceId + "&mac=" + mac + "&date=" + date;
+    int httpCode = postCsv(url, content, 15000, 3);
 
     return httpCode == 200;
 }
@@ -408,13 +468,8 @@ void syncTick() {
                 return;
             }
 
-            HTTPClient http;
-            http.begin(SYNC_ENDPOINT + String("?device_id=") + bgDeviceId + "&mac=" + bgMac);
-            http.addHeader("Content-Type", "text/csv");
-            http.setTimeout(30000);
-
-            bgHttpCode = http.POST(*batchBuffer);
-            http.end();
+            const String url = String(SYNC_ENDPOINT) + "?device_id=" + bgDeviceId + "&mac=" + bgMac;
+            bgHttpCode = postCsv(url, *batchBuffer, 30000, 3);
 
             transitionTo(SYNC_CONFIRMING);
             return;
