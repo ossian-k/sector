@@ -34,6 +34,7 @@ struct UploadAssignment {
 };
 
 static const int MAX_UPLOAD_ENTRIES = 64;
+static UploadEntry gUploadEntries[MAX_UPLOAD_ENTRIES];
 
 static bool extractJsonString(const String &json, const char *key, String &valueOut) {
     String pattern = String("\"") + key + "\":\"";
@@ -91,6 +92,12 @@ static String escapeJson(const String &value) {
 }
 
 static bool appendManifestEntry(const UploadEntry &entry) {
+    if (!SD.exists(UPLOAD_MANIFEST_PATH)) {
+        File createFile = SD.open(UPLOAD_MANIFEST_PATH, FILE_WRITE);
+        if (!createFile) return false;
+        createFile.close();
+    }
+
     File file = SD.open(UPLOAD_MANIFEST_PATH, FILE_APPEND);
     if (!file) return false;
 
@@ -117,6 +124,10 @@ static int findEntryIndex(UploadEntry *entries, int entryCount, const String &pa
 }
 
 static int loadManifestEntries(UploadEntry *entries, int maxEntries) {
+    if (!SD.exists(UPLOAD_MANIFEST_PATH)) {
+        return 0;
+    }
+
     File file = SD.open(UPLOAD_MANIFEST_PATH, FILE_READ);
     if (!file) return 0;
 
@@ -319,21 +330,21 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
                              void (*displayCallback)(const char *filename, int current, int total)) {
     if (!isSDMounted()) return 0;
 
-    UploadEntry entries[MAX_UPLOAD_ENTRIES] = {};
-    int entryCount = loadManifestEntries(entries, MAX_UPLOAD_ENTRIES);
-    reconcileLocalFiles(type, files, fileCount, entries, entryCount);
+    memset(gUploadEntries, 0, sizeof(gUploadEntries));
+    int entryCount = loadManifestEntries(gUploadEntries, MAX_UPLOAD_ENTRIES);
+    reconcileLocalFiles(type, files, fileCount, gUploadEntries, entryCount);
 
     int synced = 0;
     int total = 0;
     for (int i = 0; i < entryCount; i++) {
-        if (entries[i].type == type && entries[i].state != UPLOAD_COMMITTED) {
+        if (gUploadEntries[i].type == type && gUploadEntries[i].state != UPLOAD_COMMITTED) {
             total++;
         }
     }
 
     int current = 0;
     for (int i = 0; i < entryCount; i++) {
-        UploadEntry &entry = entries[i];
+        UploadEntry &entry = gUploadEntries[i];
         if (entry.type != type || entry.state == UPLOAD_COMMITTED) {
             continue;
         }

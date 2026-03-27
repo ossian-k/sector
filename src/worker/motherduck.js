@@ -15,7 +15,7 @@ export function buildMotherDuckConnectionString(env) {
   const user = encodeURIComponent(MOTHERDUCK_USER);
   const password = encodeURIComponent(env.MOTHERDUCK_TOKEN);
   const database = encodeURIComponent(env.MOTHERDUCK_DATABASE);
-  return `postgresql://${user}:${password}@${MOTHERDUCK_HOST}:${MOTHERDUCK_PORT}/${database}?sslmode=require`;
+  return `postgresql://${user}:${password}@${MOTHERDUCK_HOST}:${MOTHERDUCK_PORT}/${database}?sslmode=verify-full`;
 }
 
 export function createMotherDuckClient(env, overrides = {}) {
