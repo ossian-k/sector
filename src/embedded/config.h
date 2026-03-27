@@ -65,10 +65,10 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define OLED_HEIGHT         64
 
 // ── Sync Configuration ──────────────────────────────────────────────
-#define UPLOAD_BATCH_SIZE   1000    // Records per HTTP batch
-#define BATCH_DELAY_MS      200     // Delay between batches
-#define YIELD_EVERY_RECORDS 100     // yield() interval during upload
 #define WIFI_CONNECT_TIMEOUT_MS 10000 // 10s WiFi connection timeout
+#define SYNC_HTTP_TIMEOUT_MS   30000
+#define SYNC_MAX_RETRIES       3
+#define SYNC_UPLOAD_BUFFER_SIZE 1024
 
 // ── Background Sync Configuration ───────────────────────────────────
 #define ENABLE_BACKGROUND_SYNC              0     // Runtime HTTP upload blocks the 10Hz loop on ESP32-C3
@@ -84,13 +84,13 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 
 // ── Storage ─────────────────────────────────────────────────────────
 #define LOG_DIR             "/logs"
-#define LOG_EXTENSION       ".log"
-#define SYNCED_EXTENSION    ".log.synced"
+#define LOG_EXTENSION       ".logenc"
 #define METRICS_EXTENSION   ".metrics"
+#define UPLOAD_MANIFEST_PATH "/logs/upload_manifest.jsonl"
 
 // ── Sync endpoint (update with your Cloudflare Worker URL) ──────────
-#define SYNC_ENDPOINT       "https://sector.example.workers.dev/sync"
-#define METRICS_ENDPOINT    "https://sector.example.workers.dev/metrics"
+#define SYNC_SESSION_ENDPOINT "https://sector.example.workers.dev/sync/session"
+#define SYNC_COMMIT_ENDPOINT  "https://sector.example.workers.dev/sync/commit"
 #define SYNC_API_KEY        ""      // Optional Cloudflare Worker API key
 
 // ── NVS Namespace ───────────────────────────────────────────────────

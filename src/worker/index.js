@@ -10,8 +10,14 @@
  * MotherDuck (synced every 5 minutes by the scheduled handler below).
  */
 
-import { Client } from "pg";
 import { scheduledSync } from "./sync.js";
+import { createMotherDuckClient } from "./motherduck.js";
+import {
+  handleSyncSession,
+  handleUploadPut,
+  handleSyncCommit,
+  handleUploadQueue,
+} from "./upload.js";
 
 
 export default {
@@ -19,8 +25,39 @@ export default {
     ctx.waitUntil(scheduledSync(env));
   },
 
+  async queue(batch, env, ctx) {
+    ctx.waitUntil(handleUploadQueue(batch, env));
+  },
+
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    if (url.pathname === "/sync/session") {
+      if (request.method !== "POST") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      if (!checkAuth(request, env)) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      return handleSyncSession(request, env);
+    }
+
+    if (url.pathname === "/sync/commit") {
+      if (request.method !== "POST") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      if (!checkAuth(request, env)) {
+        return new Response("Unauthorized", { status: 401 });
+      }
+      return handleSyncCommit(request, env);
+    }
+
+    if (url.pathname.startsWith("/upload/")) {
+      if (request.method !== "PUT") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      return handleUploadPut(request, env, url);
+    }
 
     if (url.pathname === "/sync") {
       if (request.method !== "POST") {
@@ -545,13 +582,7 @@ async function handleQuery(request, env) {
   }
 
   // Execute against MotherDuck using the shared connection string.
-  const client = new Client({
-    host: "pg.eu-central-1-aws.motherduck.com",
-    port: 5432,
-    user: "postgres",
-    password: env.MOTHERDUCK_TOKEN,
-    database: env.MOTHERDUCK_DATABASE,
-    ssl: true,
+  const client = createMotherDuckClient(env, {
     connectionTimeoutMillis: 10_000,
     query_timeout: 25_000,
   });

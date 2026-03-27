@@ -16,6 +16,11 @@ class String : public std::string {
 public:
     String() = default;
     String(const char* s) : std::string(s ? s : "") {}
+    String(char c) : std::string(1, c) {}
+    String(unsigned long value) : std::string(std::to_string(value)) {}
+    String(long value) : std::string(std::to_string(value)) {}
+    String(unsigned int value) : std::string(std::to_string(value)) {}
+    String(int value) : std::string(std::to_string(value)) {}
     String(const std::string& s) : std::string(s) {}
     String(std::string&& s) : std::string(std::move(s)) {}
     String& operator=(const char* s)        { std::string::operator=(s ? s : ""); return *this; }
@@ -33,12 +38,38 @@ public:
         return (pos == std::string::npos) ? -1 : (int)pos;
     }
 
+    int indexOf(const char* s) const {
+        if (!s) return -1;
+        size_t pos = find(s);
+        return (pos == std::string::npos) ? -1 : (int)pos;
+    }
+    int indexOf(const char* s, unsigned int fromIndex) const {
+        if (!s) return -1;
+        size_t pos = find(s, fromIndex);
+        return (pos == std::string::npos) ? -1 : (int)pos;
+    }
+    bool startsWith(const char* prefix) const {
+        if (!prefix) return false;
+        size_t pl = strlen(prefix);
+        return size() >= pl && compare(0, pl, prefix) == 0;
+    }
+
     // Returns substring from `from` to end (or `to` if given)
     String substring(unsigned int from, unsigned int to = (unsigned int)-1) const {
         if (from >= size()) return String();
         unsigned int end = (to == (unsigned int)-1 || to > (unsigned int)size())
                          ? (unsigned int)size() : to;
         return String(substr(from, end - from));
+    }
+
+    bool concat(const char* s) {
+        if (!s) return true;
+        append(s);
+        return true;
+    }
+    bool concat(const String& s) {
+        append(s);
+        return true;
     }
 };
 

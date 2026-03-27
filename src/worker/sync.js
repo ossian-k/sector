@@ -16,7 +16,7 @@
  * the next scheduled run resumes from the saved last_synced_id.
  */
 
-import { Client } from "pg";
+import { createMotherDuckClient } from "./motherduck.js";
 
 // D1 fetch batch sizes — sized to stay within D1 query limits.
 const GPS_LOGS_BATCH_SIZE = 5000;
@@ -53,14 +53,7 @@ const TRIP_METRICS_COLUMNS = [
 // ---------------------------------------------------------------------------
 export async function scheduledSync(env) {
   const start = Date.now();
-  const client = new Client({
-    host: "pg.eu-central-1-aws.motherduck.com",
-    port: 5432,
-    user: "postgres",
-    password: env.MOTHERDUCK_TOKEN,
-    database: env.MOTHERDUCK_DATABASE,
-    ssl: true,
-  });
+  const client = createMotherDuckClient(env);
 
   try {
     await client.connect();

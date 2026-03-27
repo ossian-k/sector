@@ -126,9 +126,10 @@ bool initLogsDir() {
     return true;
 }
 
-String getLogPath(int year, uint8_t month, uint8_t day) {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d%s", LOG_DIR, year, month, day, LOG_EXTENSION);
+String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour) {
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d%s",
+             LOG_DIR, year, month, day, hour, LOG_EXTENSION);
     return String(buf);
 }
 
@@ -373,7 +374,7 @@ int countUnsyncedFiles() {
     File entry;
     while ((entry = dir.openNextFile())) {
         String name = entry.name();
-        if (name.endsWith(LOG_EXTENSION) && !name.endsWith(SYNCED_EXTENSION)) {
+        if (name.endsWith(LOG_EXTENSION)) {
             count++;
         }
         entry.close();
@@ -383,21 +384,7 @@ int countUnsyncedFiles() {
 }
 
 int countSyncedFiles() {
-    if (!sdMounted) return 0;
-    int count = 0;
-    File dir = SD.open(LOG_DIR);
-    if (!dir) return 0;
-
-    File entry;
-    while ((entry = dir.openNextFile())) {
-        String name = entry.name();
-        if (name.endsWith(SYNCED_EXTENSION)) {
-            count++;
-        }
-        entry.close();
-    }
-    dir.close();
-    return count;
+    return 0;
 }
 
 int getUnsyncedFiles(String *paths, int maxFiles) {
@@ -409,7 +396,7 @@ int getUnsyncedFiles(String *paths, int maxFiles) {
     File entry;
     while ((entry = dir.openNextFile()) && count < maxFiles) {
         String name = entry.name();
-        if (name.endsWith(LOG_EXTENSION) && !name.endsWith(SYNCED_EXTENSION)) {
+        if (name.endsWith(LOG_EXTENSION)) {
             // entry.name() returns full path on newer ESP32 SD lib (/logs/file.log)
             // and just the filename on older versions (file.log)
             paths[count++] = (name.length() > 0 && name.c_str()[0] == '/') ? name : String(LOG_DIR) + "/" + name;
@@ -418,15 +405,6 @@ int getUnsyncedFiles(String *paths, int maxFiles) {
     }
     dir.close();
     return count;
-}
-
-bool markFileSynced(const String &logPath) {
-    if (!sdMounted) return false;
-    String syncedPath = logPath + ".synced";
-    if (SD.exists(syncedPath.c_str())) {
-        return false;
-    }
-    return SD.rename(logPath.c_str(), syncedPath.c_str());
 }
 
 int getUnsyncedMetricsFiles(String *paths, int maxFiles) {

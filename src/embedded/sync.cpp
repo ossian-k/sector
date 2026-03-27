@@ -5,9 +5,384 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <SD.h>
-#include <Preferences.h>
-#include <time.h>
 #include <ctype.h>
+
+namespace {
+
+enum UploadState {
+    UPLOAD_PENDING,
+    UPLOAD_PUT_OK,
+    UPLOAD_COMMITTED
+};
+
+struct UploadEntry {
+    String path;
+    String type;
+    UploadState state = UPLOAD_PENDING;
+    uint32_t sizeBytes = 0;
+    int retryCount = 0;
+    String sessionId;
+    String objectKey;
+    String lastError;
+};
+
+struct UploadAssignment {
+    bool hasUpload = false;
+    String sessionId;
+    String objectKey;
+    String putUrl;
+};
+
+static const int MAX_UPLOAD_ENTRIES = 64;
+
+static bool extractJsonString(const String &json, const char *key, String &valueOut) {
+    String pattern = String("\"") + key + "\":\"";
+    int start = json.indexOf(pattern.c_str());
+    if (start < 0) return false;
+    start += (int)pattern.length();
+    int end = json.indexOf("\"", (unsigned int)start);
+    if (end < 0) return false;
+    valueOut = json.substring((unsigned int)start, (unsigned int)end);
+    return true;
+}
+
+static bool extractJsonUInt(const String &json, const char *key, uint32_t &valueOut) {
+    String pattern = String("\"") + key + "\":";
+    int start = json.indexOf(pattern.c_str());
+    if (start < 0) return false;
+    start += (int)pattern.length();
+    while (start < json.length() && isspace((unsigned char)json[start])) start++;
+    if (start >= json.length() || !isdigit((unsigned char)json[start])) return false;
+
+    unsigned long value = 0;
+    while (start < json.length() && isdigit((unsigned char)json[start])) {
+        value = (value * 10UL) + (unsigned long)(json[start] - '0');
+        start++;
+    }
+    valueOut = (uint32_t)value;
+    return true;
+}
+
+static UploadState parseUploadState(const String &raw) {
+    if (raw == "put_ok") return UPLOAD_PUT_OK;
+    if (raw == "committed") return UPLOAD_COMMITTED;
+    return UPLOAD_PENDING;
+}
+
+static const char *uploadStateToString(UploadState state) {
+    switch (state) {
+        case UPLOAD_PUT_OK: return "put_ok";
+        case UPLOAD_COMMITTED: return "committed";
+        case UPLOAD_PENDING:
+        default: return "pending";
+    }
+}
+
+static String escapeJson(const String &value) {
+    String out;
+    for (size_t i = 0; i < value.length(); i++) {
+        char c = value[i];
+        if (c == '\\' || c == '"') {
+            out += '\\';
+        }
+        out += c;
+    }
+    return out;
+}
+
+static bool appendManifestEntry(const UploadEntry &entry) {
+    File file = SD.open(UPLOAD_MANIFEST_PATH, FILE_APPEND);
+    if (!file) return false;
+
+    String line = String("{\"path\":\"") + escapeJson(entry.path) +
+                  "\",\"type\":\"" + entry.type +
+                  "\",\"state\":\"" + uploadStateToString(entry.state) +
+                  "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() +
+                  ",\"retry_count\":" + String((unsigned long)entry.retryCount).c_str() +
+                  ",\"session_id\":\"" + escapeJson(entry.sessionId) +
+                  "\",\"object_key\":\"" + escapeJson(entry.objectKey) +
+                  "\",\"last_error\":\"" + escapeJson(entry.lastError) + "\"}\n";
+    file.printf("%s", line.c_str());
+    file.close();
+    return true;
+}
+
+static int findEntryIndex(UploadEntry *entries, int entryCount, const String &path, const String &type) {
+    for (int i = 0; i < entryCount; i++) {
+        if (entries[i].path == path && entries[i].type == type) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int loadManifestEntries(UploadEntry *entries, int maxEntries) {
+    File file = SD.open(UPLOAD_MANIFEST_PATH, FILE_READ);
+    if (!file) return 0;
+
+    int entryCount = 0;
+    while (file.available()) {
+        String line = file.readStringUntil('\n');
+        if (line.length() == 0) continue;
+
+        UploadEntry parsed = {};
+        if (!extractJsonString(line, "path", parsed.path) ||
+            !extractJsonString(line, "type", parsed.type)) {
+            continue;
+        }
+
+        String state;
+        extractJsonString(line, "state", state);
+        parsed.state = parseUploadState(state);
+        extractJsonUInt(line, "size_bytes", parsed.sizeBytes);
+        uint32_t retries = 0;
+        extractJsonUInt(line, "retry_count", retries);
+        parsed.retryCount = (int)retries;
+        extractJsonString(line, "session_id", parsed.sessionId);
+        extractJsonString(line, "object_key", parsed.objectKey);
+        extractJsonString(line, "last_error", parsed.lastError);
+
+        int idx = findEntryIndex(entries, entryCount, parsed.path, parsed.type);
+        if (idx >= 0) {
+            entries[idx] = parsed;
+        } else if (entryCount < maxEntries) {
+            entries[entryCount++] = parsed;
+        }
+    }
+
+    file.close();
+    return entryCount;
+}
+
+static void reconcileLocalFiles(const String &type, String *paths, int fileCount,
+                                UploadEntry *entries, int &entryCount) {
+    for (int i = 0; i < fileCount && entryCount < MAX_UPLOAD_ENTRIES; i++) {
+        int idx = findEntryIndex(entries, entryCount, paths[i], type);
+        if (idx >= 0) continue;
+
+        File file = SD.open(paths[i], FILE_READ);
+        if (!file) continue;
+
+        UploadEntry entry = {};
+        entry.path = paths[i];
+        entry.type = type;
+        entry.state = UPLOAD_PENDING;
+        entry.sizeBytes = file.size();
+        file.close();
+        entries[entryCount++] = entry;
+        appendManifestEntry(entry);
+    }
+}
+
+static void recordFailure(UploadEntry &entry, const String &error) {
+    entry.retryCount++;
+    entry.lastError = error;
+    appendManifestEntry(entry);
+}
+
+static void addJsonHeaders(HTTPClient &http) {
+    http.addHeader("Content-Type", "application/json");
+    if (String(SYNC_API_KEY).length() > 0) {
+        http.addHeader("X-API-Key", SYNC_API_KEY);
+    }
+}
+
+static int postJson(const String &url, const String &body, String *responseBody) {
+    WiFiClientSecure client;
+    client.setInsecure();
+
+    HTTPClient http;
+    http.begin(client, url);
+    http.setTimeout(SYNC_HTTP_TIMEOUT_MS);
+    addJsonHeaders(http);
+
+    int code = http.POST(reinterpret_cast<uint8_t *>(const_cast<char *>(body.c_str())), body.length());
+    if (responseBody != nullptr) {
+        *responseBody = http.getString();
+    }
+    http.end();
+    return code;
+}
+
+static bool requestUploadAssignment(const String &deviceId, const String &mac,
+                                    UploadEntry &entry, UploadAssignment &assignmentOut) {
+    String body = String("{\"device_id\":\"") + escapeJson(deviceId) +
+                  "\",\"mac\":\"" + escapeJson(mac) +
+                  "\",\"files\":[{\"path\":\"" + escapeJson(entry.path) +
+                  "\",\"type\":\"" + entry.type +
+                  "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() +
+                  ",\"mtime_epoch\":0}]}";
+
+    String response;
+    int code = postJson(SYNC_SESSION_ENDPOINT, body, &response);
+    if (code != 200) {
+        entry.lastError = "session_failed";
+        appendManifestEntry(entry);
+        return false;
+    }
+
+    extractJsonString(response, "session_id", assignmentOut.sessionId);
+    assignmentOut.hasUpload = extractJsonString(response, "put_url", assignmentOut.putUrl);
+    extractJsonString(response, "object_key", assignmentOut.objectKey);
+
+    if (!assignmentOut.hasUpload) {
+        entry.state = UPLOAD_COMMITTED;
+        entry.sessionId = assignmentOut.sessionId;
+        entry.objectKey = assignmentOut.objectKey;
+        entry.lastError = "";
+        appendManifestEntry(entry);
+    }
+
+    return true;
+}
+
+static bool parseUrl(const String &url, String &hostOut, String &pathOut, uint16_t &portOut) {
+    const String prefix = "https://";
+    if (!url.startsWith(prefix.c_str())) return false;
+
+    String remainder = url.substring((unsigned int)prefix.length());
+    int hostEnd = remainder.indexOf("/");
+    if (hostEnd < 0) return false;
+
+    hostOut = remainder.substring(0, (unsigned int)hostEnd);
+    pathOut = remainder.substring((unsigned int)hostEnd);
+    portOut = 443;
+    return hostOut.length() > 0 && pathOut.length() > 0;
+}
+
+static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) {
+    String host;
+    String path;
+    uint16_t port = 443;
+    if (!parseUrl(putUrl, host, path, port)) {
+        return false;
+    }
+
+    File file = SD.open(filePath, FILE_READ);
+    if (!file) return false;
+
+    WiFiClientSecure client;
+    client.setInsecure();
+    if (!client.connect(host.c_str(), port)) {
+        file.close();
+        return false;
+    }
+
+    client.print(String("PUT ") + path + " HTTP/1.1\r\n");
+    client.print(String("Host: ") + host + "\r\n");
+    client.print(String("Content-Length: ") + String((unsigned long)file.size()).c_str() + "\r\n");
+    client.print("Connection: close\r\n\r\n");
+
+    uint8_t buffer[SYNC_UPLOAD_BUFFER_SIZE];
+    while (file.available()) {
+        int readBytes = file.read(buffer, sizeof(buffer));
+        if (readBytes <= 0) {
+            file.close();
+            client.stop();
+            return false;
+        }
+        if (client.write(buffer, (size_t)readBytes) != (size_t)readBytes) {
+            file.close();
+            client.stop();
+            return false;
+        }
+    }
+    file.close();
+
+    String statusLine = client.readStringUntil('\n');
+    client.stop();
+    return statusLine.indexOf("200") >= 0 || statusLine.indexOf("201") >= 0 || statusLine.indexOf("204") >= 0;
+}
+
+static bool commitUpload(const String &deviceId, UploadEntry &entry) {
+    String body = String("{\"device_id\":\"") + escapeJson(deviceId) +
+                  "\",\"session_id\":\"" + escapeJson(entry.sessionId) +
+                  "\",\"files\":[{\"path\":\"" + escapeJson(entry.path) +
+                  "\",\"object_key\":\"" + escapeJson(entry.objectKey) +
+                  "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() + "}]}";
+
+    int code = postJson(SYNC_COMMIT_ENDPOINT, body, nullptr);
+    if (code != 200) {
+        entry.lastError = "commit_failed";
+        appendManifestEntry(entry);
+        return false;
+    }
+
+    entry.state = UPLOAD_COMMITTED;
+    entry.lastError = "";
+    appendManifestEntry(entry);
+    return true;
+}
+
+static int syncEntriesOfType(const String &deviceId, const String &mac, const String &type,
+                             String *files, int fileCount,
+                             void (*displayCallback)(const char *filename, int current, int total)) {
+    if (!isSDMounted()) return 0;
+
+    UploadEntry entries[MAX_UPLOAD_ENTRIES] = {};
+    int entryCount = loadManifestEntries(entries, MAX_UPLOAD_ENTRIES);
+    reconcileLocalFiles(type, files, fileCount, entries, entryCount);
+
+    int synced = 0;
+    int total = 0;
+    for (int i = 0; i < entryCount; i++) {
+        if (entries[i].type == type && entries[i].state != UPLOAD_COMMITTED) {
+            total++;
+        }
+    }
+
+    int current = 0;
+    for (int i = 0; i < entryCount; i++) {
+        UploadEntry &entry = entries[i];
+        if (entry.type != type || entry.state == UPLOAD_COMMITTED) {
+            continue;
+        }
+
+        current++;
+        int lastSlash = entry.path.lastIndexOf('/');
+        String filename = (lastSlash >= 0) ? entry.path.substring((unsigned int)lastSlash + 1) : entry.path;
+        if (displayCallback) {
+            displayCallback(filename.c_str(), current, total);
+        }
+
+        UploadAssignment assignment = {};
+        if (entry.state == UPLOAD_PENDING) {
+            if (!requestUploadAssignment(deviceId, mac, entry, assignment)) {
+                recordFailure(entry, "session_failed");
+                continue;
+            }
+
+            if (!assignment.hasUpload) {
+                synced++;
+                continue;
+            }
+
+            entry.sessionId = assignment.sessionId;
+            entry.objectKey = assignment.objectKey;
+            entry.lastError = "";
+            entry.state = UPLOAD_PENDING;
+            appendManifestEntry(entry);
+
+            if (!uploadFileToSignedUrl(assignment.putUrl, entry.path)) {
+                recordFailure(entry, "put_failed");
+                continue;
+            }
+
+            entry.state = UPLOAD_PUT_OK;
+            appendManifestEntry(entry);
+        }
+
+        if (entry.state == UPLOAD_PUT_OK && commitUpload(deviceId, entry)) {
+            synced++;
+        } else if (entry.state == UPLOAD_PUT_OK) {
+            recordFailure(entry, "commit_failed");
+        }
+    }
+
+    return synced;
+}
+
+}  // namespace
 
 bool connectWiFi(const String &ssid, const String &password) {
     WiFi.mode(WIFI_STA);
@@ -26,643 +401,29 @@ void disconnectWiFi() {
     WiFi.mode(WIFI_OFF);
 }
 
-static const char *httpErrorToString(int httpCode) {
-    switch (httpCode) {
-        case -1: return "connection refused";
-        case -2: return "send header failed";
-        case -3: return "send payload failed";
-        case -4: return "not connected";
-        case -5: return "connection lost";
-        case -6: return "no stream";
-        case -7: return "no HTTP server";
-        case -8: return "too little RAM";
-        case -9: return "encoding";
-        case -10: return "stream write";
-        case -11: return "read timeout";
-        default: return "unknown transport error";
-    }
-}
-
-static void addSyncHeaders(HTTPClient &http) {
-    http.addHeader("Content-Type", "text/csv");
-    if (String(SYNC_API_KEY).length() > 0) {
-        http.addHeader("X-API-Key", SYNC_API_KEY);
-    }
-}
-
-struct SyncBatchResult {
-    bool ok = false;
-    bool reachedEof = false;
-    bool hadData = false;
-    int inserted = 0;
-    int skipped = 0;
-    uint32_t bytesAdvanced = 0;
-    int recordsUploaded = 0;
-    String responseBody;
-};
-
-static uint32_t syncOffset = 0;
-static String syncDate = "";
-
-static String buildLogPathForDate(const String &date) {
-    return String(LOG_DIR) + "/" + date + LOG_EXTENSION;
-}
-
-static bool extractLogDateFromPath(const String &path, String &dateOut) {
-    int lastSlash = path.lastIndexOf('/');
-    String filename = (lastSlash >= 0) ? path.substring(lastSlash + 1) : path;
-    if (!filename.endsWith(LOG_EXTENSION) || filename.length() < 14) {
-        return false;
-    }
-
-    String date = filename.substring(0, 10);
-    if (date.length() != 10 || date[4] != '-' || date[7] != '-') {
-        return false;
-    }
-
-    dateOut = date;
-    return true;
-}
-
-static String inferActiveLogPathFromFiles(String *files, int fileCount, String &dateOut) {
-    String bestPath;
-    String bestDate;
-
-    for (int i = 0; i < fileCount; i++) {
-        String candidateDate;
-        if (!extractLogDateFromPath(files[i], candidateDate)) {
-            continue;
-        }
-        if (bestPath.length() == 0 || candidateDate > bestDate) {
-            bestPath = files[i];
-            bestDate = candidateDate;
-        }
-    }
-
-    if (bestPath.length() > 0) {
-        dateOut = bestDate;
-    }
-    return bestPath;
-}
-
-static String getTodayDateString() {
-    struct tm timeinfo = {};
-    if (!getLocalTime(&timeinfo, 0)) {
-        return String();
-    }
-
-    char buf[11];
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
-             timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
-    return String(buf);
-}
-
-static void loadSyncProgress() {
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, true);
-    syncDate = prefs.getString(NVS_KEY_SYNC_DATE, "");
-    syncOffset = prefs.getUInt(NVS_KEY_SYNC_OFFSET, 0);
-    prefs.end();
-}
-
-static void persistSyncProgress() {
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putString(NVS_KEY_SYNC_DATE, syncDate);
-    prefs.putUInt(NVS_KEY_SYNC_OFFSET, syncOffset);
-    prefs.end();
-}
-
-static bool extractJsonInt(const String &json, const char *key, int &valueOut) {
-    String pattern = String("\"") + key + "\"";
-    const char *jsonStr = json.c_str();
-    const char *keyPosPtr = strstr(jsonStr, pattern.c_str());
-    if (keyPosPtr == nullptr) return false;
-    size_t keyPos = (size_t)(keyPosPtr - jsonStr);
-
-    const char *colonPosPtr = strchr(jsonStr + keyPos + pattern.length(), ':');
-    if (colonPosPtr == nullptr) return false;
-    size_t colonPos = (size_t)(colonPosPtr - jsonStr);
-
-    size_t pos = colonPos + 1;
-    while (pos < json.length() && isspace((unsigned char)json[pos])) {
-        pos++;
-    }
-    if (pos >= json.length()) return false;
-
-    bool negative = false;
-    if (json[pos] == '-') {
-        negative = true;
-        pos++;
-    }
-    if (pos >= json.length() || !isdigit((unsigned char)json[pos])) {
-        return false;
-    }
-
-    long value = 0;
-    while (pos < json.length() && isdigit((unsigned char)json[pos])) {
-        value = (value * 10L) + (json[pos] - '0');
-        pos++;
-    }
-
-    valueOut = negative ? -(int)value : (int)value;
-    return true;
-}
-
-static bool parseSyncResponseBody(const String &body, int &insertedOut, int &skippedOut) {
-    if (body.length() == 0) return false;
-    return extractJsonInt(body, "inserted", insertedOut) &&
-           extractJsonInt(body, "skipped", skippedOut);
-}
-
-static int postCsv(const String &url, const String &body, uint32_t timeoutMs, uint8_t maxAttempts,
-                   String *responseBody = nullptr) {
-    int lastCode = 0;
-
-    for (uint8_t attempt = 1; attempt <= maxAttempts; attempt++) {
-        WiFiClientSecure client;
-        client.setInsecure();
-
-        HTTPClient http;
-        http.begin(client, url);
-        http.useHTTP10(true);
-        addSyncHeaders(http);
-        http.setTimeout((int)timeoutMs);
-
-        lastCode = http.POST(reinterpret_cast<uint8_t *>(const_cast<char *>(body.c_str())), body.length());
-        if (responseBody != nullptr) {
-            *responseBody = http.getString();
-        }
-        http.end();
-
-        if (lastCode == 200) {
-            return lastCode;
-        }
-
-        if (lastCode < 0) {
-            Serial.printf("[sync] HTTP transport error %d (%s), body=%u bytes, attempt %u/%u\n",
-                          lastCode, httpErrorToString(lastCode), (unsigned)body.length(), attempt, maxAttempts);
-            if (attempt < maxAttempts) {
-                delay(1000 * attempt);
-                continue;
-            }
-        }
-
-        return lastCode;
-    }
-
-    return lastCode;
-}
-
-static SyncBatchResult uploadLogBatch(const String &logPath, uint32_t startOffset, int batchSize,
-                                      const String &deviceId, const String &mac) {
-    SyncBatchResult result = {};
-    if (!isSDMounted()) return result;
-
-    Serial.printf("[sync] Active log path=%s startOffset=%lu batchSize=%d\n",
-                  logPath.c_str(), (unsigned long)startOffset, batchSize);
-
-    File file = SD.open(logPath, FILE_READ);
-    if (!file) {
-        Serial.printf("[sync] Failed to open log: %s\n", logPath.c_str());
-        return result;
-    }
-
-    file.seek(startOffset);
-    if (!file.available()) {
-        result.ok = true;
-        result.reachedEof = true;
-        file.close();
-        if (startOffset == 0) {
-            Serial.printf("[sync] Empty log file, skipping upload: %s\n", logPath.c_str());
-        }
-        return result;
-    }
-
-    String batch;
-    batch.reserve(batchSize * 140);
-    uint32_t batchStart = file.position();
-
-    while (file.available() && result.recordsUploaded < batchSize) {
-        char decrypted[256];
-        int len = readAndDecryptRecord(file, decrypted, sizeof(decrypted));
-        if (len < 0) break;
-
-        if (batch.length() > 0) batch += "\n";
-        batch += String(decrypted);
-        result.recordsUploaded++;
-
-        if (result.recordsUploaded % YIELD_EVERY_RECORDS == 0) {
-            yield();
-        }
-    }
-
-    result.bytesAdvanced = file.position() - batchStart;
-    result.reachedEof = !file.available();
-    result.hadData = (result.recordsUploaded > 0);
-    file.close();
-
-    if (!result.hadData) {
-        result.ok = true;
-        return result;
-    }
-
-    const String url = String(SYNC_ENDPOINT) + "?device_id=" + deviceId + "&mac=" + mac;
-    int httpCode = postCsv(url, batch, 30000, 3, &result.responseBody);
-    Serial.printf("[sync] Worker response JSON: %s\n",
-                  result.responseBody.length() > 0 ? result.responseBody.c_str() : "<empty>");
-
-    if (httpCode != 200) {
-        if (httpCode > 0) {
-            Serial.printf("[sync] HTTP %d on batch upload\n", httpCode);
-        }
-        return result;
-    }
-
-    if (!parseSyncResponseBody(result.responseBody, result.inserted, result.skipped)) {
-        Serial.printf("[sync] Sync response invalid: missing numeric inserted/skipped\n");
-        return result;
-    }
-
-    if ((result.inserted + result.skipped) != result.recordsUploaded) {
-        Serial.printf("[sync] Sync response invalid: inserted(%d) + skipped(%d) != recordsUploaded(%d)\n",
-                      result.inserted, result.skipped, result.recordsUploaded);
-        return result;
-    }
-
-    result.ok = true;
-    Serial.printf("[sync] Batch confirmed: records=%d inserted=%d skipped=%d bytesAdvanced=%lu reachedEof=%d\n",
-                  result.recordsUploaded, result.inserted, result.skipped,
-                  (unsigned long)result.bytesAdvanced, result.reachedEof ? 1 : 0);
-    return result;
-}
-
 int syncLogFiles(const String &deviceId, const String &mac,
                  void (*displayCallback)(const char *filename, int current, int total)) {
-    if (!isSDMounted()) return 0;
-
-    loadSyncProgress();
-    String today = getTodayDateString();
-    if (today.length() > 0 && syncDate != today) {
-        syncDate = today;
-        syncOffset = 0;
-        persistSyncProgress();
-    }
-
     String files[32];
     int fileCount = getUnsyncedFiles(files, 32);
-    if (fileCount == 0) return 0;
-
-    Serial.printf("[sync] Found %d unsynced log file(s)\n", fileCount);
-    String activeLogPath = syncDate.length() > 0 ? buildLogPathForDate(syncDate) : String();
-    bool activePathPresent = false;
-    for (int i = 0; i < fileCount; i++) {
-        if (files[i] == activeLogPath) {
-            activePathPresent = true;
-            break;
-        }
-    }
-    if (!activePathPresent) {
-        String inferredDate;
-        String inferredPath = inferActiveLogPathFromFiles(files, fileCount, inferredDate);
-        if (inferredPath.length() > 0) {
-            activeLogPath = inferredPath;
-            if (syncDate != inferredDate) {
-                syncDate = inferredDate;
-                syncOffset = 0;
-                persistSyncProgress();
-            }
-            Serial.printf("[sync] Boot sync inferred active log: date=%s path=%s offset=%lu\n",
-                          syncDate.c_str(), activeLogPath.c_str(), (unsigned long)syncOffset);
-        }
-    }
-
-    int synced = 0;
-    for (int i = 0; i < fileCount; i++) {
-        int lastSlash = files[i].lastIndexOf('/');
-        String filename = (lastSlash >= 0) ? files[i].substring(lastSlash + 1) : files[i];
-
-        Serial.printf("[sync] Uploading %s\n", filename.c_str());
-        if (displayCallback) {
-            displayCallback(filename.c_str(), i + 1, fileCount);
-        }
-
-        if (files[i] == activeLogPath) {
-            Serial.printf("[sync] Current-day incremental sync: date=%s path=%s startingOffset=%lu\n",
-                          syncDate.c_str(), files[i].c_str(), (unsigned long)syncOffset);
-
-            bool currentDayOk = true;
-            bool uploadedData = false;
-            while (true) {
-                SyncBatchResult batch = uploadLogBatch(files[i], syncOffset, UPLOAD_BATCH_SIZE, deviceId, mac);
-                if (!batch.ok) {
-                    currentDayOk = false;
-                    break;
-                }
-                if (!batch.hadData) {
-                    break;
-                }
-
-                uploadedData = true;
-                syncOffset += batch.bytesAdvanced;
-                persistSyncProgress();
-                Serial.printf("[sync] Current-day progress: records=%d bytesAdvanced=%lu finalOffset=%lu\n",
-                              batch.recordsUploaded,
-                              (unsigned long)batch.bytesAdvanced,
-                              (unsigned long)syncOffset);
-
-                if (batch.reachedEof) {
-                    break;
-                }
-
-                delay(BATCH_DELAY_MS);
-                yield();
-            }
-
-            if (currentDayOk && uploadedData) {
-                synced++;
-                Serial.printf("[sync] Upload OK: %s (final offset %lu)\n",
-                              filename.c_str(), (unsigned long)syncOffset);
-            } else if (currentDayOk) {
-                Serial.printf("[sync] No new data uploaded: %s (offset %lu)\n",
-                              filename.c_str(), (unsigned long)syncOffset);
-            } else {
-                Serial.printf("[sync] Upload FAILED: %s (offset remains %lu)\n",
-                              filename.c_str(), (unsigned long)syncOffset);
-            }
-            continue;
-        }
-
-        bool uploadOk = true;
-        uint32_t immutableOffset = 0;
-        bool sawData = false;
-
-        while (true) {
-            SyncBatchResult batch = uploadLogBatch(files[i], immutableOffset, UPLOAD_BATCH_SIZE, deviceId, mac);
-            if (!batch.ok) {
-                uploadOk = false;
-                break;
-            }
-            if (!batch.hadData) {
-                break;
-            }
-
-            sawData = true;
-            immutableOffset += batch.bytesAdvanced;
-            Serial.printf("[sync] Immutable log progress: path=%s records=%d bytesAdvanced=%lu offset=%lu\n",
-                          files[i].c_str(), batch.recordsUploaded,
-                          (unsigned long)batch.bytesAdvanced, (unsigned long)immutableOffset);
-
-            if (batch.reachedEof) {
-                break;
-            }
-
-            delay(BATCH_DELAY_MS);
-            yield();
-        }
-
-        if (!sawData) {
-            Serial.printf("[sync] No uploadable immutable data: %s\n", filename.c_str());
-            continue;
-        }
-
-        if (uploadOk && markFileSynced(files[i])) {
-            synced++;
-            Serial.printf("[sync] Upload OK: %s\n", filename.c_str());
-        } else if (uploadOk) {
-            Serial.printf("[sync] Upload FAILED: %s (archive rename failed)\n", filename.c_str());
-        } else {
-            Serial.printf("[sync] Upload FAILED: %s\n", filename.c_str());
-        }
-    }
-
-    return synced;
-}
-
-static bool uploadMetricsFile(const String &filePath, const String &deviceId, const String &mac) {
-    if (!isSDMounted()) return false;
-    File file = SD.open(filePath, FILE_READ);
-    if (!file) return false;
-
-    String content = file.readString();
-    file.close();
-    if (content.length() == 0) return false;
-
-    int lastSlash = filePath.lastIndexOf('/');
-    String filename = (lastSlash >= 0) ? filePath.substring(lastSlash + 1) : filePath;
-    String date = filename.substring(0, 10);
-
-    const String url = String(METRICS_ENDPOINT) + "?device_id=" + deviceId + "&mac=" + mac + "&date=" + date;
-    int httpCode = postCsv(url, content, 15000, 3);
-    return httpCode == 200;
+    return syncEntriesOfType(deviceId, mac, "log", files, fileCount, displayCallback);
 }
 
 int syncMetricsFiles(const String &deviceId, const String &mac) {
-    if (!isSDMounted()) return 0;
     String files[32];
     int fileCount = getUnsyncedMetricsFiles(files, 32);
-
-    int synced = 0;
-    for (int i = 0; i < fileCount; i++) {
-        if (uploadMetricsFile(files[i], deviceId, mac)) {
-            synced++;
-        }
-    }
-
-    return synced;
+    return syncEntriesOfType(deviceId, mac, "metrics", files, fileCount, nullptr);
 }
 
-enum SyncState {
-    SYNC_IDLE,
-    SYNC_SCANNING,
-    SYNC_CONNECTING,
-    SYNC_UPLOADING_BATCH,
-    SYNC_DISCONNECTING
-};
+void initBackgroundSync(const String &, const String &, const String &, const String &) {
+    backgroundSyncActive = false;
+    recordsSyncedToday = 0;
+}
 
-static SyncState syncState = SYNC_IDLE;
-static bool stateEntryFlag = true;
-static int idleCountdownMs = 0;
-static unsigned long connectStartMs = 0;
-static SyncBatchResult lastBatchResult = {};
+void syncTick() {}
 
-static String bgDeviceId;
-static String bgMac;
-static String bgSSID;
-static String bgPassword;
+void resetSyncOffset(int, uint8_t, uint8_t) {}
+
+void ensureSyncDate(int, uint8_t, uint8_t) {}
 
 bool backgroundSyncActive = false;
 uint32_t recordsSyncedToday = 0;
-
-static void transitionTo(SyncState newState) {
-    syncState = newState;
-    stateEntryFlag = true;
-    backgroundSyncActive = (newState != SYNC_IDLE);
-}
-
-static void resetToIdle() {
-    idleCountdownMs = BACKGROUND_SYNC_INTERVAL_S * 1000;
-    lastBatchResult = {};
-    transitionTo(SYNC_IDLE);
-}
-
-void initBackgroundSync(const String &deviceId, const String &mac, const String &ssid, const String &password) {
-    bgDeviceId = deviceId;
-    bgMac = mac;
-    bgSSID = ssid;
-    bgPassword = password;
-
-    loadSyncProgress();
-
-    String todayStr = getTodayDateString();
-    if (todayStr.length() > 0 && syncDate != todayStr) {
-        syncDate = todayStr;
-        syncOffset = 0;
-        persistSyncProgress();
-    }
-
-    recordsSyncedToday = 0;
-    resetToIdle();
-}
-
-void resetSyncOffset(int year, uint8_t month, uint8_t day) {
-    char buf[11];
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
-    syncDate = String(buf);
-    syncOffset = 0;
-    recordsSyncedToday = 0;
-    persistSyncProgress();
-}
-
-void ensureSyncDate(int year, uint8_t month, uint8_t day) {
-    char buf[11];
-    snprintf(buf, sizeof(buf), "%04d-%02d-%02d", year, month, day);
-    String desiredDate = String(buf);
-    if (syncDate != desiredDate) {
-        resetSyncOffset(year, month, day);
-    }
-}
-
-void syncTick() {
-    if (!isSDMounted()) {
-        if (backgroundSyncActive) {
-            resetToIdle();
-        }
-        return;
-    }
-
-    switch (syncState) {
-        case SYNC_IDLE: {
-            if (idleCountdownMs > 0) {
-                idleCountdownMs -= LOOP_INTERVAL_MS;
-            }
-            if (idleCountdownMs <= 0) {
-                transitionTo(SYNC_SCANNING);
-            }
-            return;
-        }
-
-        case SYNC_SCANNING: {
-            if (stateEntryFlag) {
-                stateEntryFlag = false;
-                WiFi.scanNetworks(/*async=*/true, /*show_hidden=*/false);
-                return;
-            }
-
-            int scanResult = WiFi.scanComplete();
-            if (scanResult == WIFI_SCAN_RUNNING) {
-                return;
-            }
-
-            bool found = false;
-            if (scanResult > 0) {
-                for (int i = 0; i < scanResult; i++) {
-                    if (WiFi.SSID(i) == bgSSID) {
-                        found = true;
-                        break;
-                    }
-                }
-            }
-
-            WiFi.scanDelete();
-            if (found) {
-                transitionTo(SYNC_CONNECTING);
-            } else {
-                resetToIdle();
-            }
-            return;
-        }
-
-        case SYNC_CONNECTING: {
-            if (stateEntryFlag) {
-                stateEntryFlag = false;
-                WiFi.begin(bgSSID.c_str(), bgPassword.c_str());
-                connectStartMs = millis();
-                return;
-            }
-
-            if (WiFi.status() == WL_CONNECTED) {
-                transitionTo(SYNC_UPLOADING_BATCH);
-                return;
-            }
-
-            if (millis() - connectStartMs > BACKGROUND_SYNC_CONNECT_TIMEOUT_MS) {
-                WiFi.disconnect();
-                resetToIdle();
-            }
-            return;
-        }
-
-        case SYNC_UPLOADING_BATCH: {
-            if (sdBusy) return;
-
-            if (WiFi.status() != WL_CONNECTED) {
-                resetToIdle();
-                return;
-            }
-
-            if (syncDate.length() == 0) {
-                transitionTo(SYNC_DISCONNECTING);
-                return;
-            }
-
-            String logPath = buildLogPathForDate(syncDate);
-            Serial.printf("[sync] Background sync date=%s path=%s startingOffset=%lu\n",
-                          syncDate.c_str(), logPath.c_str(), (unsigned long)syncOffset);
-            lastBatchResult = uploadLogBatch(logPath, syncOffset, BACKGROUND_SYNC_BATCH_SIZE, bgDeviceId, bgMac);
-
-            if (!lastBatchResult.ok) {
-                Serial.printf("[sync] Background sync failed, finalOffset=%lu\n", (unsigned long)syncOffset);
-                transitionTo(SYNC_DISCONNECTING);
-                return;
-            }
-
-            if (!lastBatchResult.hadData) {
-                Serial.printf("[sync] Background sync caught up, finalOffset=%lu\n", (unsigned long)syncOffset);
-                transitionTo(SYNC_DISCONNECTING);
-                return;
-            }
-
-            syncOffset += lastBatchResult.bytesAdvanced;
-            recordsSyncedToday += (uint32_t)lastBatchResult.recordsUploaded;
-            persistSyncProgress();
-            Serial.printf("[sync] Background batch committed: records=%d bytesAdvanced=%lu finalOffset=%lu\n",
-                          lastBatchResult.recordsUploaded,
-                          (unsigned long)lastBatchResult.bytesAdvanced,
-                          (unsigned long)syncOffset);
-
-            if (lastBatchResult.reachedEof) {
-                transitionTo(SYNC_DISCONNECTING);
-            } else {
-                delay(BATCH_DELAY_MS);
-            }
-            return;
-        }
-
-        case SYNC_DISCONNECTING: {
-            WiFi.disconnect();
-            resetToIdle();
-            return;
-        }
-    }
-}

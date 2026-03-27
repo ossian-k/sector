@@ -42,7 +42,7 @@ static uint32_t loopMsThisSecond = 0;
 
 // Current date tracking for day rollover
 static int currentYear = 0;
-static uint8_t currentMonth = 0, currentDay = 0;
+static uint8_t currentMonth = 0, currentDay = 0, currentHour = 0;
 
 // ── Boot Error Handler ───────────────────────────────────────────────
 static void bootError(const char *msg, int flashCount) {
@@ -115,10 +115,11 @@ static bool powerLossAbortCheck() {
 }
 
 // ── Day rollover check ──────────────────────────────────────────────
-static bool isNewDay(const GPSRecord &gps) {
+static bool isNewLogSegment(const GPSRecord &gps) {
     if (!gps.gps_valid || gps.year == 0) return false;
     if (currentYear == 0) return false;  // Not initialised yet
-    return (gps.day != currentDay || gps.month != currentMonth || gps.year != currentYear);
+    return (gps.day != currentDay || gps.month != currentMonth ||
+            gps.year != currentYear || gps.hour != currentHour);
 }
 
 static bool isPlausibleDate(int year, int month, int day) {
@@ -131,6 +132,7 @@ static void setFallbackLogDate() {
     currentYear = 2026;
     currentMonth = 1;
     currentDay = 1;
+    currentHour = 0;
 }
 
 // ── Sync RTC from GPS UTC time ──────────────────────────────────────
@@ -344,6 +346,7 @@ void setup() {
             currentYear = initialRecord.year;
             currentMonth = initialRecord.month;
             currentDay = initialRecord.day;
+            currentHour = initialRecord.hour;
         } else {
             Serial.println("WARNING: GPS fix acquired without a valid date, using fallback log date");
             setFallbackLogDate();
@@ -360,11 +363,13 @@ void setup() {
             currentYear = timeinfo.tm_year + 1900;
             currentMonth = timeinfo.tm_mon + 1;
             currentDay = timeinfo.tm_mday;
+            currentHour = timeinfo.tm_hour;
         } else {
             // Fallback: use a placeholder date — will correct when fix acquired
             currentYear = 2026;
             currentMonth = 1;
             currentDay = 1;
+            currentHour = 0;
         }
 
         if (!isPlausibleDate(currentYear, currentMonth, currentDay)) {
@@ -384,7 +389,7 @@ void setup() {
     ensureSyncDate(currentYear, currentMonth, currentDay);
     if (sdAvailable) {
         setMetricsDate(currentYear, currentMonth, currentDay);
-        currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
+        currentLogPath = getLogPath(currentYear, currentMonth, currentDay, currentHour);
         Serial.printf("Logging to: %s\n", currentLogPath.c_str());
     } else {
         Serial.println("Logging disabled — no SD card");
@@ -429,18 +434,26 @@ void loop() {
     // Update date tracking from fresh GPS samples only
     if (gpsRecord.fresh_update && gpsRecord.gps_valid && gpsRecord.year > 2000) {
         // ── Day rollover check ───────────────────────────────────────
-        if (isNewDay(gpsRecord)) {
-            Serial.println("Day rollover detected");
-            if (sdAvailable) saveMetrics();
-            resetDailyMetrics();
+        if (isNewLogSegment(gpsRecord)) {
+            bool newDay = (gpsRecord.day != currentDay ||
+                           gpsRecord.month != currentMonth ||
+                           gpsRecord.year != currentYear);
+            Serial.println(newDay ? "Day rollover detected" : "Hour rollover detected");
+            if (sdAvailable && newDay) saveMetrics();
+            if (newDay) resetDailyMetrics();
             currentYear = gpsRecord.year;
             currentMonth = gpsRecord.month;
             currentDay = gpsRecord.day;
-            setMetricsDate(currentYear, currentMonth, currentDay);
+            currentHour = gpsRecord.hour;
+            if (newDay) {
+                setMetricsDate(currentYear, currentMonth, currentDay);
+            }
             if (sdAvailable) {
                 closeLogFile();
-                currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
-                resetSyncOffset(currentYear, currentMonth, currentDay);
+                currentLogPath = getLogPath(currentYear, currentMonth, currentDay, currentHour);
+                if (newDay) {
+                    resetSyncOffset(currentYear, currentMonth, currentDay);
+                }
             }
         }
     }

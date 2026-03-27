@@ -15,6 +15,17 @@ database_name = "sector-prod-db"
 database_id = "21542517-1215-460d-bf79-301ec800ebb9"
 migrations_dir = "migrations"
 
+[[r2_buckets]]
+binding = "RAW_UPLOADS"
+bucket_name = "sector-raw-uploads"
+
+[[queues.producers]]
+binding = "UPLOAD_INGEST_QUEUE"
+queue = "sector-upload-ingest"
+
+[[queues.consumers]]
+queue = "sector-upload-ingest"
+
 # Secrets — set via `wrangler secret put` (never add values here):
 #   API_KEY              — optional: protects /sync and /metrics ingest endpoints
 #   MOTHERDUCK_TOKEN     — MotherDuck authentication token
