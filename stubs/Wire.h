@@ -6,10 +6,14 @@
 
 class TwoWire {
 public:
+    void begin() {}
     void begin(int /*sda*/, int /*scl*/) {}
+    void setClock(uint32_t /*clock*/) {}
     void beginTransmission(uint8_t /*addr*/) {}
     void write(uint8_t /*val*/) {}
-    uint8_t endTransmission() { return 0; }
+    uint8_t endTransmission(bool /*stop*/ = true) { return 0; }
+    uint8_t requestFrom(uint8_t /*addr*/, uint8_t len) { return len; }
+    int read() { return 0; }
 };
 
 extern TwoWire Wire;

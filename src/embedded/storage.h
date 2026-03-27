@@ -27,7 +27,17 @@ String getLogPath(int year, uint8_t month, uint8_t day);
 // Get the metrics file path for a given date: /logs/YYYY-MM-DD.metrics
 String getMetricsPath(int year, uint8_t month, uint8_t day);
 
-// Write a single CSV record to the log file (open, append, close pattern).
+// Open (or reopen) the log file for persistent appending.
+// Must be called before writeRecord(). Call again on day rollover.
+bool openLogFile(const String &logPath);
+
+// Flush the log file to SD — call on shutdown or day rollover.
+void flushLogFile();
+
+// Flush and close the log file — call before deep sleep.
+void closeLogFile();
+
+// Write a single CSV record to the open log file.
 // Stored plaintext columns: seq,timestamp,latitude,longitude,altitude_m,
 // speed_mph,heading_deg,satellites,hdop,max_g,max_lateral_g,rms_vibration,
 // avg_g,gps_valid,avg_x,avg_y,avg_z

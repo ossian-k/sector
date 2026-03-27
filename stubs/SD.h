@@ -44,6 +44,8 @@ static int          _mock_dir_entry_pos   = 0;
 static char _mock_rename_src[256] = {};
 static char _mock_rename_dst[256] = {};
 static bool _mock_rename_called   = false;
+static bool _mock_rename_result   = true;
+static bool _mock_exists_result   = false;
 
 // ── File ─────────────────────────────────────────────────────────────
 
@@ -155,7 +157,7 @@ public:
 
     bool begin(uint8_t /*cs*/)                    { return true;       }
     bool begin(uint8_t /*cs*/, SPIClass& /*spi*/) { return true;       }
-    bool exists(const char* /*p*/)                { return false;      }
+    bool exists(const char* /*p*/)                { return _mock_exists_result; }
     bool mkdir (const char* /*p*/)                { return true;       }
 
     bool rename(const char* src, const char* dst) {
@@ -164,7 +166,7 @@ public:
         strncpy(_mock_rename_dst, dst, sizeof(_mock_rename_dst) - 1);
         _mock_rename_dst[sizeof(_mock_rename_dst) - 1] = '\0';
         _mock_rename_called = true;
-        return true;
+        return _mock_rename_result;
     }
 
     uint64_t totalBytes()   { return 8ULL << 30; }
@@ -182,6 +184,8 @@ public:
         _mock_rename_src[0]   = '\0';
         _mock_rename_dst[0]   = '\0';
         _mock_rename_called   = false;
+        _mock_rename_result   = true;
+        _mock_exists_result   = false;
     }
 };
 

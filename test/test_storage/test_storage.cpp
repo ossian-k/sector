@@ -139,11 +139,18 @@ void test_get_unsynced_files_max_cap() {
 
 void test_mark_file_synced_rename() {
     // SD.reset() already called; _mock_rename_called starts false.
-    markFileSynced("/logs/2026-03-18.log");
+    TEST_ASSERT_TRUE(markFileSynced("/logs/2026-03-18.log"));
 
     TEST_ASSERT_TRUE(_mock_rename_called);
     TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18.log",        _mock_rename_src);
     TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18.log.synced", _mock_rename_dst);
+}
+
+void test_mark_file_synced_fails_if_synced_target_exists() {
+    _mock_exists_result = true;
+
+    TEST_ASSERT_FALSE(markFileSynced("/logs/2026-03-18.log"));
+    TEST_ASSERT_FALSE(_mock_rename_called);
 }
 
 // ── Tests: getUnsyncedMetricsFiles ───────────────────────────────────
@@ -250,6 +257,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_get_unsynced_files_paths);
     RUN_TEST(test_get_unsynced_files_max_cap);
     RUN_TEST(test_mark_file_synced_rename);
+    RUN_TEST(test_mark_file_synced_fails_if_synced_target_exists);
     RUN_TEST(test_get_unsynced_metrics_files);
     RUN_TEST(test_write_record_column_count);
     RUN_TEST(test_write_record_sdbusy_cleared);

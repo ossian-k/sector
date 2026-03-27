@@ -154,9 +154,11 @@ async function handleSync(request, db) {
   });
   const records = [];
   let skipped = 0;
+  let invalidSkipped = 0;
   let firstInvalid = null;
 
   const rejectLine = (reason, line, extra = {}) => {
+    invalidSkipped++;
     skipped++;
     if (!firstInvalid) {
       firstInvalid = {
@@ -328,12 +330,17 @@ async function handleSync(request, db) {
     );
   }
 
+  const duplicateSkipped = records.length - inserted;
+  skipped += duplicateSkipped;
+
   console.log("/sync ingest complete", {
     deviceId,
     mac,
     lineCount: lines.length,
     parsed: records.length,
     inserted,
+    invalidSkipped,
+    duplicateSkipped,
     skipped,
   });
 

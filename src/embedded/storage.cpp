@@ -19,6 +19,7 @@ static uint32_t nextRecordSequence = 1;
 static bool sdMounted = true;
 #else
 static bool sdMounted = false;
+static File logFile;
 #endif
 
 static bool buildRecordEpochMs(const GPSRecord &gps, int64_t &epochMsOut) {
@@ -39,18 +40,23 @@ static bool buildRecordEpochMs(const GPSRecord &gps, int64_t &epochMsOut) {
         }
     }
 
+    // No GPS time — use monotonic dead-reckoning from the last logged timestamp.
+    // getLocalTime() gives only second resolution and millis() % 1000 is not
+    // aligned to the RTC second boundary, causing uneven gaps. Dead-reckoning
+    // produces clean 100ms-spaced timestamps for IMU-only records.
+    if (lastLoggedEpochMs >= 0) {
+        epochMsOut = lastLoggedEpochMs + LOOP_INTERVAL_MS;
+        return true;
+    }
+
+    // No previous record either — fall back to RTC for the very first record.
     struct tm rtcTime = {};
     if (getLocalTime(&rtcTime, 0)) {
         time_t epoch = mktime(&rtcTime);
         if (epoch >= 0) {
-            epochMsOut = ((int64_t)epoch * 1000LL) + (int64_t)(millis() % 1000UL);
+            epochMsOut = ((int64_t)epoch * 1000LL);
             return true;
         }
-    }
-
-    if (lastLoggedEpochMs >= 0) {
-        epochMsOut = lastLoggedEpochMs + LOOP_INTERVAL_MS;
-        return true;
     }
 
     return false;
@@ -180,14 +186,40 @@ bool initEncryption(const String &aesKeyHex) {
 }
 #endif
 
+bool openLogFile(const String &logPath) {
+#ifdef UNIT_TEST
+    return true;
+#else
+    if (logFile) logFile.close();
+    logFile = SD.open(logPath, FILE_APPEND);
+    return (bool)logFile;
+#endif
+}
+
+void flushLogFile() {
+#ifndef UNIT_TEST
+    if (logFile) logFile.flush();
+#endif
+}
+
+void closeLogFile() {
+#ifndef UNIT_TEST
+    if (logFile) {
+        logFile.flush();
+        logFile.close();
+    }
+#endif
+}
+
 bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel) {
     if (!sdMounted) return false;
-    sdBusy = true;
+#ifdef UNIT_TEST
     File file = SD.open(logPath, FILE_APPEND);
-    if (!file) {
-        sdBusy = false;
-        return false;
-    }
+    if (!file) return false;
+#else
+    (void)logPath;
+    if (!logFile) return false;
+#endif
 
     char timestamp[32];
     int64_t epochMs = 0;
@@ -198,9 +230,7 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
         lastLoggedEpochMs = epochMs;
         formatEpochMsIso8601(epochMs, timestamp, sizeof(timestamp));
     } else {
-        snprintf(timestamp, sizeof(timestamp), "%04d-%02d-%02dT%02d:%02d:%02d.%02d0Z",
-                 gps.year, gps.month, gps.day,
-                 gps.hour, gps.minute, gps.second, gps.centisecond);
+        return false;
     }
 
     uint32_t seq = nextRecordSequence++;
@@ -221,8 +251,9 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
                 accel.valid ? accel.avg_y : 0.0f,
                 accel.valid ? accel.avg_z : 0.0f);
     if (ptLen < 0 || ptLen >= (int)sizeof(plaintext)) {
+#ifdef UNIT_TEST
         file.close();
-        sdBusy = false;
+#endif
         return false;
     }
 
@@ -261,14 +292,15 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     ctLenBuf[0] = (uint8_t)(totalPtLen & 0xFF);
     ctLenBuf[1] = (uint8_t)((totalPtLen >> 8) & 0xFF);
 
-    file.write(ctLenBuf, 2);
-    file.write(nonce, GCM_NONCE_LEN);
-    file.write(ciphertext, totalPtLen);
-    file.write(tag, GCM_TAG_LEN);
+    logFile.write(ctLenBuf, 2);
+    logFile.write(nonce, GCM_NONCE_LEN);
+    logFile.write(ciphertext, totalPtLen);
+    logFile.write(tag, GCM_TAG_LEN);
 #endif
 
+#ifdef UNIT_TEST
     file.close();
-    sdBusy = false;
+#endif
     return true;
 }
 
@@ -391,7 +423,9 @@ int getUnsyncedFiles(String *paths, int maxFiles) {
 bool markFileSynced(const String &logPath) {
     if (!sdMounted) return false;
     String syncedPath = logPath + ".synced";
-    // SD library rename: remove leading slash issues
+    if (SD.exists(syncedPath.c_str())) {
+        return false;
+    }
     return SD.rename(logPath.c_str(), syncedPath.c_str());
 }
 

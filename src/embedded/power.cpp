@@ -2,6 +2,7 @@
 #include "config.h"
 #include "metrics.h"
 #include "display.h"
+#include "storage.h"
 #include <esp_sleep.h>
 
 bool initPower() {
@@ -28,6 +29,19 @@ void ledOff() {
     digitalWrite(LED_PIN, HIGH);  // Active LOW
 }
 
+void updateLoggingLed(bool logWriteSucceeded) {
+    static bool loggingLedOn = false;
+
+    if (logWriteSucceeded) {
+        if (loggingLedOn) {
+            ledOff();
+        } else {
+            ledOn();
+        }
+        loggingLedOn = !loggingLedOn;
+    }
+}
+
 void ledFlashPattern(int count) {
     if (count == 0) {
         // Slow flash — 500ms on/off (waiting for GPS fix)
@@ -48,8 +62,11 @@ void ledFlashPattern(int count) {
 }
 
 void executeShutdown() {
+    closeLogFile();
     saveMetrics();
+    ledOn();  // Solid LED indicates SD writes completed before sleep
     displayShutdown(readVoltage());
+    delay(SHUTDOWN_DISPLAY_HOLD_MS);
     ledOff();
     esp_deep_sleep_start();
 }

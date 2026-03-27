@@ -12,6 +12,7 @@ unsigned long _mock_millis_val = 0;
 
 // ── Stubs for functions called by power.cpp but defined elsewhere ─────────────
 void saveMetrics() {}
+void closeLogFile() {}
 
 // display.cpp is pulled in transitively via power.cpp → display.h
 #include "display.cpp"

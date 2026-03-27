@@ -13,6 +13,7 @@ bool isPowerLost();
 // LED control (active LOW on GPIO 8)
 void ledOn();
 void ledOff();
+void updateLoggingLed(bool logWriteSucceeded);
 
 // LED flash patterns for status/error indication
 // count=0 means slow flash (GPS waiting); count=N means N flashes + 1s pause (error)
@@ -22,5 +23,5 @@ void ledFlashPattern(int count);
 // Returns voltage in volts (e.g. 5.0 = healthy, <4.1 = power loss)
 float readVoltage();
 
-// Execute clean shutdown: show shutdown screen, saveMetrics(), then deep sleep
+// Execute clean shutdown: flush SD writes, briefly show shutdown screen, then deep sleep
 void executeShutdown();

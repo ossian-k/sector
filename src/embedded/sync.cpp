@@ -7,8 +7,7 @@
 #include <SD.h>
 #include <Preferences.h>
 #include <time.h>
-
-// ── Boot sync helpers ─────────────────────────────────────────────────
+#include <ctype.h>
 
 bool connectWiFi(const String &ssid, const String &password) {
     WiFi.mode(WIFI_STA);
@@ -51,6 +50,94 @@ static void addSyncHeaders(HTTPClient &http) {
     }
 }
 
+struct SyncBatchResult {
+    bool ok = false;
+    bool reachedEof = false;
+    bool hadData = false;
+    int inserted = 0;
+    int skipped = 0;
+    uint32_t bytesAdvanced = 0;
+    int recordsUploaded = 0;
+    String responseBody;
+};
+
+static uint32_t syncOffset = 0;
+static String syncDate = "";
+
+static String buildLogPathForDate(const String &date) {
+    return String(LOG_DIR) + "/" + date + LOG_EXTENSION;
+}
+
+static String getTodayDateString() {
+    struct tm timeinfo = {};
+    if (!getLocalTime(&timeinfo, 0)) {
+        return String();
+    }
+
+    char buf[11];
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
+             timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
+    return String(buf);
+}
+
+static void loadSyncProgress() {
+    Preferences prefs;
+    prefs.begin(NVS_NAMESPACE, true);
+    syncDate = prefs.getString(NVS_KEY_SYNC_DATE, "");
+    syncOffset = prefs.getUInt(NVS_KEY_SYNC_OFFSET, 0);
+    prefs.end();
+}
+
+static void persistSyncProgress() {
+    Preferences prefs;
+    prefs.begin(NVS_NAMESPACE, false);
+    prefs.putString(NVS_KEY_SYNC_DATE, syncDate);
+    prefs.putUInt(NVS_KEY_SYNC_OFFSET, syncOffset);
+    prefs.end();
+}
+
+static bool extractJsonInt(const String &json, const char *key, int &valueOut) {
+    String pattern = String("\"") + key + "\"";
+    const char *jsonStr = json.c_str();
+    const char *keyPosPtr = strstr(jsonStr, pattern.c_str());
+    if (keyPosPtr == nullptr) return false;
+    size_t keyPos = (size_t)(keyPosPtr - jsonStr);
+
+    const char *colonPosPtr = strchr(jsonStr + keyPos + pattern.length(), ':');
+    if (colonPosPtr == nullptr) return false;
+    size_t colonPos = (size_t)(colonPosPtr - jsonStr);
+
+    size_t pos = colonPos + 1;
+    while (pos < json.length() && isspace((unsigned char)json[pos])) {
+        pos++;
+    }
+    if (pos >= json.length()) return false;
+
+    bool negative = false;
+    if (json[pos] == '-') {
+        negative = true;
+        pos++;
+    }
+    if (pos >= json.length() || !isdigit((unsigned char)json[pos])) {
+        return false;
+    }
+
+    long value = 0;
+    while (pos < json.length() && isdigit((unsigned char)json[pos])) {
+        value = (value * 10L) + (json[pos] - '0');
+        pos++;
+    }
+
+    valueOut = negative ? -(int)value : (int)value;
+    return true;
+}
+
+static bool parseSyncResponseBody(const String &body, int &insertedOut, int &skippedOut) {
+    if (body.length() == 0) return false;
+    return extractJsonInt(body, "inserted", insertedOut) &&
+           extractJsonInt(body, "skipped", skippedOut);
+}
+
 static int postCsv(const String &url, const String &body, uint32_t timeoutMs, uint8_t maxAttempts,
                    String *responseBody = nullptr) {
     int lastCode = 0;
@@ -90,109 +177,202 @@ static int postCsv(const String &url, const String &body, uint32_t timeoutMs, ui
     return lastCode;
 }
 
-// Upload a single .log file in 500-record batches via chunked HTTP
-static bool uploadLogFile(const String &filePath, const String &deviceId, const String &mac) {
-    if (!isSDMounted()) return false;
-    File file = SD.open(filePath, FILE_READ);
-    if (!file) return false;
+static SyncBatchResult uploadLogBatch(const String &logPath, uint32_t startOffset, int batchSize,
+                                      const String &deviceId, const String &mac) {
+    SyncBatchResult result = {};
+    if (!isSDMounted()) return result;
 
-    int recordCount = 0;
-    String batch = "";
-    batch.reserve(UPLOAD_BATCH_SIZE * 140);  // ~140 bytes per record estimate
-    bool success = true;
+    Serial.printf("[sync] Active log path=%s startOffset=%lu batchSize=%d\n",
+                  logPath.c_str(), (unsigned long)startOffset, batchSize);
 
-    while (file.available()) {
+    File file = SD.open(logPath, FILE_READ);
+    if (!file) {
+        Serial.printf("[sync] Failed to open log: %s\n", logPath.c_str());
+        return result;
+    }
+
+    file.seek(startOffset);
+    if (!file.available()) {
+        result.ok = true;
+        result.reachedEof = true;
+        file.close();
+        if (startOffset == 0) {
+            Serial.printf("[sync] Empty log file, skipping upload: %s\n", logPath.c_str());
+        }
+        return result;
+    }
+
+    String batch;
+    batch.reserve(batchSize * 140);
+    uint32_t batchStart = file.position();
+
+    while (file.available() && result.recordsUploaded < batchSize) {
         char decrypted[256];
         int len = readAndDecryptRecord(file, decrypted, sizeof(decrypted));
         if (len < 0) break;
 
         if (batch.length() > 0) batch += "\n";
         batch += String(decrypted);
-        recordCount++;
+        result.recordsUploaded++;
 
-        if (recordCount % YIELD_EVERY_RECORDS == 0) {
-            yield();
-        }
-
-        if (recordCount >= UPLOAD_BATCH_SIZE) {
-            // Send this batch
-            const String url = String(SYNC_ENDPOINT) + "?device_id=" + deviceId + "&mac=" + mac;
-            String responseBody;
-            int httpCode = postCsv(url, batch, 30000, 3, &responseBody);
-
-            if (httpCode == 200) {
-                if (responseBody.length() > 0) {
-                    Serial.printf("[sync] Batch OK: %s\n", responseBody.c_str());
-                }
-            } else {
-                if (httpCode > 0) {
-                    Serial.printf("[sync] HTTP %d on batch upload\n", httpCode);
-                    if (responseBody.length() > 0) {
-                        Serial.printf("[sync] Response: %s\n", responseBody.c_str());
-                    }
-                }
-                success = false;
-                break;
-            }
-
-            batch = "";
-            recordCount = 0;
-            delay(BATCH_DELAY_MS);  // 200ms between batches for CF free tier
+        if (result.recordsUploaded % YIELD_EVERY_RECORDS == 0) {
             yield();
         }
     }
 
-    // Send remaining records
-    if (success && recordCount > 0) {
-        const String url = String(SYNC_ENDPOINT) + "?device_id=" + deviceId + "&mac=" + mac;
-        String responseBody;
-        int httpCode = postCsv(url, batch, 30000, 3, &responseBody);
-
-        if (httpCode == 200) {
-            if (responseBody.length() > 0) {
-                Serial.printf("[sync] Final batch OK: %s\n", responseBody.c_str());
-            }
-        } else {
-            if (httpCode > 0) {
-                Serial.printf("[sync] HTTP %d on final batch upload\n", httpCode);
-                if (responseBody.length() > 0) {
-                    Serial.printf("[sync] Response: %s\n", responseBody.c_str());
-                }
-            }
-            success = false;
-        }
-    }
-
+    result.bytesAdvanced = file.position() - batchStart;
+    result.reachedEof = !file.available();
+    result.hadData = (result.recordsUploaded > 0);
     file.close();
-    return success;
+
+    if (!result.hadData) {
+        result.ok = true;
+        return result;
+    }
+
+    const String url = String(SYNC_ENDPOINT) + "?device_id=" + deviceId + "&mac=" + mac;
+    int httpCode = postCsv(url, batch, 30000, 3, &result.responseBody);
+    Serial.printf("[sync] Worker response JSON: %s\n",
+                  result.responseBody.length() > 0 ? result.responseBody.c_str() : "<empty>");
+
+    if (httpCode != 200) {
+        if (httpCode > 0) {
+            Serial.printf("[sync] HTTP %d on batch upload\n", httpCode);
+        }
+        return result;
+    }
+
+    if (!parseSyncResponseBody(result.responseBody, result.inserted, result.skipped)) {
+        Serial.printf("[sync] Sync response invalid: missing numeric inserted/skipped\n");
+        return result;
+    }
+
+    if ((result.inserted + result.skipped) != result.recordsUploaded) {
+        Serial.printf("[sync] Sync response invalid: inserted(%d) + skipped(%d) != recordsUploaded(%d)\n",
+                      result.inserted, result.skipped, result.recordsUploaded);
+        return result;
+    }
+
+    result.ok = true;
+    Serial.printf("[sync] Batch confirmed: records=%d inserted=%d skipped=%d bytesAdvanced=%lu reachedEof=%d\n",
+                  result.recordsUploaded, result.inserted, result.skipped,
+                  (unsigned long)result.bytesAdvanced, result.reachedEof ? 1 : 0);
+    return result;
 }
 
 int syncLogFiles(const String &deviceId, const String &mac,
                  void (*displayCallback)(const char *filename, int current, int total)) {
     if (!isSDMounted()) return 0;
+
+    loadSyncProgress();
+    String today = getTodayDateString();
+    if (today.length() > 0 && syncDate != today) {
+        syncDate = today;
+        syncOffset = 0;
+        persistSyncProgress();
+    }
+
     String files[32];
     int fileCount = getUnsyncedFiles(files, 32);
-
     if (fileCount == 0) return 0;
 
     Serial.printf("[sync] Found %d unsynced log file(s)\n", fileCount);
+    String activeLogPath = syncDate.length() > 0 ? buildLogPathForDate(syncDate) : String();
 
     int synced = 0;
     for (int i = 0; i < fileCount; i++) {
-        // Extract filename from path for display
         int lastSlash = files[i].lastIndexOf('/');
         String filename = (lastSlash >= 0) ? files[i].substring(lastSlash + 1) : files[i];
 
         Serial.printf("[sync] Uploading %s\n", filename.c_str());
-
         if (displayCallback) {
             displayCallback(filename.c_str(), i + 1, fileCount);
         }
 
-        if (uploadLogFile(files[i], deviceId, mac)) {
-            markFileSynced(files[i]);
+        if (files[i] == activeLogPath) {
+            Serial.printf("[sync] Current-day incremental sync: date=%s path=%s startingOffset=%lu\n",
+                          syncDate.c_str(), files[i].c_str(), (unsigned long)syncOffset);
+
+            bool currentDayOk = true;
+            bool uploadedData = false;
+            while (true) {
+                SyncBatchResult batch = uploadLogBatch(files[i], syncOffset, UPLOAD_BATCH_SIZE, deviceId, mac);
+                if (!batch.ok) {
+                    currentDayOk = false;
+                    break;
+                }
+                if (!batch.hadData) {
+                    break;
+                }
+
+                uploadedData = true;
+                syncOffset += batch.bytesAdvanced;
+                persistSyncProgress();
+                Serial.printf("[sync] Current-day progress: records=%d bytesAdvanced=%lu finalOffset=%lu\n",
+                              batch.recordsUploaded,
+                              (unsigned long)batch.bytesAdvanced,
+                              (unsigned long)syncOffset);
+
+                if (batch.reachedEof) {
+                    break;
+                }
+
+                delay(BATCH_DELAY_MS);
+                yield();
+            }
+
+            if (currentDayOk && uploadedData) {
+                synced++;
+                Serial.printf("[sync] Upload OK: %s (final offset %lu)\n",
+                              filename.c_str(), (unsigned long)syncOffset);
+            } else if (currentDayOk) {
+                Serial.printf("[sync] No new data uploaded: %s (offset %lu)\n",
+                              filename.c_str(), (unsigned long)syncOffset);
+            } else {
+                Serial.printf("[sync] Upload FAILED: %s (offset remains %lu)\n",
+                              filename.c_str(), (unsigned long)syncOffset);
+            }
+            continue;
+        }
+
+        bool uploadOk = true;
+        uint32_t immutableOffset = 0;
+        bool sawData = false;
+
+        while (true) {
+            SyncBatchResult batch = uploadLogBatch(files[i], immutableOffset, UPLOAD_BATCH_SIZE, deviceId, mac);
+            if (!batch.ok) {
+                uploadOk = false;
+                break;
+            }
+            if (!batch.hadData) {
+                break;
+            }
+
+            sawData = true;
+            immutableOffset += batch.bytesAdvanced;
+            Serial.printf("[sync] Immutable log progress: path=%s records=%d bytesAdvanced=%lu offset=%lu\n",
+                          files[i].c_str(), batch.recordsUploaded,
+                          (unsigned long)batch.bytesAdvanced, (unsigned long)immutableOffset);
+
+            if (batch.reachedEof) {
+                break;
+            }
+
+            delay(BATCH_DELAY_MS);
+            yield();
+        }
+
+        if (!sawData) {
+            Serial.printf("[sync] Empty immutable log skipped: %s\n", filename.c_str());
+            continue;
+        }
+
+        if (uploadOk && markFileSynced(files[i])) {
             synced++;
             Serial.printf("[sync] Upload OK: %s\n", filename.c_str());
+        } else if (uploadOk) {
+            Serial.printf("[sync] Upload FAILED: %s (archive rename failed)\n", filename.c_str());
         } else {
             Serial.printf("[sync] Upload FAILED: %s\n", filename.c_str());
         }
@@ -201,7 +381,6 @@ int syncLogFiles(const String &deviceId, const String &mac,
     return synced;
 }
 
-// Upload a single .metrics file
 static bool uploadMetricsFile(const String &filePath, const String &deviceId, const String &mac) {
     if (!isSDMounted()) return false;
     File file = SD.open(filePath, FILE_READ);
@@ -209,17 +388,14 @@ static bool uploadMetricsFile(const String &filePath, const String &deviceId, co
 
     String content = file.readString();
     file.close();
-
     if (content.length() == 0) return false;
 
-    // Extract date from filename: /logs/YYYY-MM-DD.metrics
     int lastSlash = filePath.lastIndexOf('/');
     String filename = (lastSlash >= 0) ? filePath.substring(lastSlash + 1) : filePath;
-    String date = filename.substring(0, 10);  // YYYY-MM-DD
+    String date = filename.substring(0, 10);
 
     const String url = String(METRICS_ENDPOINT) + "?device_id=" + deviceId + "&mac=" + mac + "&date=" + date;
     int httpCode = postCsv(url, content, 15000, 3);
-
     return httpCode == 200;
 }
 
@@ -238,16 +414,11 @@ int syncMetricsFiles(const String &deviceId, const String &mac) {
     return synced;
 }
 
-// ── Background sync state machine ────────────────────────────────────
-
 enum SyncState {
     SYNC_IDLE,
     SYNC_SCANNING,
     SYNC_CONNECTING,
-    SYNC_READING_BATCH,
-    SYNC_UPLOADING,
-    SYNC_CONFIRMING,
-    SYNC_ADVANCING_OFFSET,
+    SYNC_UPLOADING_BATCH,
     SYNC_DISCONNECTING
 };
 
@@ -255,24 +426,13 @@ static SyncState syncState = SYNC_IDLE;
 static bool stateEntryFlag = true;
 static int idleCountdownMs = 0;
 static unsigned long connectStartMs = 0;
+static SyncBatchResult lastBatchResult = {};
 
-// Batch state
-static String *batchBuffer = nullptr;
-static uint32_t batchByteCount = 0;
-static int batchRecordCount = 0;
-static int bgHttpCode = 0;
-
-// Credentials
 static String bgDeviceId;
 static String bgMac;
 static String bgSSID;
 static String bgPassword;
 
-// NVS sync progress
-static uint32_t syncOffset = 0;
-static String syncDate = "";
-
-// Public state
 bool backgroundSyncActive = false;
 uint32_t recordsSyncedToday = 0;
 
@@ -284,10 +444,7 @@ static void transitionTo(SyncState newState) {
 
 static void resetToIdle() {
     idleCountdownMs = BACKGROUND_SYNC_INTERVAL_S * 1000;
-    if (batchBuffer != nullptr) {
-        delete batchBuffer;
-        batchBuffer = nullptr;
-    }
+    lastBatchResult = {};
     transitionTo(SYNC_IDLE);
 }
 
@@ -297,29 +454,13 @@ void initBackgroundSync(const String &deviceId, const String &mac, const String 
     bgSSID = ssid;
     bgPassword = password;
 
-    // Load NVS sync progress
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, true);
-    syncDate = prefs.getString(NVS_KEY_SYNC_DATE, "");
-    syncOffset = prefs.getUInt(NVS_KEY_SYNC_OFFSET, 0);
-    prefs.end();
+    loadSyncProgress();
 
-    // Reset offset if sync_date doesn't match today
-    struct tm timeinfo;
-    if (getLocalTime(&timeinfo, 0)) {
-        char buf[11];
-        snprintf(buf, sizeof(buf), "%04d-%02d-%02d",
-                 timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday);
-        String todayStr = String(buf);
-        if (syncDate != todayStr) {
-            syncDate = todayStr;
-            syncOffset = 0;
-            Preferences prefsW;
-            prefsW.begin(NVS_NAMESPACE, false);
-            prefsW.putString(NVS_KEY_SYNC_DATE, syncDate);
-            prefsW.putUInt(NVS_KEY_SYNC_OFFSET, 0);
-            prefsW.end();
-        }
+    String todayStr = getTodayDateString();
+    if (todayStr.length() > 0 && syncDate != todayStr) {
+        syncDate = todayStr;
+        syncOffset = 0;
+        persistSyncProgress();
     }
 
     recordsSyncedToday = 0;
@@ -332,12 +473,7 @@ void resetSyncOffset(int year, uint8_t month, uint8_t day) {
     syncDate = String(buf);
     syncOffset = 0;
     recordsSyncedToday = 0;
-
-    Preferences prefs;
-    prefs.begin(NVS_NAMESPACE, false);
-    prefs.putString(NVS_KEY_SYNC_DATE, syncDate);
-    prefs.putUInt(NVS_KEY_SYNC_OFFSET, 0);
-    prefs.end();
+    persistSyncProgress();
 }
 
 void ensureSyncDate(int year, uint8_t month, uint8_t day) {
@@ -358,7 +494,6 @@ void syncTick() {
     }
 
     switch (syncState) {
-
         case SYNC_IDLE: {
             if (idleCountdownMs > 0) {
                 idleCountdownMs -= LOOP_INTERVAL_MS;
@@ -375,10 +510,12 @@ void syncTick() {
                 WiFi.scanNetworks(/*async=*/true, /*show_hidden=*/false);
                 return;
             }
+
             int scanResult = WiFi.scanComplete();
             if (scanResult == WIFI_SCAN_RUNNING) {
                 return;
             }
+
             bool found = false;
             if (scanResult > 0) {
                 for (int i = 0; i < scanResult; i++) {
@@ -388,6 +525,7 @@ void syncTick() {
                     }
                 }
             }
+
             WiFi.scanDelete();
             if (found) {
                 transitionTo(SYNC_CONNECTING);
@@ -404,10 +542,12 @@ void syncTick() {
                 connectStartMs = millis();
                 return;
             }
+
             if (WiFi.status() == WL_CONNECTED) {
-                transitionTo(SYNC_READING_BATCH);
+                transitionTo(SYNC_UPLOADING_BATCH);
                 return;
             }
+
             if (millis() - connectStartMs > BACKGROUND_SYNC_CONNECT_TIMEOUT_MS) {
                 WiFi.disconnect();
                 resetToIdle();
@@ -415,100 +555,49 @@ void syncTick() {
             return;
         }
 
-        case SYNC_READING_BATCH: {
-            if (sdBusy) return;  // Retry next tick
+        case SYNC_UPLOADING_BATCH: {
+            if (sdBusy) return;
 
-            // Derive path from the tracked sync date
-            String logPath = String(LOG_DIR) + "/" + syncDate + LOG_EXTENSION;
-
-            File file = SD.open(logPath, FILE_READ);
-            if (!file) {
-                // File doesn't exist yet — nothing to sync
-                WiFi.disconnect();
-                resetToIdle();
-                return;
-            }
-
-            file.seek(syncOffset);
-
-            if (batchBuffer != nullptr) {
-                delete batchBuffer;
-                batchBuffer = nullptr;
-            }
-            batchBuffer = new String();
-            batchBuffer->reserve(BACKGROUND_SYNC_BATCH_SIZE * 140);
-
-            uint32_t startPos = file.position();
-            int count = 0;
-
-            while (file.available() && count < BACKGROUND_SYNC_BATCH_SIZE) {
-                char decrypted[256];
-                int len = readAndDecryptRecord(file, decrypted, sizeof(decrypted));
-                if (len < 0) break;
-                if (batchBuffer->length() > 0) *batchBuffer += "\n";
-                *batchBuffer += String(decrypted);
-                count++;
-            }
-
-            batchByteCount = file.position() - startPos;
-            batchRecordCount = count;
-            file.close();
-
-            if (count == 0) {
-                // Fully caught up
-                delete batchBuffer;
-                batchBuffer = nullptr;
-                WiFi.disconnect();
-                resetToIdle();
-                return;
-            }
-
-            transitionTo(SYNC_UPLOADING);
-            return;
-        }
-
-        case SYNC_UPLOADING: {
             if (WiFi.status() != WL_CONNECTED) {
-                if (batchBuffer != nullptr) {
-                    delete batchBuffer;
-                    batchBuffer = nullptr;
-                }
                 resetToIdle();
                 return;
             }
 
-            const String url = String(SYNC_ENDPOINT) + "?device_id=" + bgDeviceId + "&mac=" + bgMac;
-            bgHttpCode = postCsv(url, *batchBuffer, 30000, 3);
-
-            transitionTo(SYNC_CONFIRMING);
-            return;
-        }
-
-        case SYNC_CONFIRMING: {
-            if (batchBuffer != nullptr) {
-                delete batchBuffer;
-                batchBuffer = nullptr;
+            if (syncDate.length() == 0) {
+                transitionTo(SYNC_DISCONNECTING);
+                return;
             }
-            if (bgHttpCode == 200) {
-                transitionTo(SYNC_ADVANCING_OFFSET);
+
+            String logPath = buildLogPathForDate(syncDate);
+            Serial.printf("[sync] Background sync date=%s path=%s startingOffset=%lu\n",
+                          syncDate.c_str(), logPath.c_str(), (unsigned long)syncOffset);
+            lastBatchResult = uploadLogBatch(logPath, syncOffset, BACKGROUND_SYNC_BATCH_SIZE, bgDeviceId, bgMac);
+
+            if (!lastBatchResult.ok) {
+                Serial.printf("[sync] Background sync failed, finalOffset=%lu\n", (unsigned long)syncOffset);
+                transitionTo(SYNC_DISCONNECTING);
+                return;
+            }
+
+            if (!lastBatchResult.hadData) {
+                Serial.printf("[sync] Background sync caught up, finalOffset=%lu\n", (unsigned long)syncOffset);
+                transitionTo(SYNC_DISCONNECTING);
+                return;
+            }
+
+            syncOffset += lastBatchResult.bytesAdvanced;
+            recordsSyncedToday += (uint32_t)lastBatchResult.recordsUploaded;
+            persistSyncProgress();
+            Serial.printf("[sync] Background batch committed: records=%d bytesAdvanced=%lu finalOffset=%lu\n",
+                          lastBatchResult.recordsUploaded,
+                          (unsigned long)lastBatchResult.bytesAdvanced,
+                          (unsigned long)syncOffset);
+
+            if (lastBatchResult.reachedEof) {
+                transitionTo(SYNC_DISCONNECTING);
             } else {
-                WiFi.disconnect();
-                resetToIdle();
+                delay(BATCH_DELAY_MS);
             }
-            return;
-        }
-
-        case SYNC_ADVANCING_OFFSET: {
-            syncOffset += batchByteCount;
-            recordsSyncedToday += (uint32_t)batchRecordCount;
-
-            Preferences prefs;
-            prefs.begin(NVS_NAMESPACE, false);
-            prefs.putUInt(NVS_KEY_SYNC_OFFSET, syncOffset);
-            prefs.end();
-
-            // Immediately attempt the next batch without disconnecting
-            transitionTo(SYNC_READING_BATCH);
             return;
         }
 

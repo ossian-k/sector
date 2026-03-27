@@ -4,6 +4,7 @@
 .vscode/launch.json
 .vscode/ipch
 .claude
+.platformio-home
 
 # Per-car PlatformIO environments — contains device names
 platformio.local.ini

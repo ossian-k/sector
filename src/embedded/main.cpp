@@ -29,6 +29,16 @@ static bool gpsAvailable = false;
 static int loopCounter = 0;
 static String currentLogPath;
 static AccelSummary lastAccelSummary = {};  // retained for display (updated every tick)
+static uint32_t writesAttemptedThisSecond = 0;
+static uint32_t writesSucceededThisSecond = 0;
+static uint32_t gpsFreshUpdatesThisSecond = 0;
+static GPSDebugStats gpsDebugStatsThisSecond = {};
+static uint32_t gpsReadMsThisSecond = 0;
+static uint32_t imuReadMsThisSecond = 0;
+static uint32_t metricsMsThisSecond = 0;
+static uint32_t sdWriteMsThisSecond = 0;
+static uint32_t displayMsThisSecond = 0;
+static uint32_t loopMsThisSecond = 0;
 
 // Current date tracking for day rollover
 static int currentYear = 0;
@@ -151,6 +161,10 @@ void setup() {
     Serial.println("GPS Data Logger v2.1 — Booting...");
 
     // ── Step 0: Initialise I2C + OLED (first for boot diagnostics) ───
+    #if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_DISPLAY
+    displayAvailable = false;
+    Serial.println("GPS isolation mode: display disabled");
+    #else
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
     displayAvailable = initDisplay();
     if (displayAvailable) {
@@ -159,6 +173,7 @@ void setup() {
     } else {
         Serial.println("WARNING: OLED not detected, continuing without display");
     }
+    #endif
 
     // ── Step 1: Check NVS for device provisioning ────────────────────
     preferences.begin(NVS_NAMESPACE, true);  // Read-only
@@ -198,6 +213,13 @@ void setup() {
     Serial.println("Power monitor OK");
 
     // ── Step 3: Initialise SD card ───────────────────────────────────
+    #if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_SD
+    sdAvailable = false;
+    Serial.println("GPS isolation mode: SD disabled");
+    if (displayAvailable) {
+        displayBootSplash();
+    }
+    #else
     sdAvailable = initSD();
     if (!sdAvailable) {
         Serial.println("WARNING: SD card not found, logging disabled");
@@ -213,8 +235,13 @@ void setup() {
         }
         Serial.println("/logs directory OK");
     }
+    #endif
 
     // ── Step 5: Initialise BMI160 ────────────────────────────────────
+    #if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_IMU
+    imuAvailable = false;
+    Serial.println("GPS isolation mode: IMU disabled");
+    #else
     imuAvailable = initAccel();
     if (imuAvailable) {
         Serial.println("BMI160 OK");
@@ -224,8 +251,12 @@ void setup() {
         delay(2000);
         if (displayAvailable) displayBootSplash();
     }
+    #endif
 
     // ── Step 7: Attempt WiFi connection ──────────────────────────────
+    #if GPS_ISOLATION_MODE
+    Serial.println("GPS isolation mode: WiFi/sync disabled");
+    #else
     Serial.printf("Connecting to WiFi: %s\n", wifiSSID.c_str());
     bool wifiConnected = connectWiFi(wifiSSID, wifiPassword);
 
@@ -258,9 +289,12 @@ void setup() {
             delay(1500);
         }
     }
+    #endif
 
     // Initialise background sync state machine (always, regardless of boot sync result)
+    #if ENABLE_BACKGROUND_SYNC
     initBackgroundSync(deviceId, deviceMac, wifiSSID, wifiPassword);
+    #endif
 
     // ── Step 9: Initialise GPS ───────────────────────────────────────
     gpsAvailable = initGPS();
@@ -301,7 +335,6 @@ void setup() {
 
     if (gpsFixAcquired) {
         Serial.println("GPS fix acquired");
-        ledOn();  // Solid on = fix acquired, logging active
 
         // ── Step 11: Sync RTC from GPS ───────────────────────────────
         GPSRecord initialRecord;
@@ -357,9 +390,7 @@ void setup() {
         Serial.println("Logging disabled — no SD card");
     }
 
-    if (gpsFixAcquired) {
-        ledOn();  // Solid LED = logging active with fix
-    }
+    updateLoggingLed(false);
     Serial.println("=== Main loop starting ===");
 }
 
@@ -377,17 +408,20 @@ void loop() {
     }
 
     // ── Background sync (one state-machine step per tick) ────────────
+    #if ENABLE_BACKGROUND_SYNC
     syncTick();
+    #endif
 
     // ── Read GPS ─────────────────────────────────────────────────────
     GPSRecord gpsRecord;
+    unsigned long sectionStart = millis();
     readGPS(gpsRecord);
+    gpsReadMsThisSecond += millis() - sectionStart;
     GPSRecord logRecord = gpsRecord;
 
     // Check if GPS fix was acquired after initial timeout
     if (!gpsFixAcquired && gpsRecord.gps_valid) {
         gpsFixAcquired = true;
-        ledOn();
         syncRTCFromGPS(gpsRecord);
         Serial.println("GPS fix acquired (post-timeout)");
     }
@@ -404,6 +438,7 @@ void loop() {
             currentDay = gpsRecord.day;
             setMetricsDate(currentYear, currentMonth, currentDay);
             if (sdAvailable) {
+                closeLogFile();
                 currentLogPath = getLogPath(currentYear, currentMonth, currentDay);
                 resetSyncOffset(currentYear, currentMonth, currentDay);
             }
@@ -411,7 +446,11 @@ void loop() {
     }
 
     // ── Read BMI160 FIFO ─────────────────────────────────────────────
-    if (imuAvailable) readAccelFIFO();  // ~5 samples accumulated
+    if (imuAvailable) {
+        sectionStart = millis();
+        readAccelFIFO();  // ~5 samples accumulated
+        imuReadMsThisSecond += millis() - sectionStart;
+    }
 
     // ── Accel summary: computed every tick so each GPS record gets its own window ──
     lastAccelSummary = computeAccelSummary();
@@ -442,19 +481,69 @@ void loop() {
 
     // ── Update metrics ───────────────────────────────────────────────
     if (gpsRecord.fresh_update) {
+        gpsFreshUpdatesThisSecond++;
+        sectionStart = millis();
         updateMetrics(gpsRecord, lastAccelSummary);
+        metricsMsThisSecond += millis() - sectionStart;
     }
 
     // ── Write record to SD card ──────────────────────────────────────
+    bool logWriteSucceeded = false;
     if (sdAvailable && shouldLog) {
-        writeRecord(currentLogPath, logRecord, lastAccelSummary);
+        writesAttemptedThisSecond++;
+        sectionStart = millis();
+        if (!openLogFile(currentLogPath)) {
+            sdWriteMsThisSecond += millis() - sectionStart;
+        } else {
+        logWriteSucceeded = writeRecord(currentLogPath, logRecord, lastAccelSummary);
+        sdWriteMsThisSecond += millis() - sectionStart;
+        if (logWriteSucceeded) {
+            writesSucceededThisSecond++;
+        }
+        }
     }
+
+    updateLoggingLed(logWriteSucceeded);
 
     // ── Per-second display and speed updates ─────────────────────────
     if (perSecondTick) {
+        gpsDebugStatsThisSecond = takeGPSDebugStats();
+        if (LOG_RATE_DEBUG) {
+            Serial.printf("[%lu] log_rate: loop=%d gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu dollars=%lu sig='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu displayMs=%lu loopMs=%lu\n",
+                          millis(),
+                          loopCounter,
+                          (unsigned long)gpsFreshUpdatesThisSecond,
+                          (unsigned long)gpsDebugStatsThisSecond.bytes_read,
+                          (unsigned long)gpsDebugStatsThisSecond.nav_pvt_messages,
+                          (unsigned long)gpsDebugStatsThisSecond.nav_dop_messages,
+                          (unsigned long)gpsDebugStatsThisSecond.non_ubx_bytes,
+                          (unsigned long)gpsDebugStatsThisSecond.non_ubx_dollar_signs,
+                          gpsDebugStatsThisSecond.non_ubx_prefix,
+                          (unsigned long)gpsDebugStatsThisSecond.ubx_checksum_failures,
+                          (unsigned long)gpsDebugStatsThisSecond.ubx_overlength_resets,
+                          (unsigned long)writesSucceededThisSecond,
+                          (unsigned long)writesAttemptedThisSecond,
+                          (unsigned long)gpsReadMsThisSecond,
+                          (unsigned long)imuReadMsThisSecond,
+                          (unsigned long)metricsMsThisSecond,
+                          (unsigned long)sdWriteMsThisSecond,
+                          (unsigned long)displayMsThisSecond,
+                          (unsigned long)loopMsThisSecond);
+        }
+        writesAttemptedThisSecond = 0;
+        writesSucceededThisSecond = 0;
+        gpsFreshUpdatesThisSecond = 0;
+        gpsReadMsThisSecond = 0;
+        imuReadMsThisSecond = 0;
+        metricsMsThisSecond = 0;
+        sdWriteMsThisSecond = 0;
+        displayMsThisSecond = 0;
+        loopMsThisSecond = 0;
+
         updateSpeedBands(gpsRecord.speed_mph);
 
         if (displayAvailable) {
+            sectionStart = millis();
             if (gpsFixAcquired || gpsRecord.gps_valid) {
                 const TripMetrics &m = getCurrentMetrics();
                 displayMainScreen(
@@ -475,6 +564,7 @@ void loop() {
             } else {
                 displayNoFix(gpsRecord.satellites);
             }
+            displayMsThisSecond += millis() - sectionStart;
         }
 
         loopCounter = 0;
@@ -482,6 +572,7 @@ void loop() {
 
     // ── Maintain 10Hz loop timing ────────────────────────────────────
     unsigned long elapsed = millis() - loopStart;
+    loopMsThisSecond += elapsed;
     if (elapsed < LOOP_INTERVAL_MS) {
         delay(LOOP_INTERVAL_MS - elapsed);
     }

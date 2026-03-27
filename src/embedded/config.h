@@ -1,8 +1,8 @@
 #pragma once
 
 // ── Pin Assignments ──────────────────────────────────────────────────
-#define GPS_RX_PIN          20      // UART0 RX — connect to NEO-M8N TX
-#define GPS_TX_PIN          21      // UART0 TX — connect to NEO-M8N RX
+#define GPS_RX_PIN          20      // Dedicated UART RX — connect to NEO-M8N TX
+#define GPS_TX_PIN          21       // Dedicated UART TX — connect to NEO-M8N RX
 
 #define SD_CS_PIN           7       // SPI Chip Select
 #define SD_CLK_PIN          4       // SPI CLK
@@ -28,6 +28,10 @@
 #define POWER_LOSS_THRESHOLD    ((int)((POWER_LOSS_VOLTAGE * POWER_DIVIDER_RATIO / POWER_ADC_VREF) * POWER_ADC_MAX))
 
 // ── GPS Configuration ────────────────────────────────────────────────
+#define GPS_ISOLATION_MODE  0       // 1 = bench test mode for subsystem isolation
+#define GPS_TEST_ENABLE_SD  1       // Used only when GPS_ISOLATION_MODE is enabled
+#define GPS_TEST_ENABLE_DISPLAY 1   // Used only when GPS_ISOLATION_MODE is enabled
+#define GPS_TEST_ENABLE_IMU 1       // Used only when GPS_ISOLATION_MODE is enabled
 #define GPS_BAUD            9600    // NEO-M8N power-on default baud rate (used for initial contact)
 #define GPS_BAUD_HIGH       115200  // Operating baud rate after configuration (required for 10Hz)
 #define GPS_NAV_RATE_HZ     10      // Navigation update rate
@@ -39,6 +43,8 @@
 #define BMI160_I2C_ADDR     0x68
 #define ACCEL_SAMPLE_RATE_HZ 50     // BMI160 internal ODR
 #define ACCEL_FULL_SCALE_G  4       // +/-4G range
+#define IMU_TIMING_DEBUG    0       // 1 = print per-call IMU read timing to Serial
+constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Serial
 
 // IMU axis remapping — permutation + sign flip
 // ACCEL_*_AXIS: which raw device axis (0=X, 1=Y, 2=Z) maps to each vehicle axis
@@ -59,12 +65,13 @@
 #define OLED_HEIGHT         64
 
 // ── Sync Configuration ──────────────────────────────────────────────
-#define UPLOAD_BATCH_SIZE   500     // Records per HTTP batch
+#define UPLOAD_BATCH_SIZE   1000    // Records per HTTP batch
 #define BATCH_DELAY_MS      200     // Delay between batches
 #define YIELD_EVERY_RECORDS 100     // yield() interval during upload
 #define WIFI_CONNECT_TIMEOUT_MS 10000 // 10s WiFi connection timeout
 
 // ── Background Sync Configuration ───────────────────────────────────
+#define ENABLE_BACKGROUND_SYNC              0     // Runtime HTTP upload blocks the 10Hz loop on ESP32-C3
 #define BACKGROUND_SYNC_INTERVAL_S          60    // Seconds between hotspot scan attempts
 #define BACKGROUND_SYNC_CONNECT_TIMEOUT_MS  12000 // WiFi connection timeout
 #define BACKGROUND_SYNC_BATCH_SIZE          500   // Records per background batch
@@ -72,6 +79,8 @@
 // ── Timing ──────────────────────────────────────────────────────────
 #define LOOP_INTERVAL_MS    100     // 10Hz main loop
 #define DISPLAY_UPDATE_INTERVAL 10  // Update display every 10th iteration (1Hz)
+#define LOGGING_LED_ON_MS   30      // Pulse width after each successful log write
+#define SHUTDOWN_DISPLAY_HOLD_MS 200 // Keep shutdown screen up briefly after SD writes complete
 
 // ── Storage ─────────────────────────────────────────────────────────
 #define LOG_DIR             "/logs"
@@ -100,7 +109,7 @@
 #define GCM_NONCE_SALT_LEN    8           // random bytes held in RAM per boot
 
 // ── LED Status Codes ─────────────────────────────────────────────────
-// Solid on                       →  GPS fix acquired, logging active
+// Slow flash                     →  Logging active
 // Slow flash (500ms)             →  Waiting for GPS fix
 // 1 flash  + 1s pause, repeat  →  ERROR: SD card failed
 // 2 flashes + 1s pause, repeat  →  ERROR: mkdir failed
@@ -115,3 +124,4 @@
 #define QUARTER_MILE_METRES 402.336 // 1/4 mile in metres
 #define SPEED_DROP_RESET_MPH 10.0   // Speed drop that resets acceleration run
 #define STATIONARY_SPEED_MPH 1.0    // Below this = stationary
+

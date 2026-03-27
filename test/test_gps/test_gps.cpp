@@ -51,9 +51,15 @@ static void appendAck(uint8_t cls, uint8_t id, bool ack = true) {
 }
 
 static void queueConfigureAcks() {
-    appendAck(0x06, 0x01);  // enable NAV-DOP
+    appendAck(0x06, 0x01);  // disable NMEA-GGA
+    appendAck(0x06, 0x01);  // disable NMEA-GLL
+    appendAck(0x06, 0x01);  // disable NMEA-GSA
+    appendAck(0x06, 0x01);  // disable NMEA-GSV
+    appendAck(0x06, 0x01);  // disable NMEA-RMC
+    appendAck(0x06, 0x01);  // disable NMEA-VTG
     appendAck(0x06, 0x01);  // enable NAV-PVT
     appendAck(0x06, 0x08);  // CFG-RATE
+    appendAck(0x06, 0x01);  // enable NAV-DOP
 }
 
 static void appendNavDop(uint32_t iTow, uint16_t hDopX100) {
@@ -235,7 +241,7 @@ void test_configure_gps_10hz_ubx_bytes() {
     queueConfigureAcks();
     TEST_ASSERT_TRUE(configureGPS10Hz());
 
-    uint8_t expected[64] = {};
+    uint8_t expected[160] = {};
     int pos = 0;
 
     auto appendExpectedCfgMsg = [&](uint8_t cls, uint8_t id, uint8_t rate) {
@@ -245,10 +251,16 @@ void test_configure_gps_10hz_ubx_bytes() {
         pos += (int)sizeof(cfgMsg);
     };
 
-    appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 1);
+    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x00, 0);
+    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x01, 0);
+    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x02, 0);
+    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x03, 0);
+    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x04, 0);
+    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x05, 0);
     appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_PVT, 1);
     memcpy(expected + pos, UBX_CFG_RATE_10HZ, sizeof(UBX_CFG_RATE_10HZ));
     pos += (int)sizeof(UBX_CFG_RATE_10HZ);
+    appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 1);
     memcpy(expected + pos, UBX_CFG_PRT_115200, sizeof(UBX_CFG_PRT_115200));
     pos += (int)sizeof(UBX_CFG_PRT_115200);
 
@@ -262,6 +274,20 @@ void test_configure_gps_10hz_reinits_uart_at_high_baud() {
     queueConfigureAcks();
     TEST_ASSERT_TRUE(configureGPS10Hz());
     TEST_ASSERT_EQUAL(GPS_BAUD_HIGH, (int)_mock_serial_last_baud);
+}
+
+void test_configure_gps_10hz_tolerates_missing_nav_dop_ack() {
+    appendAck(0x06, 0x01);         // disable NMEA-GGA
+    appendAck(0x06, 0x01);         // disable NMEA-GLL
+    appendAck(0x06, 0x01);         // disable NMEA-GSA
+    appendAck(0x06, 0x01);         // disable NMEA-GSV
+    appendAck(0x06, 0x01);         // disable NMEA-RMC
+    appendAck(0x06, 0x01);         // disable NMEA-VTG
+    appendAck(0x06, 0x01);         // enable NAV-PVT
+    appendAck(0x06, 0x08);         // CFG-RATE
+    appendAck(0x06, 0x01, false);  // NAV-DOP rejected
+
+    TEST_ASSERT_TRUE(configureGPS10Hz());
 }
 
 void test_configure_gps_10hz_returns_false_on_missing_ack() {
@@ -291,6 +317,28 @@ void test_hdop_populated_when_matching_nav_dop_seen() {
 
 void test_hdop_minus_one_when_nav_dop_missing() {
     appendNavPvt(100, 2026, 3, 18, 12, 0, 0, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
+
+    GPSRecord r = {};
+    readGPS(r);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -1.0f, r.hdop);
+}
+
+void test_hdop_populated_when_nav_dop_arrives_after_previous_pvt() {
+    appendNavPvt(100, 2026, 3, 18, 12, 0, 0, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
+    appendNavDop(100, 120);
+    appendNavPvt(200, 2026, 3, 18, 12, 0, 0, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
+                 -1278000, 515074000, 10000, 0, 0);
+
+    GPSRecord r = {};
+    readGPS(r);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.2f, r.hdop);
+}
+
+void test_hdop_minus_one_when_nav_dop_is_stale() {
+    appendNavDop(100, 120);
+    appendNavPvt(300, 2026, 3, 18, 12, 0, 0, 0, 3, NAV_PVT_FLAG_GNSSFIXOK, MIN_SATELLITES,
                  -1278000, 515074000, 10000, 0, 0);
 
     GPSRecord r = {};
@@ -370,10 +418,13 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_time_zero_fill_when_invalid);
     RUN_TEST(test_configure_gps_10hz_ubx_bytes);
     RUN_TEST(test_configure_gps_10hz_reinits_uart_at_high_baud);
+    RUN_TEST(test_configure_gps_10hz_tolerates_missing_nav_dop_ack);
     RUN_TEST(test_configure_gps_10hz_returns_false_on_missing_ack);
     RUN_TEST(test_timestamp_ms_from_millis);
     RUN_TEST(test_hdop_populated_when_matching_nav_dop_seen);
     RUN_TEST(test_hdop_minus_one_when_nav_dop_missing);
+    RUN_TEST(test_hdop_populated_when_nav_dop_arrives_after_previous_pvt);
+    RUN_TEST(test_hdop_minus_one_when_nav_dop_is_stale);
     RUN_TEST(test_fresh_update_false_when_no_new_nav_message);
     RUN_TEST(test_fresh_update_true_when_new_nav_message_shares_same_second);
     RUN_TEST(test_wait_for_fix_exits_when_abort_returns_true);
