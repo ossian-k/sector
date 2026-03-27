@@ -386,15 +386,35 @@ void test_boot_sync_malformed_response_does_not_advance_offset() {
 }
 
 void test_boot_sync_old_file_rename_failure_surfaces_as_failure() {
-    setUnsyncedFiles({"/logs/2026-03-17.log"});
+    Preferences p;
+    p.begin("x", false);
+    p.putString(NVS_KEY_SYNC_DATE, "2026-03-18");
+    p.putUInt(NVS_KEY_SYNC_OFFSET, 0);
+    p.end();
+
+    setUnsyncedFiles({"/logs/2026-03-17.log", "/logs/2026-03-18.log"});
     mockFileContent("old1\nold2\n");
     _mock_http_response_body = String("{\"inserted\":2,\"skipped\":0}");
     _mock_mark_synced_result = false;
 
     int synced = syncLogFiles("device1", "mac1", nullptr);
 
-    TEST_ASSERT_EQUAL(0, synced);
+    TEST_ASSERT_EQUAL(1, synced);
     TEST_ASSERT_TRUE(String("/logs/2026-03-17.log") == _mock_mark_synced_path);
+}
+
+void test_boot_sync_without_sync_date_infers_newest_log_as_active() {
+    _prefs_clear();
+    setUnsyncedFiles({"/logs/2026-03-26.log", "/logs/2026-03-27.log"});
+    mockFileContent("new1\nnew2\n");
+    _mock_http_response_body = String("{\"inserted\":2,\"skipped\":0}");
+
+    int synced = syncLogFiles("device1", "mac1", nullptr);
+
+    TEST_ASSERT_EQUAL(2, synced);
+    TEST_ASSERT_TRUE(String("2026-03-27") == _prefs_get_str(NVS_KEY_SYNC_DATE));
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)strlen("new1\nnew2\n"), _prefs_get_uint(NVS_KEY_SYNC_OFFSET));
+    TEST_ASSERT_TRUE(String("/logs/2026-03-26.log") == _mock_mark_synced_path);
 }
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -416,5 +436,6 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_boot_sync_empty_current_day_log_is_skipped);
     RUN_TEST(test_boot_sync_malformed_response_does_not_advance_offset);
     RUN_TEST(test_boot_sync_old_file_rename_failure_surfaces_as_failure);
+    RUN_TEST(test_boot_sync_without_sync_date_infers_newest_log_as_active);
     return UNITY_END();
 }

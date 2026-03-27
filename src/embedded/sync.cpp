@@ -68,6 +68,43 @@ static String buildLogPathForDate(const String &date) {
     return String(LOG_DIR) + "/" + date + LOG_EXTENSION;
 }
 
+static bool extractLogDateFromPath(const String &path, String &dateOut) {
+    int lastSlash = path.lastIndexOf('/');
+    String filename = (lastSlash >= 0) ? path.substring(lastSlash + 1) : path;
+    if (!filename.endsWith(LOG_EXTENSION) || filename.length() < 14) {
+        return false;
+    }
+
+    String date = filename.substring(0, 10);
+    if (date.length() != 10 || date[4] != '-' || date[7] != '-') {
+        return false;
+    }
+
+    dateOut = date;
+    return true;
+}
+
+static String inferActiveLogPathFromFiles(String *files, int fileCount, String &dateOut) {
+    String bestPath;
+    String bestDate;
+
+    for (int i = 0; i < fileCount; i++) {
+        String candidateDate;
+        if (!extractLogDateFromPath(files[i], candidateDate)) {
+            continue;
+        }
+        if (bestPath.length() == 0 || candidateDate > bestDate) {
+            bestPath = files[i];
+            bestDate = candidateDate;
+        }
+    }
+
+    if (bestPath.length() > 0) {
+        dateOut = bestDate;
+    }
+    return bestPath;
+}
+
 static String getTodayDateString() {
     struct tm timeinfo = {};
     if (!getLocalTime(&timeinfo, 0)) {
@@ -278,6 +315,27 @@ int syncLogFiles(const String &deviceId, const String &mac,
 
     Serial.printf("[sync] Found %d unsynced log file(s)\n", fileCount);
     String activeLogPath = syncDate.length() > 0 ? buildLogPathForDate(syncDate) : String();
+    bool activePathPresent = false;
+    for (int i = 0; i < fileCount; i++) {
+        if (files[i] == activeLogPath) {
+            activePathPresent = true;
+            break;
+        }
+    }
+    if (!activePathPresent) {
+        String inferredDate;
+        String inferredPath = inferActiveLogPathFromFiles(files, fileCount, inferredDate);
+        if (inferredPath.length() > 0) {
+            activeLogPath = inferredPath;
+            if (syncDate != inferredDate) {
+                syncDate = inferredDate;
+                syncOffset = 0;
+                persistSyncProgress();
+            }
+            Serial.printf("[sync] Boot sync inferred active log: date=%s path=%s offset=%lu\n",
+                          syncDate.c_str(), activeLogPath.c_str(), (unsigned long)syncOffset);
+        }
+    }
 
     int synced = 0;
     for (int i = 0; i < fileCount; i++) {
@@ -364,7 +422,7 @@ int syncLogFiles(const String &deviceId, const String &mac,
         }
 
         if (!sawData) {
-            Serial.printf("[sync] Empty immutable log skipped: %s\n", filename.c_str());
+            Serial.printf("[sync] No uploadable immutable data: %s\n", filename.c_str());
             continue;
         }
 

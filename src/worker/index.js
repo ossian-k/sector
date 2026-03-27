@@ -284,6 +284,8 @@ async function handleSync(request, db) {
       deviceId,
       mac,
       lineCount: lines.length,
+      parsed: records.length,
+      invalidSkipped,
       skipped,
       firstInvalid,
     });
@@ -332,6 +334,21 @@ async function handleSync(request, db) {
 
   const duplicateSkipped = records.length - inserted;
   skipped += duplicateSkipped;
+
+  console.log("/sync accounting", {
+    deviceId,
+    mac,
+    lineCount: lines.length,
+    parsed: records.length,
+    invalidSkipped,
+    duplicateSkipped,
+    inserted,
+    skipped,
+    accountedTotal: inserted + skipped,
+    accountingMatchesParsed: (inserted + skipped) === records.length,
+    accountingMatchesLines: (inserted + skipped) === lines.length,
+    firstInvalid,
+  });
 
   console.log("/sync ingest complete", {
     deviceId,
