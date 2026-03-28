@@ -126,10 +126,15 @@ bool initLogsDir() {
     return true;
 }
 
-String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour) {
-    char buf[40];
-    snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d%s",
-             LOG_DIR, year, month, day, hour, LOG_EXTENSION);
+String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t bootSessionId) {
+    char buf[56];
+    if (bootSessionId == 0) {
+        snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d%s",
+                 LOG_DIR, year, month, day, hour, LOG_EXTENSION);
+    } else {
+        snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-b%08lu%s",
+                 LOG_DIR, year, month, day, hour, (unsigned long)bootSessionId, LOG_EXTENSION);
+    }
     return String(buf);
 }
 

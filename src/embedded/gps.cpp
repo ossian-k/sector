@@ -151,6 +151,20 @@ static void resetGpsState() {
     latestHdopITow = 0;
 }
 
+static bool isBadGpsSample(const GPSHealthSample &sample) {
+    if (sample.fresh_updates >= 2 || sample.nav_pvt_messages >= 2) {
+        return false;
+    }
+
+    const bool sparseOrCorrupt =
+        sample.nav_dop_messages <= 1 ||
+        sample.non_ubx_bytes > 0 ||
+        sample.ubx_checksum_failures > 0 ||
+        sample.ubx_overlength_resets > 0;
+
+    return sparseOrCorrupt;
+}
+
 static void recordNonUbxByte(uint8_t b) {
     gpsDebugStats.non_ubx_bytes++;
     if (b == '$') {
@@ -545,9 +559,21 @@ bool configureGPS10Hz() {
 
 void readGPS(GPSRecord &record) {
     latestRecordFresh = false;
+
+    const unsigned long startMs = millis();
+    uint32_t bytesProcessed = 0;
     while (GPSSerial.available() > 0) {
         processGpsByte((uint8_t)GPSSerial.read());
         gpsDebugStats.bytes_read++;
+        bytesProcessed++;
+
+        if (bytesProcessed >= GPS_MAX_BYTES_PER_LOOP) {
+            break;
+        }
+
+        if ((millis() - startMs) >= GPS_MAX_PARSE_MS_PER_LOOP) {
+            break;
+        }
     }
 
     if (hasLatestRecord) {
@@ -564,6 +590,92 @@ GPSDebugStats takeGPSDebugStats() {
     GPSDebugStats stats = gpsDebugStats;
     gpsDebugStats = {};
     return stats;
+}
+
+GPSRecoveryAction updateGPSRecoveryState(GPSRecoveryState &state,
+                                         const GPSHealthSample &sample) {
+    const bool coolingDown = state.cooldown_seconds > 0;
+    if (coolingDown) {
+        state.cooldown_seconds--;
+    }
+
+    if (!isBadGpsSample(sample)) {
+        state.consecutive_bad_seconds = 0;
+        state.parser_reset_attempted = false;
+        return GPS_RECOVERY_NONE;
+    }
+
+    if (state.consecutive_bad_seconds < 255) {
+        state.consecutive_bad_seconds++;
+    }
+
+    if (coolingDown) {
+        return GPS_RECOVERY_NONE;
+    }
+
+    if (state.consecutive_bad_seconds >= GPS_BAD_SECONDS_FULL_REINIT) {
+        state.consecutive_bad_seconds = 0;
+        state.cooldown_seconds = GPS_RECOVERY_COOLDOWN_S;
+        state.parser_reset_attempted = false;
+        return GPS_RECOVERY_FULL_REINIT;
+    }
+
+    if (!state.parser_reset_attempted &&
+        state.consecutive_bad_seconds >= GPS_BAD_SECONDS_PARSER_RESET) {
+        state.cooldown_seconds = GPS_RECOVERY_COOLDOWN_S;
+        state.parser_reset_attempted = true;
+        return GPS_RECOVERY_PARSER_RESET;
+    }
+
+    return GPS_RECOVERY_NONE;
+}
+
+GPSWatchdogResult runGPSWatchdog(GPSRecoveryState &state,
+                                 uint32_t freshUpdates,
+                                 bool gpsAvailable) {
+    GPSWatchdogResult result = {};
+    result.stats = takeGPSDebugStats();
+    result.gps_available = gpsAvailable;
+
+    GPSHealthSample sample = {
+        freshUpdates,
+        result.stats.nav_pvt_messages,
+        result.stats.nav_dop_messages,
+        result.stats.non_ubx_bytes,
+        result.stats.ubx_checksum_failures,
+        result.stats.ubx_overlength_resets
+    };
+    result.action = updateGPSRecoveryState(state, sample);
+
+    if (result.action == GPS_RECOVERY_PARSER_RESET) {
+        Serial.printf("GPS watchdog: parser reset\n");
+        recoverGPS(false);
+    } else if (result.action == GPS_RECOVERY_FULL_REINIT) {
+        Serial.printf("GPS watchdog: full reinit\n");
+        result.gps_available = recoverGPS(true);
+        Serial.printf("GPS watchdog: reinit %s\n",
+                      result.gps_available ? "OK" : "failed");
+    }
+
+    return result;
+}
+
+bool recoverGPS(bool fullReinit) {
+    flushGPSInput();
+    resetGpsState();
+
+    if (!fullReinit) {
+        return true;
+    }
+
+    GPSSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+    settleAndFlushGPS(100);
+
+    if (!initGPS()) {
+        return false;
+    }
+
+    return configureGPS10Hz();
 }
 
 bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount),

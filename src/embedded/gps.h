@@ -32,6 +32,33 @@ struct GPSDebugStats {
     char non_ubx_prefix[25];
 };
 
+enum GPSRecoveryAction {
+    GPS_RECOVERY_NONE = 0,
+    GPS_RECOVERY_PARSER_RESET,
+    GPS_RECOVERY_FULL_REINIT
+};
+
+struct GPSHealthSample {
+    uint32_t fresh_updates;
+    uint32_t nav_pvt_messages;
+    uint32_t nav_dop_messages;
+    uint32_t non_ubx_bytes;
+    uint32_t ubx_checksum_failures;
+    uint32_t ubx_overlength_resets;
+};
+
+struct GPSRecoveryState {
+    uint8_t consecutive_bad_seconds;
+    uint8_t cooldown_seconds;
+    bool parser_reset_attempted;
+};
+
+struct GPSWatchdogResult {
+    GPSDebugStats stats;
+    GPSRecoveryAction action;
+    bool gps_available;
+};
+
 // Initialise GPS on UART0 at 9600 baud
 // Returns false if no data received within a brief check
 bool initGPS();
@@ -45,6 +72,21 @@ void readGPS(GPSRecord &record);
 
 // Returns GPS UART/debug counters since the previous call and clears them.
 GPSDebugStats takeGPSDebugStats();
+
+// Update the GPS recovery watchdog state from a 1Hz health sample.
+GPSRecoveryAction updateGPSRecoveryState(GPSRecoveryState &state,
+                                         const GPSHealthSample &sample);
+
+// Consume the latest GPS debug counters, advance the recovery watchdog,
+// and perform any required recovery action. Returns the counters consumed
+// for this 1Hz interval plus the updated GPS availability state.
+GPSWatchdogResult runGPSWatchdog(GPSRecoveryState &state,
+                                 uint32_t freshUpdates,
+                                 bool gpsAvailable);
+
+// Attempt GPS recovery. `fullReinit=false` flushes input and resets parser state.
+// `fullReinit=true` re-runs GPS initialisation and 10Hz configuration.
+bool recoverGPS(bool fullReinit);
 
 // Wait for GPS fix with minimum satellites. Returns true if fix acquired.
 // onSatUpdate: called when satellite count changes (display updates).

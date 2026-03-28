@@ -1,4 +1,5 @@
 const encoder = new TextEncoder();
+const UPLOAD_URL_TTL_MS = 15 * 60 * 1000;
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -15,6 +16,10 @@ function parseFiniteFloat(raw) {
 function parseFiniteInt(raw) {
   const value = parseInt(raw, 10);
   return Number.isFinite(value) ? value : null;
+}
+
+function isoNowPlus(ms) {
+  return new Date(Date.now() + ms).toISOString();
 }
 
 function decomposeG(avgX, avgY, gpsValid) {
@@ -309,6 +314,7 @@ export async function handleSyncSession(request, env) {
   const sessionId = crypto.randomUUID();
   const origin = new URL(request.url).origin;
   const uploads = [];
+  const uploadExpiresAt = isoNowPlus(UPLOAD_URL_TTL_MS);
 
   for (const file of files) {
     const path = file?.path;
@@ -337,9 +343,9 @@ export async function handleSyncSession(request, env) {
     await env.DB.prepare(
       `INSERT OR REPLACE INTO upload_objects
          (device_id, mac, path, file_type, size_bytes, mtime_epoch, session_id,
-          object_key, upload_token, upload_state, ingest_status)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending')`
-    ).bind(deviceId, mac, path, fileType, sizeBytes, mtimeEpoch, sessionId, objectKey, token).run();
+          object_key, upload_token, upload_expires_at, upload_state, ingest_status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending')`
+    ).bind(deviceId, mac, path, fileType, sizeBytes, mtimeEpoch, sessionId, objectKey, token, uploadExpiresAt).run();
 
     uploads.push({
       path,
@@ -348,7 +354,7 @@ export async function handleSyncSession(request, env) {
     });
   }
 
-  return json({ session_id: sessionId, uploads });
+  return json({ session_id: sessionId, upload_expires_at: uploadExpiresAt, uploads });
 }
 
 export async function handleUploadPut(request, env, url) {
@@ -362,13 +368,17 @@ export async function handleUploadPut(request, env, url) {
   }
 
   const row = await env.DB.prepare(
-    `SELECT upload_token
+    `SELECT upload_token, upload_expires_at
        FROM upload_objects
       WHERE device_id = ? AND session_id = ? AND object_key = ?`
   ).bind(deviceId, sessionId, objectKey).first();
 
   if (!row || row.upload_token !== token) {
     return new Response("Unauthorized", { status: 401 });
+  }
+
+  if (row.upload_expires_at && Date.parse(row.upload_expires_at) < Date.now()) {
+    return new Response("Upload URL expired", { status: 403 });
   }
 
   await env.RAW_UPLOADS.put(objectKey, request.body);

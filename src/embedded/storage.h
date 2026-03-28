@@ -21,9 +21,10 @@ bool isSDMounted();
 // Returns false on failure
 bool initLogsDir();
 
-// Get the hourly encrypted log path for a given UTC date/hour:
-// /logs/YYYY-MM-DD-HH.logenc
-String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour);
+// Get the encrypted log path for a given UTC date/hour and boot session:
+// /logs/YYYY-MM-DD-HH-bNNNNNNNN.logenc
+// If bootSessionId is zero, the legacy hourly filename is returned.
+String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t bootSessionId = 0);
 
 // Get the metrics file path for a given date: /logs/YYYY-MM-DD.metrics
 String getMetricsPath(int year, uint8_t month, uint8_t day);

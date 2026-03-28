@@ -102,7 +102,10 @@ async function syncGpsLogs(db, client, start) {
         "gps_logs",
         GPS_LOGS_COLUMNS,
         chunk,
-        "ON CONFLICT (device_id, record_hash) DO NOTHING"
+        // Be tolerant of any replayed D1 rows. A targeted conflict clause on
+        // (device_id, record_hash) does not catch duplicate primary-key ids if
+        // sync_state is replayed or MotherDuck already contains the same row.
+        "ON CONFLICT DO NOTHING"
       );
       await client.query(sql, params);
     }

@@ -405,6 +405,95 @@ void test_wait_for_fix_succeeds_when_abort_returns_false() {
     TEST_ASSERT_TRUE(result);
 }
 
+void test_recovery_state_stays_idle_for_healthy_sample() {
+    GPSRecoveryState state = {};
+    GPSHealthSample sample = { 10, 10, 10, 0, 0, 0 };
+
+    GPSRecoveryAction action = updateGPSRecoveryState(state, sample);
+
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_NONE, action);
+    TEST_ASSERT_EQUAL(0, state.consecutive_bad_seconds);
+    TEST_ASSERT_FALSE(state.parser_reset_attempted);
+}
+
+void test_recovery_state_triggers_parser_reset_after_threshold() {
+    GPSRecoveryState state = {};
+    GPSHealthSample bad = { 0, 0, 0, 25, 1, 0 };
+    GPSRecoveryAction action = GPS_RECOVERY_NONE;
+
+    for (int i = 0; i < GPS_BAD_SECONDS_PARSER_RESET; i++) {
+        action = updateGPSRecoveryState(state, bad);
+    }
+
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_PARSER_RESET, action);
+    TEST_ASSERT_TRUE(state.parser_reset_attempted);
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_COOLDOWN_S, state.cooldown_seconds);
+}
+
+void test_recovery_state_respects_cooldown() {
+    GPSRecoveryState state = {};
+    GPSHealthSample bad = { 0, 0, 0, 25, 0, 0 };
+
+    GPSRecoveryAction action = GPS_RECOVERY_NONE;
+    for (int i = 0; i < GPS_BAD_SECONDS_PARSER_RESET; i++) {
+        action = updateGPSRecoveryState(state, bad);
+    }
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_PARSER_RESET, action);
+
+    action = updateGPSRecoveryState(state, bad);
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_NONE, action);
+}
+
+void test_recovery_state_escalates_to_full_reinit_after_persistent_bad_seconds() {
+    GPSRecoveryState state = {};
+    GPSHealthSample bad = { 0, 0, 0, 25, 1, 1 };
+    GPSRecoveryAction action = GPS_RECOVERY_NONE;
+
+    for (int i = 0; i < GPS_BAD_SECONDS_PARSER_RESET; i++) {
+        action = updateGPSRecoveryState(state, bad);
+    }
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_PARSER_RESET, action);
+
+    for (int i = 0; i < GPS_RECOVERY_COOLDOWN_S; i++) {
+        action = updateGPSRecoveryState(state, bad);
+        TEST_ASSERT_EQUAL(GPS_RECOVERY_NONE, action);
+    }
+
+    action = updateGPSRecoveryState(state, bad);
+
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_FULL_REINIT, action);
+    TEST_ASSERT_FALSE(state.parser_reset_attempted);
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_COOLDOWN_S, state.cooldown_seconds);
+}
+
+void test_recovery_state_resets_after_healthy_sample() {
+    GPSRecoveryState state = {};
+    GPSHealthSample bad = { 0, 0, 0, 25, 0, 0 };
+    GPSHealthSample good = { 10, 10, 10, 0, 0, 0 };
+
+    for (int i = 0; i < 3; i++) {
+        TEST_ASSERT_EQUAL(GPS_RECOVERY_NONE, updateGPSRecoveryState(state, bad));
+    }
+
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_NONE, updateGPSRecoveryState(state, good));
+    TEST_ASSERT_EQUAL(0, state.consecutive_bad_seconds);
+    TEST_ASSERT_FALSE(state.parser_reset_attempted);
+}
+
+void test_run_gps_watchdog_consumes_stats_without_recovery_for_healthy_sample() {
+    GPSRecoveryState state = {};
+    gpsDebugStats.bytes_read = 123;
+    gpsDebugStats.nav_pvt_messages = 10;
+    gpsDebugStats.nav_dop_messages = 10;
+
+    GPSWatchdogResult result = runGPSWatchdog(state, 10, true);
+
+    TEST_ASSERT_EQUAL(GPS_RECOVERY_NONE, result.action);
+    TEST_ASSERT_TRUE(result.gps_available);
+    TEST_ASSERT_EQUAL(123, (int)result.stats.bytes_read);
+    TEST_ASSERT_EQUAL(0, (int)takeGPSDebugStats().bytes_read);
+}
+
 int main(int /*argc*/, char** /*argv*/) {
     UNITY_BEGIN();
     RUN_TEST(test_speed_conversion_from_nav_pvt);
@@ -429,5 +518,11 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_fresh_update_true_when_new_nav_message_shares_same_second);
     RUN_TEST(test_wait_for_fix_exits_when_abort_returns_true);
     RUN_TEST(test_wait_for_fix_succeeds_when_abort_returns_false);
+    RUN_TEST(test_recovery_state_stays_idle_for_healthy_sample);
+    RUN_TEST(test_recovery_state_triggers_parser_reset_after_threshold);
+    RUN_TEST(test_recovery_state_respects_cooldown);
+    RUN_TEST(test_recovery_state_escalates_to_full_reinit_after_persistent_bad_seconds);
+    RUN_TEST(test_recovery_state_resets_after_healthy_sample);
+    RUN_TEST(test_run_gps_watchdog_consumes_stats_without_recovery_for_healthy_sample);
     return UNITY_END();
 }

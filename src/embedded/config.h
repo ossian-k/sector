@@ -38,6 +38,11 @@
 #define GPS_FIX_TIMEOUT_MS  300000  // 5 minute GPS fix timeout
 #define MIN_SATELLITES      4       // Minimum satellites for valid fix
 #define KNOTS_TO_MPH        1.15078 // Conversion factor
+#define GPS_MAX_BYTES_PER_LOOP 512  // Max UART bytes parsed per 100ms loop iteration
+#define GPS_MAX_PARSE_MS_PER_LOOP 5 // Max milliseconds spent parsing GPS bytes per loop iteration
+#define GPS_BAD_SECONDS_PARSER_RESET 5   // Consecutive bad GPS seconds before parser reset
+#define GPS_BAD_SECONDS_FULL_REINIT 10   // Consecutive bad GPS seconds before full GPS reinit
+#define GPS_RECOVERY_COOLDOWN_S 15       // Minimum seconds between GPS recovery actions
 
 // ── IMU Configuration ────────────────────────────────────────────────
 #define BMI160_I2C_ADDR     0x68
@@ -98,6 +103,7 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define NVS_KEY_DEVICE_ID   "device_id"
 #define NVS_KEY_WIFI_SSID   "wifi_ssid"
 #define NVS_KEY_WIFI_PASS   "wifi_pass"
+#define NVS_KEY_BOOT_COUNT  "boot_count"
 #define NVS_KEY_SYNC_DATE   "sync_date"
 #define NVS_KEY_SYNC_OFFSET "sync_offset"
 

@@ -20,6 +20,7 @@ static String deviceMac;
 static String wifiSSID;
 static String wifiPassword;
 static String aesKeyHex;
+static uint32_t bootSessionId = 0;
 
 static bool gpsFixAcquired = false;
 static bool displayAvailable = false;
@@ -31,6 +32,8 @@ static String currentLogPath;
 static AccelSummary lastAccelSummary = {};  // retained for display (updated every tick)
 static uint32_t writesAttemptedThisSecond = 0;
 static uint32_t writesSucceededThisSecond = 0;
+static uint32_t openFailuresThisSecond = 0;
+static uint32_t writeFailuresThisSecond = 0;
 static uint32_t gpsFreshUpdatesThisSecond = 0;
 static GPSDebugStats gpsDebugStatsThisSecond = {};
 static uint32_t gpsReadMsThisSecond = 0;
@@ -39,6 +42,7 @@ static uint32_t metricsMsThisSecond = 0;
 static uint32_t sdWriteMsThisSecond = 0;
 static uint32_t displayMsThisSecond = 0;
 static uint32_t loopMsThisSecond = 0;
+static GPSRecoveryState gpsRecoveryState = {};
 
 // Current date tracking for day rollover
 static int currentYear = 0;
@@ -135,6 +139,28 @@ static void setFallbackLogDate() {
     currentHour = 0;
 }
 
+static uint32_t reserveBootSessionId() {
+    preferences.begin(NVS_NAMESPACE, false);
+    uint32_t nextBootId = preferences.getUInt(NVS_KEY_BOOT_COUNT, 0) + 1;
+    preferences.putUInt(NVS_KEY_BOOT_COUNT, nextBootId);
+    preferences.end();
+    return nextBootId;
+}
+
+static void resetPerSecondLoopStats() {
+    writesAttemptedThisSecond = 0;
+    writesSucceededThisSecond = 0;
+    openFailuresThisSecond = 0;
+    writeFailuresThisSecond = 0;
+    gpsFreshUpdatesThisSecond = 0;
+    gpsReadMsThisSecond = 0;
+    imuReadMsThisSecond = 0;
+    metricsMsThisSecond = 0;
+    sdWriteMsThisSecond = 0;
+    displayMsThisSecond = 0;
+    loopMsThisSecond = 0;
+}
+
 // ── Sync RTC from GPS UTC time ──────────────────────────────────────
 static void syncRTCFromGPS(const GPSRecord &gps) {
     struct tm timeinfo;
@@ -184,6 +210,9 @@ void setup() {
     wifiPassword = preferences.getString(NVS_KEY_WIFI_PASS, "");
     aesKeyHex = preferences.getString(NVS_KEY_AES_KEY, "");
     preferences.end();
+
+    bootSessionId = reserveBootSessionId();
+    Serial.printf("Boot session: %lu\n", (unsigned long)bootSessionId);
 
     if (deviceId.length() == 0 || wifiSSID.length() == 0 || wifiPassword.length() == 0) {
         runProvisioning();
@@ -389,7 +418,7 @@ void setup() {
     ensureSyncDate(currentYear, currentMonth, currentDay);
     if (sdAvailable) {
         setMetricsDate(currentYear, currentMonth, currentDay);
-        currentLogPath = getLogPath(currentYear, currentMonth, currentDay, currentHour);
+        currentLogPath = getLogPath(currentYear, currentMonth, currentDay, currentHour, bootSessionId);
         Serial.printf("Logging to: %s\n", currentLogPath.c_str());
     } else {
         Serial.println("Logging disabled — no SD card");
@@ -450,7 +479,7 @@ void loop() {
             }
             if (sdAvailable) {
                 closeLogFile();
-                currentLogPath = getLogPath(currentYear, currentMonth, currentDay, currentHour);
+                currentLogPath = getLogPath(currentYear, currentMonth, currentDay, currentHour, bootSessionId);
                 if (newDay) {
                     resetSyncOffset(currentYear, currentMonth, currentDay);
                 }
@@ -506,13 +535,16 @@ void loop() {
         writesAttemptedThisSecond++;
         sectionStart = millis();
         if (!openLogFile(currentLogPath)) {
+            openFailuresThisSecond++;
             sdWriteMsThisSecond += millis() - sectionStart;
         } else {
-        logWriteSucceeded = writeRecord(currentLogPath, logRecord, lastAccelSummary);
-        sdWriteMsThisSecond += millis() - sectionStart;
-        if (logWriteSucceeded) {
-            writesSucceededThisSecond++;
-        }
+            logWriteSucceeded = writeRecord(currentLogPath, logRecord, lastAccelSummary);
+            sdWriteMsThisSecond += millis() - sectionStart;
+            if (logWriteSucceeded) {
+                writesSucceededThisSecond++;
+            } else {
+                writeFailuresThisSecond++;
+            }
         }
     }
 
@@ -520,9 +552,13 @@ void loop() {
 
     // ── Per-second display and speed updates ─────────────────────────
     if (perSecondTick) {
-        gpsDebugStatsThisSecond = takeGPSDebugStats();
+        GPSWatchdogResult gpsWatchdog = runGPSWatchdog(gpsRecoveryState,
+                                                       gpsFreshUpdatesThisSecond,
+                                                       gpsAvailable);
+        gpsDebugStatsThisSecond = gpsWatchdog.stats;
+        gpsAvailable = gpsWatchdog.gps_available;
         if (LOG_RATE_DEBUG) {
-            Serial.printf("[%lu] log_rate: loop=%d gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu dollars=%lu sig='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu displayMs=%lu loopMs=%lu\n",
+            Serial.printf("[%lu] log_rate: loop=%d gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu dollars=%lu sig='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu openFail=%lu writeFail=%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu displayMs=%lu loopMs=%lu\n",
                           millis(),
                           loopCounter,
                           (unsigned long)gpsFreshUpdatesThisSecond,
@@ -536,6 +572,8 @@ void loop() {
                           (unsigned long)gpsDebugStatsThisSecond.ubx_overlength_resets,
                           (unsigned long)writesSucceededThisSecond,
                           (unsigned long)writesAttemptedThisSecond,
+                          (unsigned long)openFailuresThisSecond,
+                          (unsigned long)writeFailuresThisSecond,
                           (unsigned long)gpsReadMsThisSecond,
                           (unsigned long)imuReadMsThisSecond,
                           (unsigned long)metricsMsThisSecond,
@@ -543,15 +581,8 @@ void loop() {
                           (unsigned long)displayMsThisSecond,
                           (unsigned long)loopMsThisSecond);
         }
-        writesAttemptedThisSecond = 0;
-        writesSucceededThisSecond = 0;
-        gpsFreshUpdatesThisSecond = 0;
-        gpsReadMsThisSecond = 0;
-        imuReadMsThisSecond = 0;
-        metricsMsThisSecond = 0;
-        sdWriteMsThisSecond = 0;
-        displayMsThisSecond = 0;
-        loopMsThisSecond = 0;
+
+        resetPerSecondLoopStats();
 
         updateSpeedBands(gpsRecord.speed_mph);
 

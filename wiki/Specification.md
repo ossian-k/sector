@@ -2,15 +2,15 @@
 ### Technical Specification & Implementation Guide
 *ESP32-C3 + Cloud Architecture for Sports Car Road Trip Logging*
 
-**Version 3.0 | March 2026**
+**Version 3.3 | March 2026**
 
 ---
 
 ## 1. Project Overview
 
-This document defines the complete architecture for a GPS data logger designed to track driving on a road trip. The system logs location, speed, altitude, accelerometer data, and derived performance metrics to a local SD card, with periodic batch synchronisation to a cloud backend via phone hotspot tethering.
+This document defines the current architecture for a GPS data logger designed to track driving on a road trip. The system logs location, speed, altitude, accelerometer data, and derived performance metrics to a local SD card, then bulk-uploads closed hourly files to a cloud backend via phone hotspot tethering.
 
-The system is designed for use in sports cars within a friend group and includes competitive leaderboard functionality allowing drivers to compare performance metrics across trips.
+The system is designed for use in sports cars within a friend group and includes competitive leaderboard functionality allowing drivers to compare performance metrics across trips. The upload path is optimised for fast durable landing in Cloudflare R2; decrypt and parse work happens server-side after upload rather than on the ESP32.
 
 A 0.96″ OLED display shows live telemetry (speed, satellites, G-force, trip distance) so the driver can confirm the logger is working without checking a phone.
 
@@ -179,7 +179,7 @@ Default screen during active logging. All four rows are always visible.
 
 - **Row 1:** Satellite count in the largest font. Fix badge shows `3D`, `2D`, or `--` (no fix).
 - **Row 2:** Recording dot blinks on each SD write (appears solid at 10Hz). Elapsed time since logging started.
-- **Row 3:** Sync status. While background sync is idle: "SYNC N done N left" (`.log.synced` count and pending `.log` count). While background sync is actively uploading: "SYNCING... Nk rec" (records synced so far today).
+- **Row 3:** Sync status. During normal operation this shows uploaded vs pending closed files. During boot sync it reflects file-based progress rather than record batches.
 - **Row 4:** Live 5V rail voltage (from ADC via voltage divider), SD free space, speed, and trip distance.
 
 **State 2 — Boot sync screen**
@@ -196,7 +196,7 @@ Shown during boot step 8 when WiFi sync is in progress.
 ```
 
 - WiFi line shows "connected" or "no hotspot found".
-- File name and progress advance as each upload completes.
+- File name and progress advance as each file upload completes.
 - Shows "SYNC COMPLETE" briefly when all files are uploaded, then transitions to GPS fix screen.
 
 **State 3 — Waiting for GPS fix**
@@ -438,12 +438,12 @@ ADC polling gives a precise, software-defined trigger voltage (4.1V), unlike a d
 ### 4.1 Log File Format
 
 ```
-Active:  /logs/YYYY-MM-DD.log
-Synced:  /logs/YYYY-MM-DD.log.synced
-Metrics: /logs/YYYY-MM-DD.metrics
+Hourly log: /logs/YYYY-MM-DD-HH.logenc
+Metrics:    /logs/YYYY-MM-DD.metrics
+Manifest:   /logs/upload_manifest.jsonl
 ```
 
-CSV record format — one line per fresh GPS update (target 10Hz):
+Each `.logenc` file contains AES-128-GCM encrypted per-record payloads. After server-side decryption, the plaintext CSV record format is:
 
 ``` 
 seq, timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
@@ -453,11 +453,13 @@ gps_valid, avg_x, avg_y, avg_z
 
 `hdop` is the horizontal dilution of precision reported by the GPS module. A value of `-1` indicates the GPS did not provide a valid HDOP reading for that record.
 
-`seq` is a per-device monotonically increasing record sequence number assigned on the ESP32 at write time. Cloud ingest uses `(device_id, seq)` as the uniqueness key, so retries and replayed batches do not depend on timestamp uniqueness.
+`seq` is a per-device monotonically increasing record sequence number assigned on the ESP32 at write time. Cloud ingest uses `(device_id, seq)` as the uniqueness key, so retries and replayed uploads do not depend on timestamp uniqueness.
 
 > **Note:** All speed values throughout the system are stored and transmitted in mph. The NEO-M8N outputs speed in knots; the firmware converts to mph (multiply by 1.15078) immediately on read.
 
 Records with `gps_valid=0` are excluded from route, distance, and speed calculations but retained for G-force and vibration analysis.
+
+The upload manifest stores one line per discovered file with its path, type, size, mtime, session and object metadata, and state transitions (`pending`, `put_ok`, `committed`).
 
 ### 4.2 Metrics File Format
 
@@ -487,11 +489,22 @@ The BMI160 axes are logged in device frame (raw, uncorrected for mounting orient
 
 Coordinate frame decomposition is performed server-side using GPS heading (course over ground) at each record. This approach means that even if a device is incorrectly mounted or moves during a trip, the raw axis data is preserved and can be reprocessed offline. The transform is only applied to records where speed_mph > 5 and gps_valid = true.
 
-The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the Cloudflare Worker during sync ingestion and stored in D1 / MotherDuck alongside the raw axis values.
+The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the Cloudflare queue consumer during async ingest and stored in D1 / MotherDuck alongside the raw axis values.
 
 ---
 
 ## 5. Sync Architecture
+
+> **Current implementation note:** This section has legacy row-batch material below. Where there is a conflict, the current firmware behaviour is:
+>
+> - Logs rotate hourly as `/logs/YYYY-MM-DD-HH.logenc`
+> - Boot sync scans closed `.logenc` and `.metrics` files plus `/logs/upload_manifest.jsonl`
+> - The device calls `POST /sync/session`, uploads raw file bytes to signed `PUT /upload/:objectKey` URLs, then calls `POST /sync/commit`
+> - Cloudflare R2 is the first durable landing point
+> - A Cloudflare Queue consumer performs server-side decrypt and parse work after upload
+> - `ENABLE_BACKGROUND_SYNC` is currently disabled because live HTTP upload blocks the 10Hz loop on ESP32-C3
+>
+> **Current limitation:** the active current-hour `.logenc` file should be treated as pending until it is closed by rollover or reboot. The supported sync path today is upload of closed files.
 
 ### 5.1 Boot Sync Flow
 
@@ -553,6 +566,18 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 ---
 
 ## 6. Cloud Architecture
+
+> **Current implementation note:** The hot path is now `ESP32 -> /sync/session -> signed PUT /upload/... -> R2 -> /sync/commit -> Queue consumer`.
+>
+> Current cloud responsibilities:
+>
+> - Cloudflare Worker issues signed upload URLs and verifies commits
+> - Cloudflare R2 stores raw uploaded objects
+> - D1 stores `upload_objects` metadata and `device_keys`
+> - The queue consumer decrypts `.logenc` objects server-side and currently writes parsed telemetry into D1 `gps_logs` / `trip_metrics`
+> - The scheduled Worker still syncs D1 to MotherDuck every 5 minutes
+>
+> This means the hotspot-critical path is file upload, not row-by-row D1 ingestion.
 
 ### 6.1 Stack
 
@@ -627,6 +652,40 @@ CREATE INDEX IF NOT EXISTS idx_gps_device_seq  ON gps_logs (device_id, seq);
 CREATE INDEX IF NOT EXISTS idx_gps_valid ON gps_logs (device_id, gps_valid, timestamp);
 ```
 
+**upload_objects**
+
+```sql
+CREATE TABLE IF NOT EXISTS upload_objects (
+  id                 INTEGER PRIMARY KEY,
+  device_id          TEXT NOT NULL,
+  mac                TEXT,
+  path               TEXT NOT NULL,
+  file_type          TEXT NOT NULL,
+  size_bytes         INTEGER NOT NULL,
+  mtime_epoch        INTEGER NOT NULL DEFAULT 0,
+  session_id         TEXT NOT NULL,
+  object_key         TEXT NOT NULL,
+  upload_token       TEXT NOT NULL,
+  upload_state       TEXT NOT NULL DEFAULT 'pending',
+  ingest_status      TEXT NOT NULL DEFAULT 'pending',
+  ingested_row_count INTEGER NOT NULL DEFAULT 0,
+  uploaded_at        TEXT,
+  committed_at       TEXT,
+  error_text         TEXT,
+  UNIQUE (device_id, path, size_bytes, mtime_epoch)
+);
+```
+
+**device_keys**
+
+```sql
+CREATE TABLE IF NOT EXISTS device_keys (
+  device_id   TEXT PRIMARY KEY,
+  aes_key_hex TEXT NOT NULL,
+  created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+```
+
 **trip_metrics**
 
 ```sql
@@ -672,7 +731,7 @@ The Worker exposes a `POST /query` endpoint that proxies arbitrary read-only SQL
 
 **Authentication:** Every request must include the header `X-Query-Password` matching the `QUERY_PASSWORD` Worker secret. Requests without a valid password return 401.
 
-**Read-only enforcement:** Two layers. First, a word-boundary regex rejects SQL containing write keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`, `REPLACE`, `ATTACH`, `DETACH`, `COPY`, `VACUUM`, `PRAGMA`) before the query is sent. Second, the connection uses the shared `MOTHERDUCK_CONNECTION_STRING`. After connecting, the Worker immediately executes `SET motherduck_readonly = true` to enforce read-only mode at the MotherDuck session level, independent of the keyword guard.
+**Read-only enforcement:** Two layers. First, a word-boundary regex rejects SQL containing write keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`, `REPLACE`, `ATTACH`, `DETACH`, `COPY`, `VACUUM`, `PRAGMA`) before the query is sent. Second, the connection string is generated from `MOTHERDUCK_DATABASE` and `MOTHERDUCK_TOKEN`. After connecting, the Worker immediately executes `SET motherduck_readonly = true` to enforce read-only mode at the MotherDuck session level, independent of the keyword guard.
 
 **CORS:** All responses include `Access-Control-Allow-Origin: *` to permit requests from the Cloudflare Pages web app.
 
@@ -680,7 +739,8 @@ The Worker exposes a `POST /query` endpoint that proxies arbitrary read-only SQL
 
 **Secrets required:**
 - `QUERY_PASSWORD` — shared password known to all trip participants
-- `MOTHERDUCK_CONNECTION_STRING` — shared with the sync handler (no separate read-only token required)
+- `MOTHERDUCK_DATABASE` — MotherDuck database name
+- `MOTHERDUCK_TOKEN` — MotherDuck access token
 
 ---
 
@@ -744,9 +804,9 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | /logs missing on first boot          | `SD.mkdir('/logs')` called in `initStorage()`. Halt with 2-flash if mkdir fails.                            |
 | Duplicate records on sync retry      | D1 `INSERT OR IGNORE` on `UNIQUE(device_id, seq)`.                                                          |
 | Stale GPS parser state at 10Hz loop  | Firmware logs only on fresh GPS updates; repeated UTC timestamps no longer generate duplicate/stale rows.   |
-| Cloudflare Worker CPU limit          | 500 records per batch. Well within 10ms CPU limit per invocation.                                           |
-| ESP32-C3 RAM during upload           | Chunked HTTP streaming. Max ~1KB in memory regardless of file size.                                         |
-| Watchdog reset during upload         | `yield()` every 100 records. Watchdog reset at start of each batch.                                         |
+| Cloudflare Worker ingest pressure    | Raw files land in R2 first. Decrypt and parse happen asynchronously in the queue consumer.                  |
+| ESP32-C3 RAM during upload           | File bytes are streamed from SD to the signed PUT URL. No full request body is built in RAM.                |
+| Current-hour upload edge case        | Only closed hourly files should be treated as eligible for upload. Partial active-hour uploads are deferred.|
 | 0–60 accuracy ±0.05s at 10Hz         | Sufficient precision for competitive comparison between friends.                                            |
 | Aborted acceleration run             | Speed drop >10mph during measurement resets run timer.                                                      |
 | gps_valid=0 in calculations          | All Haversine and speed calculations filter to `gps_valid=1` only.                                          |
@@ -789,7 +849,8 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | U8g2           | `olikraus/U8g2`             | SSD1315 OLED display driver      |
 | SD             | Built-in ESP32 Arduino core | Micro SD card via SPI            |
 | WiFi           | Built-in ESP32 Arduino core | Hotspot connection               |
-| HTTPClient     | Built-in ESP32 Arduino core | HTTP POST to Cloudflare Worker   |
+| HTTPClient     | Built-in ESP32 Arduino core | JSON control-plane POSTs to Cloudflare Worker |
+| WiFiClientSecure | Built-in ESP32 Arduino core | Signed PUT uploads to Cloudflare R2 |
 | Wire           | Built-in ESP32 Arduino core | I2C bus for BMI160 + OLED        |
 | Preferences    | Built-in ESP32 Arduino core | NVS storage for device config    |
 | time.h         | Built-in ESP32 Arduino core | RTC and UTC timestamp management |
@@ -798,9 +859,8 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 
 | Tool                  | Use Case                                                                          | URL                    |
 |-----------------------|-----------------------------------------------------------------------------------|------------------------|
-| Grafana Cloud         | Speed, altitude, G-force time series dashboards                                   | grafana.com            |
 | Kepler.gl             | Route replay with colour coding by speed or G-force                               | kepler.gl              |
-| Cloudflare Dashboard  | Raw data browsing, row counts, query console                                      | dash.cloudflare.com    |
+| Cloudflare Dashboard  | R2 / D1 / Queue inspection, row counts, query console                             | dash.cloudflare.com    |
 | DuckDB                | Local analytical queries on exported data — leaderboard, G-G diagrams, corner analysis | duckdb.org        |
 | Observable Plot       | Custom G-G diagram scatter plot                                                   | observablehq.com       |
 
@@ -823,3 +883,4 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 3.0     | March 2026 | Added `/query` endpoint to Cloudflare Worker. Accepts arbitrary read-only SQL against MotherDuck via POST with `X-Query-Password` authentication. Read-only guard rejects write keywords. CORS enabled for Cloudflare Pages origin. Grafana removed from stack — MotherDuck is now the sole analytical layer. Custom web app (Cloudflare Pages) replaces Grafana as the dashboard and visualisation layer. `QUERY_PASSWORD` added as Worker secret. Read-only enforcement uses `SET motherduck_readonly = true` at session level via the shared `MOTHERDUCK_CONNECTION_STRING` — no separate read-only token required (not available on MotherDuck free tier). |
 | 3.1     | March 2026 | GPS configuration hardened with UBX ACK checks and explicit NMEA message-rate configuration at 115200 baud. Main loop now writes records only when a fresh GPS update is observed. Added per-device `seq` to every GPS log row, changing cloud dedupe from `UNIQUE(device_id, timestamp)` to `UNIQUE(device_id, seq)`. CSV log format updated from 16 to 17 fields. |
 | 3.2     | March 2026 | Firmware GPS path migrated from TinyGPSPlus/NMEA parsing to native u-blox UBX binary parsing. `UBX-NAV-PVT` now provides time, position, speed, heading, fix status, and satellites; `UBX-NAV-DOP` provides `hdop`. Receiver configuration is now performed at 9600 baud with the baud switch to 115200 last. README and specification updated to reflect the new GPS architecture. |
+| 3.3     | March 2026 | Sync architecture changed from row-batch `/sync` uploads to file-based `session -> signed PUT -> commit`. Logs now rotate hourly as encrypted `.logenc` files, raw uploads land in Cloudflare R2, upload state is tracked in D1 `upload_objects`, AES keys are stored in D1 `device_keys`, and a queue consumer performs server-side decrypt and parse before the existing D1 -> MotherDuck scheduled sync. MotherDuck connection config changed from a single connection string secret to `MOTHERDUCK_DATABASE` plus `MOTHERDUCK_TOKEN`. |

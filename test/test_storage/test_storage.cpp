@@ -113,11 +113,12 @@ void test_write_record_sdbusy_cleared() {
     TEST_ASSERT_FALSE(sdBusy);
 }
 
-void test_hourly_log_path_format() {
-    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18-14.logenc", getLogPath(2026, 3, 18, 14).c_str());
+void test_boot_session_log_path_format() {
+    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18-14-b00000042.logenc",
+                             getLogPath(2026, 3, 18, 14, 42).c_str());
 }
 
-void test_hourly_log_path_zero_pads() {
+void test_legacy_hourly_log_path_zero_pads_when_boot_id_omitted() {
     TEST_ASSERT_EQUAL_STRING("/logs/2026-01-05-03.logenc", getLogPath(2026, 1, 5, 3).c_str());
 }
 
@@ -132,8 +133,8 @@ int main(int, char**) {
     RUN_TEST(test_get_unsynced_metrics_files_returns_metrics_only);
     RUN_TEST(test_write_record_column_count);
     RUN_TEST(test_write_record_sdbusy_cleared);
-    RUN_TEST(test_hourly_log_path_format);
-    RUN_TEST(test_hourly_log_path_zero_pads);
+    RUN_TEST(test_boot_session_log_path_format);
+    RUN_TEST(test_legacy_hourly_log_path_zero_pads_when_boot_id_omitted);
     RUN_TEST(test_metrics_path_format);
     return UNITY_END();
 }

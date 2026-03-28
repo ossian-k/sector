@@ -20,8 +20,9 @@ static int _mock_unsynced_file_count = 0;
 static String _mock_metrics_files[8];
 static int _mock_metrics_file_count = 0;
 
-String getLogPath(int y, uint8_t m, uint8_t d, uint8_t h) {
+String getLogPath(int y, uint8_t m, uint8_t d, uint8_t h, uint32_t bootSessionId) {
     char buf[40];
+    (void)bootSessionId;
     snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d%s", LOG_DIR, y, m, d, h, LOG_EXTENSION);
     return String(buf);
 }
