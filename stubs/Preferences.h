@@ -64,6 +64,10 @@ public:
     bool begin(const char* /*ns*/, bool /*readOnly*/ = true) { return true; }
     void end() {}
 
+    bool isKey(const char* key) const {
+        return _prefs_str_find(key) >= 0 || _prefs_uint_find(key) >= 0;
+    }
+
     String getString(const char* key, const String& def = String()) const {
         int i = _prefs_str_find(key);
         return i >= 0 ? _mock_prefs_str[i].value : def;
@@ -78,6 +82,21 @@ public:
             _mock_prefs_str[i].used = true;
         }
         _mock_prefs_str[i].value = value;
+        return true;
+    }
+
+    bool remove(const char* key) {
+        int i = _prefs_str_find(key);
+        if (i >= 0) {
+            _mock_prefs_str[i].used = false;
+            _mock_prefs_str[i].value = String();
+        }
+
+        int j = _prefs_uint_find(key);
+        if (j >= 0) {
+            _mock_prefs_uint[j].used = false;
+            _mock_prefs_uint[j].value = 0;
+        }
         return true;
     }
 

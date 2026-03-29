@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include <ctype.h>
+#include <stdlib.h>
 #include <string>
 #include <time.h>   // struct tm, mktime, time_t
 
@@ -71,6 +73,24 @@ public:
         append(s);
         return true;
     }
+
+    void trim() {
+        size_t start = 0;
+        while (start < size() && isspace(static_cast<unsigned char>((*this)[start]))) {
+            start++;
+        }
+
+        size_t end = size();
+        while (end > start && isspace(static_cast<unsigned char>((*this)[end - 1]))) {
+            end--;
+        }
+
+        *this = substr(start, end - start);
+    }
+
+    int toInt() const {
+        return empty() ? 0 : std::atoi(c_str());
+    }
 };
 
 // millis() is backed by a global that unit tests control.
@@ -115,6 +135,10 @@ static int     _mock_serial_rx_pos      = 0;
 static uint8_t        _mock_serial_tx_buf[256] = {};
 static int            _mock_serial_tx_len      = 0;
 static unsigned long  _mock_serial_last_baud   = 0;
+static unsigned long  _mock_serial_begin_history[16] = {};
+static int            _mock_serial_begin_count = 0;
+static void (*_mock_serial_begin_hook)(unsigned long baud) = nullptr;
+static String         _mock_serial_read_string_until_value = "";
 
 class HardwareSerial {
 public:
@@ -123,6 +147,12 @@ public:
     void begin(unsigned long baud, uint32_t /*config*/ = 0,
                int /*rx_pin*/ = -1, int /*tx_pin*/ = -1) {
         _mock_serial_last_baud = baud;
+        if (_mock_serial_begin_count < (int)(sizeof(_mock_serial_begin_history) / sizeof(_mock_serial_begin_history[0]))) {
+            _mock_serial_begin_history[_mock_serial_begin_count++] = baud;
+        }
+        if (_mock_serial_begin_hook) {
+            _mock_serial_begin_hook(baud);
+        }
     }
 
     int available() const {
@@ -142,6 +172,11 @@ public:
         }
         return len;
     }
+
+    void print(const char* /*s*/) {}
+    void println(const char* /*s*/ = "") {}
+    void println(const String& /*s*/) {}
+    String readStringUntil(char /*terminator*/) { return _mock_serial_read_string_until_value; }
 
     void flush() {}
 

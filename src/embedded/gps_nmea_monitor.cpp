@@ -5,7 +5,7 @@
 
 namespace {
 
-HardwareSerial GPSSerial(0);
+HardwareSerial GPSSerial(GPS_UART_NUM);
 
 constexpr uint32_t USB_BAUD = 115200;
 constexpr uint32_t GPS_BAUD_CANDIDATES[] = {9600, 115200, 38400};

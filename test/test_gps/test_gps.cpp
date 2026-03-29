@@ -17,6 +17,9 @@ void setUp() {
     _mock_serial_rx_pos = 0;
     _mock_serial_tx_len = 0;
     _mock_serial_last_baud = 0;
+    _mock_serial_begin_count = 0;
+    memset(_mock_serial_begin_history, 0, sizeof(_mock_serial_begin_history));
+    _mock_serial_begin_hook = nullptr;
     _mock_millis_val = 0;
     resetGpsState();
 }
@@ -57,9 +60,10 @@ static void queueConfigureAcks() {
     appendAck(0x06, 0x01);  // disable NMEA-GSV
     appendAck(0x06, 0x01);  // disable NMEA-RMC
     appendAck(0x06, 0x01);  // disable NMEA-VTG
+    appendAck(0x06, 0x01);  // disable NMEA-TXT
     appendAck(0x06, 0x01);  // enable NAV-PVT
     appendAck(0x06, 0x08);  // CFG-RATE
-    appendAck(0x06, 0x01);  // enable NAV-DOP
+    appendAck(0x06, 0x01);  // disable NAV-DOP
 }
 
 static void appendNavDop(uint32_t iTow, uint16_t hDopX100) {
@@ -128,6 +132,20 @@ static void appendNavPvt(uint32_t iTow,
     payload[79] = (uint8_t)(flags3 >> 8);
 
     appendUbxPacket(UBX_CLASS_NAV, UBX_ID_NAV_PVT, payload, sizeof(payload));
+}
+
+static void queueReinitAcksOnBaud(unsigned long baud) {
+    if (baud != GPS_BAUD && baud != GPS_BAUD_HIGH) {
+        return;
+    }
+
+    if (_mock_serial_rx_pos < _mock_serial_rx_len) {
+        return;
+    }
+
+    _mock_serial_rx_len = 0;
+    _mock_serial_rx_pos = 0;
+    queueConfigureAcks();
 }
 
 void test_speed_conversion_from_nav_pvt() {
@@ -237,7 +255,7 @@ void test_time_zero_fill_when_invalid() {
     TEST_ASSERT_EQUAL(0, (int)r.centisecond);
 }
 
-void test_configure_gps_10hz_ubx_bytes() {
+void test_configure_gps_profile_ubx_bytes() {
     queueConfigureAcks();
     TEST_ASSERT_TRUE(configureGPS10Hz());
 
@@ -257,12 +275,21 @@ void test_configure_gps_10hz_ubx_bytes() {
     appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x03, 0);
     appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x04, 0);
     appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x05, 0);
+    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x41, 0);
     appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_PVT, 1);
-    memcpy(expected + pos, UBX_CFG_RATE_10HZ, sizeof(UBX_CFG_RATE_10HZ));
-    pos += (int)sizeof(UBX_CFG_RATE_10HZ);
-    appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 1);
-    memcpy(expected + pos, UBX_CFG_PRT_115200, sizeof(UBX_CFG_PRT_115200));
-    pos += (int)sizeof(UBX_CFG_PRT_115200);
+    uint8_t cfgRate[14] = {
+        UBX_SYNC_1, UBX_SYNC_2,
+        0x06, 0x08,
+        0x06, 0x00,
+        0x64, 0x00,
+        0x01, 0x00,
+        0x01, 0x00,
+        0x00, 0x00
+    };
+    appendUbxChecksum(cfgRate, 6);
+    memcpy(expected + pos, cfgRate, sizeof(cfgRate));
+    pos += (int)sizeof(cfgRate);
+    appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 0);
 
     TEST_ASSERT_EQUAL(pos, _mock_serial_tx_len);
     for (int i = 0; i < pos; i++) {
@@ -270,22 +297,23 @@ void test_configure_gps_10hz_ubx_bytes() {
     }
 }
 
-void test_configure_gps_10hz_reinits_uart_at_high_baud() {
+void test_configure_gps_10hz_keeps_uart_at_default_baud() {
     queueConfigureAcks();
     TEST_ASSERT_TRUE(configureGPS10Hz());
-    TEST_ASSERT_EQUAL(GPS_BAUD_HIGH, (int)_mock_serial_last_baud);
+    TEST_ASSERT_EQUAL(0, (int)_mock_serial_last_baud);
 }
 
-void test_configure_gps_10hz_tolerates_missing_nav_dop_ack() {
+void test_configure_gps_10hz_tolerates_missing_nav_dop_disable_ack() {
     appendAck(0x06, 0x01);         // disable NMEA-GGA
     appendAck(0x06, 0x01);         // disable NMEA-GLL
     appendAck(0x06, 0x01);         // disable NMEA-GSA
     appendAck(0x06, 0x01);         // disable NMEA-GSV
     appendAck(0x06, 0x01);         // disable NMEA-RMC
     appendAck(0x06, 0x01);         // disable NMEA-VTG
+    appendAck(0x06, 0x01);         // disable NMEA-TXT
     appendAck(0x06, 0x01);         // enable NAV-PVT
     appendAck(0x06, 0x08);         // CFG-RATE
-    appendAck(0x06, 0x01, false);  // NAV-DOP rejected
+    appendAck(0x06, 0x01, false);  // NAV-DOP disable rejected
 
     TEST_ASSERT_TRUE(configureGPS10Hz());
 }
@@ -494,6 +522,28 @@ void test_run_gps_watchdog_consumes_stats_without_recovery_for_healthy_sample() 
     TEST_ASSERT_EQUAL(0, (int)takeGPSDebugStats().bytes_read);
 }
 
+void test_recover_gps_full_reinit_uses_default_baud_profile() {
+    _mock_serial_begin_hook = queueReinitAcksOnBaud;
+
+    TEST_ASSERT_TRUE(recoverGPS(true));
+
+    TEST_ASSERT_GREATER_THAN_INT(0, _mock_serial_begin_count);
+    TEST_ASSERT_EQUAL(GPS_BAUD, (int)_mock_serial_begin_history[0]);
+    TEST_ASSERT_EQUAL(GPS_BAUD, (int)_mock_serial_last_baud);
+}
+
+void test_recover_gps_full_reinit_fails_when_default_baud_unresponsive() {
+    _mock_serial_begin_hook = [](unsigned long /*baud*/) {
+        _mock_serial_rx_len = 0;
+        _mock_serial_rx_pos = 0;
+    };
+
+    TEST_ASSERT_FALSE(recoverGPS(true));
+
+    TEST_ASSERT_GREATER_THAN_INT(0, _mock_serial_begin_count);
+    TEST_ASSERT_EQUAL(GPS_BAUD, (int)_mock_serial_begin_history[0]);
+}
+
 int main(int /*argc*/, char** /*argv*/) {
     UNITY_BEGIN();
     RUN_TEST(test_speed_conversion_from_nav_pvt);
@@ -505,9 +555,9 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_zero_fill_when_gps_invalid);
     RUN_TEST(test_time_population);
     RUN_TEST(test_time_zero_fill_when_invalid);
-    RUN_TEST(test_configure_gps_10hz_ubx_bytes);
-    RUN_TEST(test_configure_gps_10hz_reinits_uart_at_high_baud);
-    RUN_TEST(test_configure_gps_10hz_tolerates_missing_nav_dop_ack);
+    RUN_TEST(test_configure_gps_profile_ubx_bytes);
+    RUN_TEST(test_configure_gps_10hz_keeps_uart_at_default_baud);
+    RUN_TEST(test_configure_gps_10hz_tolerates_missing_nav_dop_disable_ack);
     RUN_TEST(test_configure_gps_10hz_returns_false_on_missing_ack);
     RUN_TEST(test_timestamp_ms_from_millis);
     RUN_TEST(test_hdop_populated_when_matching_nav_dop_seen);
@@ -524,5 +574,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_recovery_state_escalates_to_full_reinit_after_persistent_bad_seconds);
     RUN_TEST(test_recovery_state_resets_after_healthy_sample);
     RUN_TEST(test_run_gps_watchdog_consumes_stats_without_recovery_for_healthy_sample);
+    RUN_TEST(test_recover_gps_full_reinit_uses_default_baud_profile);
+    RUN_TEST(test_recover_gps_full_reinit_fails_when_default_baud_unresponsive);
     return UNITY_END();
 }

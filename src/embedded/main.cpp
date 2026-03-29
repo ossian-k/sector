@@ -12,13 +12,14 @@
 #include "metrics.h"
 #include "display.h"
 #include "sync.h"
+#include "wifi_config.h"
 
 // ── Global State ─────────────────────────────────────────────────────
 static Preferences preferences;
 static String deviceId;
 static String deviceMac;
-static String wifiSSID;
-static String wifiPassword;
+static WiFiCredential wifiNetworks[WIFI_MAX_NETWORKS];
+static size_t wifiNetworkCount = 0;
 static String aesKeyHex;
 static uint32_t bootSessionId = 0;
 
@@ -48,6 +49,22 @@ static GPSRecoveryState gpsRecoveryState = {};
 static int currentYear = 0;
 static uint8_t currentMonth = 0, currentDay = 0, currentHour = 0;
 
+static void formatNonUbxHex(const GPSDebugStats &stats, char *out, size_t outLen) {
+    if (outLen == 0) return;
+    out[0] = '\0';
+
+    size_t pos = 0;
+    for (uint8_t i = 0; i < stats.non_ubx_hex_len; ++i) {
+        int written = snprintf(out + pos, outLen - pos, "%s%02X",
+                               (i == 0) ? "" : " ",
+                               stats.non_ubx_hex[i]);
+        if (written < 0 || (size_t)written >= (outLen - pos)) {
+            break;
+        }
+        pos += (size_t)written;
+    }
+}
+
 // ── Boot Error Handler ───────────────────────────────────────────────
 static void bootError(const char *msg, int flashCount) {
     Serial.printf("BOOT ERROR: %s\n", msg);
@@ -61,41 +78,6 @@ static void bootError(const char *msg, int flashCount) {
 }
 
 // ── Device Provisioning (Section 3.3) ────────────────────────────────
-static void runProvisioning() {
-    Serial.println("\n=== GPS Logger Device Provisioning ===");
-    Serial.println("No device configuration found. Please enter the following:\n");
-
-    // Device ID
-    Serial.print("Device ID (e.g. example-car): ");
-    while (!Serial.available()) { delay(10); }
-    deviceId = Serial.readStringUntil('\n');
-    deviceId.trim();
-    Serial.println(deviceId);
-
-    // WiFi SSID
-    Serial.print("WiFi SSID (phone hotspot name): ");
-    while (!Serial.available()) { delay(10); }
-    wifiSSID = Serial.readStringUntil('\n');
-    wifiSSID.trim();
-    Serial.println(wifiSSID);
-
-    // WiFi Password
-    Serial.print("WiFi Password: ");
-    while (!Serial.available()) { delay(10); }
-    wifiPassword = Serial.readStringUntil('\n');
-    wifiPassword.trim();
-    Serial.println("********");
-
-    // Save to NVS
-    preferences.begin(NVS_NAMESPACE, false);
-    preferences.putString(NVS_KEY_DEVICE_ID, deviceId);
-    preferences.putString(NVS_KEY_WIFI_SSID, wifiSSID);
-    preferences.putString(NVS_KEY_WIFI_PASS, wifiPassword);
-    preferences.end();
-
-    Serial.println("\nConfiguration saved to NVS. Continuing boot...\n");
-}
-
 // ── Sync display callback ────────────────────────────────────────────
 static void syncDisplayCallback(const char *filename, int current, int total) {
     displayBootSync("connected", filename, current, total);
@@ -188,12 +170,13 @@ void setup() {
     delay(500);  // Allow USB CDC to enumerate
     Serial.println("GPS Data Logger v2.1 — Booting...");
 
-    // ── Step 0: Initialise I2C + OLED (first for boot diagnostics) ───
+    // ── Step 0: Initialise I2C bus and optionally OLED (first for boot diagnostics) ───
+    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    Wire.setClock(I2C_BUS_HZ);
     #if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_DISPLAY
     displayAvailable = false;
     Serial.println("GPS isolation mode: display disabled");
     #else
-    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
     displayAvailable = initDisplay();
     if (displayAvailable) {
         displayBootSplash();
@@ -206,16 +189,15 @@ void setup() {
     // ── Step 1: Check NVS for device provisioning ────────────────────
     preferences.begin(NVS_NAMESPACE, true);  // Read-only
     deviceId = preferences.getString(NVS_KEY_DEVICE_ID, "");
-    wifiSSID = preferences.getString(NVS_KEY_WIFI_SSID, "");
-    wifiPassword = preferences.getString(NVS_KEY_WIFI_PASS, "");
+    loadWiFiNetworks(preferences, wifiNetworks, WIFI_MAX_NETWORKS, wifiNetworkCount);
     aesKeyHex = preferences.getString(NVS_KEY_AES_KEY, "");
     preferences.end();
 
     bootSessionId = reserveBootSessionId();
     Serial.printf("Boot session: %lu\n", (unsigned long)bootSessionId);
 
-    if (deviceId.length() == 0 || wifiSSID.length() == 0 || wifiPassword.length() == 0) {
-        runProvisioning();
+    if (deviceId.length() == 0 || wifiNetworkCount == 0) {
+        runWiFiProvisioning(preferences, deviceId, wifiNetworks, WIFI_MAX_NETWORKS, wifiNetworkCount);
     }
     // Derive hardware MAC from eFuse — unique per chip, used as stable device identifier
     uint64_t efuseMac = ESP.getEfuseMac();
@@ -284,15 +266,25 @@ void setup() {
     }
     #endif
 
+    #if GPS_TEST_DISABLE_IMU_RUNTIME
+    if (imuAvailable) {
+        Serial.println("GPS test mode: IMU runtime disabled");
+    }
+    imuAvailable = false;
+    #endif
+
     // ── Step 7: Attempt WiFi connection ──────────────────────────────
     #if GPS_ISOLATION_MODE
     Serial.println("GPS isolation mode: WiFi/sync disabled");
     #else
-    Serial.printf("Connecting to WiFi: %s\n", wifiSSID.c_str());
-    bool wifiConnected = connectWiFi(wifiSSID, wifiPassword);
+    for (size_t i = 0; i < wifiNetworkCount; i++) {
+        Serial.printf("Stored WiFi %u: %s\n", (unsigned int)(i + 1), wifiNetworks[i].ssid.c_str());
+    }
+    String connectedSSID;
+    bool wifiConnected = connectWiFi(wifiNetworks, wifiNetworkCount, &connectedSSID);
 
     if (wifiConnected) {
-        Serial.println("WiFi connected");
+        Serial.printf("WiFi connected: %s\n", connectedSSID.c_str());
 
         // ── Step 8: Batch sync unsynced files ────────────────────────
         if (displayAvailable) {
@@ -324,7 +316,7 @@ void setup() {
 
     // Initialise background sync state machine (always, regardless of boot sync result)
     #if ENABLE_BACKGROUND_SYNC
-    initBackgroundSync(deviceId, deviceMac, wifiSSID, wifiPassword);
+    initBackgroundSync(deviceId, deviceMac, wifiNetworks, wifiNetworkCount);
     #endif
 
     // ── Step 9: Initialise GPS ───────────────────────────────────────
@@ -342,6 +334,18 @@ void setup() {
         delay(2000);
         if (displayAvailable) displayBootSplash();
     }
+
+    #if GPS_DIAGNOSTIC_SWEEP_MODE
+    if (gpsAvailable) {
+        runGPSCapabilitySweep(GPS_DIAGNOSTIC_WINDOW_MS);
+    } else {
+        Serial.println("GPS sweep skipped: GPS unavailable");
+    }
+    Serial.println("GPS sweep complete");
+    while (true) {
+        delay(1000);
+    }
+    #endif
 
     // ── Step 10: Wait for GPS fix ────────────────────────────────────
     if (gpsAvailable) {
@@ -502,24 +506,6 @@ void loop() {
     bool perSecondTick = (loopCounter >= DISPLAY_UPDATE_INTERVAL);
     bool shouldLog = gpsRecord.fresh_update || imuAvailable;
 
-    if (!gpsRecord.fresh_update) {
-        logRecord.latitude = 0.0;
-        logRecord.longitude = 0.0;
-        logRecord.altitude_m = 0.0f;
-        logRecord.speed_mph = 0.0f;
-        logRecord.heading_deg = 0.0f;
-        logRecord.satellites = 0;
-        logRecord.hdop = -1.0f;
-        logRecord.gps_valid = false;
-        logRecord.fix_type = 0;
-        logRecord.year = 0;
-        logRecord.month = 0;
-        logRecord.day = 0;
-        logRecord.hour = 0;
-        logRecord.minute = 0;
-        logRecord.second = 0;
-        logRecord.centisecond = 0;
-    }
 
     // ── Update metrics ───────────────────────────────────────────────
     if (gpsRecord.fresh_update) {
@@ -533,6 +519,9 @@ void loop() {
     bool logWriteSucceeded = false;
     if (sdAvailable && shouldLog) {
         writesAttemptedThisSecond++;
+#if GPS_TEST_DISABLE_SD_WRITES
+        logWriteSucceeded = true;
+#else
         sectionStart = millis();
         if (!openLogFile(currentLogPath)) {
             openFailuresThisSecond++;
@@ -546,6 +535,7 @@ void loop() {
                 writeFailuresThisSecond++;
             }
         }
+#endif
     }
 
     updateLoggingLed(logWriteSucceeded);
@@ -558,16 +548,22 @@ void loop() {
         gpsDebugStatsThisSecond = gpsWatchdog.stats;
         gpsAvailable = gpsWatchdog.gps_available;
         if (LOG_RATE_DEBUG) {
-            Serial.printf("[%lu] log_rate: loop=%d gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu dollars=%lu sig='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu openFail=%lu writeFail=%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu displayMs=%lu loopMs=%lu\n",
+            char sigHex[3 * 8] = {};
+            formatNonUbxHex(gpsDebugStatsThisSecond, sigHex, sizeof(sigHex));
+            Serial.printf("[%lu] log_rate: loop=%d gpsBaud=%lu gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu zero=%lu dollars=%lu sync2bad=%lu sig='%s' sigHex='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu openFail=%lu writeFail=%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu displayMs=%lu loopMs=%lu\n",
                           millis(),
                           loopCounter,
+                          getGPSUartBaud(),
                           (unsigned long)gpsFreshUpdatesThisSecond,
                           (unsigned long)gpsDebugStatsThisSecond.bytes_read,
                           (unsigned long)gpsDebugStatsThisSecond.nav_pvt_messages,
                           (unsigned long)gpsDebugStatsThisSecond.nav_dop_messages,
                           (unsigned long)gpsDebugStatsThisSecond.non_ubx_bytes,
+                          (unsigned long)gpsDebugStatsThisSecond.zero_bytes,
                           (unsigned long)gpsDebugStatsThisSecond.non_ubx_dollar_signs,
+                          (unsigned long)gpsDebugStatsThisSecond.sync2_mismatches,
                           gpsDebugStatsThisSecond.non_ubx_prefix,
+                          sigHex,
                           (unsigned long)gpsDebugStatsThisSecond.ubx_checksum_failures,
                           (unsigned long)gpsDebugStatsThisSecond.ubx_overlength_resets,
                           (unsigned long)writesSucceededThisSecond,
@@ -587,10 +583,9 @@ void loop() {
         updateSpeedBands(gpsRecord.speed_mph);
 
         if (displayAvailable) {
-            sectionStart = millis();
             if (gpsFixAcquired || gpsRecord.gps_valid) {
                 const TripMetrics &m = getCurrentMetrics();
-                displayMainScreen(
+                queueDisplayMainScreen(
                     gpsRecord.satellites,
                     gpsRecord.fix_type,
                     getLoggingElapsedSec(),
@@ -606,15 +601,25 @@ void loop() {
                     readVoltage()
                 );
             } else {
-                displayNoFix(gpsRecord.satellites);
+                queueDisplayNoFix(gpsRecord.satellites);
             }
-            displayMsThisSecond += millis() - sectionStart;
         }
 
         loopCounter = 0;
     }
 
     // ── Maintain 10Hz loop timing ────────────────────────────────────
+    if (displayAvailable
+#if GPS_TEST_DISABLE_DISPLAY_SERVICE
+        && false
+#endif
+        ) {
+        sectionStart = millis();
+        if (serviceDisplay()) {
+            displayMsThisSecond += millis() - sectionStart;
+        }
+    }
+
     unsigned long elapsed = millis() - loopStart;
     loopMsThisSecond += elapsed;
     if (elapsed < LOOP_INTERVAL_MS) {

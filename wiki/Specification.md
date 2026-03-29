@@ -344,7 +344,7 @@ One environment and one NVS CSV file is created per car. The names are personal 
 
 **Workflow**
 
-1. Fill in `wifi_ssid`, `wifi_pass`, and `aes_key` (32 hex chars) in the relevant `provisioning/nvs_<car>.csv` file (replacing `CHANGE_ME`).
+1. Fill in `wifi_ssid_<n>`, `wifi_pass_<n>`, and `aes_key` (32 hex chars) in the relevant `provisioning/nvs_<car>.csv` file (replacing `CHANGE_ME`).
 2. Install the NVS generation tool into PlatformIO's Python environment (one-time):
    ```
    ~\.platformio\penv\Scripts\pip install esp-idf-nvs-partition-gen

@@ -3,6 +3,7 @@
 // ── Pin Assignments ──────────────────────────────────────────────────
 #define GPS_RX_PIN          20      // Dedicated UART RX — connect to NEO-M8N TX
 #define GPS_TX_PIN          21       // Dedicated UART TX — connect to NEO-M8N RX
+#define GPS_UART_NUM        1       // Keep GPS off UART0 to avoid collisions with debug Serial
 
 #define SD_CS_PIN           7       // SPI Chip Select
 #define SD_CLK_PIN          4       // SPI CLK
@@ -11,6 +12,7 @@
 
 #define I2C_SDA_PIN         0       // Shared I2C SDA (BMI160 + OLED)
 #define I2C_SCL_PIN         1       // Shared I2C SCL (BMI160 + OLED)
+#define I2C_BUS_HZ          100000  // Shared I2C bus speed; lowered for breadboard signal integrity
 
 #define POWER_MONITOR_PIN   3       // Voltage divider ADC input (ADC1_CH3)
 #define LED_PIN             8       // Onboard blue LED (active LOW)
@@ -28,18 +30,32 @@
 #define POWER_LOSS_THRESHOLD    ((int)((POWER_LOSS_VOLTAGE * POWER_DIVIDER_RATIO / POWER_ADC_VREF) * POWER_ADC_MAX))
 
 // ── GPS Configuration ────────────────────────────────────────────────
+#ifndef GPS_ISOLATION_MODE
 #define GPS_ISOLATION_MODE  0       // 1 = bench test mode for subsystem isolation
+#endif
+#ifndef GPS_TEST_ENABLE_SD
 #define GPS_TEST_ENABLE_SD  1       // Used only when GPS_ISOLATION_MODE is enabled
-#define GPS_TEST_ENABLE_DISPLAY 1   // Used only when GPS_ISOLATION_MODE is enabled
-#define GPS_TEST_ENABLE_IMU 1       // Used only when GPS_ISOLATION_MODE is enabled
+#endif
+#ifndef GPS_TEST_ENABLE_DISPLAY
+#define GPS_TEST_ENABLE_DISPLAY 0   // Used only when GPS_ISOLATION_MODE is enabled
+#endif
+#ifndef GPS_TEST_ENABLE_IMU
+#define GPS_TEST_ENABLE_IMU 0       // Used only when GPS_ISOLATION_MODE is enabled
+#endif
 #define GPS_BAUD            9600    // NEO-M8N power-on default baud rate (used for initial contact)
-#define GPS_BAUD_HIGH       115200  // Operating baud rate after configuration (required for 10Hz)
-#define GPS_NAV_RATE_HZ     10      // Navigation update rate
+#define GPS_BAUD_HIGH       115200  // Legacy diagnostic/runtime baud candidate
+#define GPS_NAV_RATE_HZ     10      // Production navigation update rate selected from compatibility sweep
+#ifndef GPS_DIAGNOSTIC_SWEEP_MODE
+#define GPS_DIAGNOSTIC_SWEEP_MODE 0 // 1 = run capability sweep instead of normal GPS fix/logging flow
+#endif
+#ifndef GPS_DIAGNOSTIC_WINDOW_MS
+#define GPS_DIAGNOSTIC_WINDOW_MS 60000 // Observation window per sweep profile
+#endif
 #define GPS_FIX_TIMEOUT_MS  300000  // 5 minute GPS fix timeout
-#define MIN_SATELLITES      4       // Minimum satellites for valid fix
+#define MIN_SATELLITES      3       // Minimum satellites for valid fix
 #define KNOTS_TO_MPH        1.15078 // Conversion factor
-#define GPS_MAX_BYTES_PER_LOOP 512  // Max UART bytes parsed per 100ms loop iteration
-#define GPS_MAX_PARSE_MS_PER_LOOP 5 // Max milliseconds spent parsing GPS bytes per loop iteration
+#define GPS_MAX_BYTES_PER_LOOP 1024 // Max UART bytes parsed per 100ms loop iteration
+#define GPS_MAX_PARSE_MS_PER_LOOP 10 // Max milliseconds spent parsing GPS bytes per loop iteration
 #define GPS_BAD_SECONDS_PARSER_RESET 5   // Consecutive bad GPS seconds before parser reset
 #define GPS_BAD_SECONDS_FULL_REINIT 10   // Consecutive bad GPS seconds before full GPS reinit
 #define GPS_RECOVERY_COOLDOWN_S 15       // Minimum seconds between GPS recovery actions
@@ -70,6 +86,8 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define OLED_HEIGHT         64
 
 // ── Sync Configuration ──────────────────────────────────────────────
+#define WIFI_MAX_NETWORKS      4     // Maximum stored WiFi credential pairs
+#define WIFI_SCAN_TIMEOUT_MS   5000  // Scan timeout before falling back to sequential tries
 #define WIFI_CONNECT_TIMEOUT_MS 10000 // 10s WiFi connection timeout
 #define SYNC_HTTP_TIMEOUT_MS   30000
 #define SYNC_MAX_RETRIES       3
@@ -86,6 +104,17 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define DISPLAY_UPDATE_INTERVAL 10  // Update display every 10th iteration (1Hz)
 #define LOGGING_LED_ON_MS   30      // Pulse width after each successful log write
 #define SHUTDOWN_DISPLAY_HOLD_MS 200 // Keep shutdown screen up briefly after SD writes complete
+
+// Temporary diagnostic load-shedding switches for GPS stability testing.
+#ifndef GPS_TEST_DISABLE_SD_WRITES
+#define GPS_TEST_DISABLE_SD_WRITES 0
+#endif
+#ifndef GPS_TEST_DISABLE_DISPLAY_SERVICE
+#define GPS_TEST_DISABLE_DISPLAY_SERVICE 1
+#endif
+#ifndef GPS_TEST_DISABLE_IMU_RUNTIME
+#define GPS_TEST_DISABLE_IMU_RUNTIME 0
+#endif
 
 // ── Storage ─────────────────────────────────────────────────────────
 #define LOG_DIR             "/logs"

@@ -6,10 +6,9 @@
 #include <esp_sleep.h>
 
 bool initPower() {
+    analogSetAttenuation(POWER_ADC_ATTENUATION);
     pinMode(LED_PIN, OUTPUT);
     ledOff();
-
-    analogSetAttenuation(POWER_ADC_ATTENUATION);
     return true;
 }
 
@@ -22,11 +21,11 @@ float readVoltage() {
 }
 
 void ledOn() {
-    digitalWrite(LED_PIN, LOW);   // Active LOW
+    digitalWrite(LED_PIN, LOW);
 }
 
 void ledOff() {
-    digitalWrite(LED_PIN, HIGH);  // Active LOW
+    digitalWrite(LED_PIN, HIGH);
 }
 
 void updateLoggingLed(bool logWriteSucceeded) {

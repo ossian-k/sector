@@ -2,11 +2,16 @@
 
 #include <Arduino.h>
 
+struct WiFiCredential {
+    String ssid;
+    String password;
+};
+
 // ── Boot sync ─────────────────────────────────────────────────────────
 
 // Connect to WiFi hotspot using stored credentials
 // Returns true if connected within timeout
-bool connectWiFi(const String &ssid, const String &password);
+bool connectWiFi(const WiFiCredential *networks, size_t count, String *connectedSsidOut = nullptr);
 
 // Disconnect WiFi and power off radio
 void disconnectWiFi();
@@ -25,7 +30,8 @@ int syncMetricsFiles(const String &deviceId, const String &mac);
 
 // Initialise background sync state machine with WiFi credentials.
 // Call once from setup() after the boot sync block.
-void initBackgroundSync(const String &deviceId, const String &mac, const String &ssid, const String &password);
+void initBackgroundSync(const String &deviceId, const String &mac,
+                        const WiFiCredential *networks, size_t count);
 
 // Advance the background sync state machine by one step.
 // Must be called once per main loop iteration. Returns within 80ms.

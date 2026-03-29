@@ -13,6 +13,7 @@ static char _u8g2_drawn[16][64]  = {};
 static int  _u8g2_drawn_x[16]    = {};
 static int  _u8g2_drawn_y[16]    = {};
 static int  _u8g2_drawn_count    = 0;
+static int  _u8g2_page_calls     = 0;
 
 class U8G2 {
 public:
@@ -23,6 +24,8 @@ public:
     void    setContrast(uint8_t /*c*/)                               {}
     void    clearBuffer()                                             { _u8g2_drawn_count = 0; }
     void    sendBuffer()                                              {}
+    void    firstPage()                                               { _u8g2_drawn_count = 0; _u8g2_page_calls = 0; }
+    bool    nextPage()                                                { return (++_u8g2_page_calls) < 4; }
     void    setFont(const uint8_t* /*font*/)                         {}
     void    setDrawColor(uint8_t /*c*/)                              {}
     void    drawBox(int /*x*/, int /*y*/, int /*w*/, int /*h*/)      {}
@@ -63,6 +66,12 @@ public:
 class U8G2_SSD1306_128X64_NONAME_F_HW_I2C : public U8G2 {
 public:
     U8G2_SSD1306_128X64_NONAME_F_HW_I2C(int rotation, int reset = U8X8_PIN_NONE)
+        : U8G2(rotation, reset) {}
+};
+
+class U8G2_SSD1306_128X64_NONAME_1_HW_I2C : public U8G2 {
+public:
+    U8G2_SSD1306_128X64_NONAME_1_HW_I2C(int rotation, int reset = U8X8_PIN_NONE)
         : U8G2(rotation, reset) {}
 };
 

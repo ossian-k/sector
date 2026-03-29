@@ -21,6 +21,9 @@ bool initDisplay();
 // Show boot splash screen
 void displayBootSplash();
 
+// Advance one incremental OLED update step. Returns true if work was done.
+bool serviceDisplay();
+
 // State 1 — Main screen: satellites, REC, sync status, SD free space, speed, distance, voltage
 // bgSyncActive: true = show "SYNCING... Nk rec"; false = show "SYNC X done Y left"
 void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
@@ -29,6 +32,14 @@ void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
                        bool bgSyncActive, uint32_t recordsSynced,
                        bool imuOk, bool gpsOk,
                        float inputVoltage);
+
+// Queue a main-screen redraw and let serviceDisplay() flush it incrementally.
+void queueDisplayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
+                            int syncedCount, int pendingCount, float sdFreeGB,
+                            float speedMph, float distanceMiles,
+                            bool bgSyncActive, uint32_t recordsSynced,
+                            bool imuOk, bool gpsOk,
+                            float inputVoltage);
 
 // State 2 — Boot sync screen: WiFi status, current file, progress
 void displayBootSync(const char *wifiStatus, const char *currentFile,
@@ -39,6 +50,9 @@ void displayWaitingForFix(int satellites);
 
 // State 4 — No fix screen: NO FIX + REC indicator
 void displayNoFix(int satellites);
+
+// Queue a no-fix redraw and let serviceDisplay() flush it incrementally.
+void queueDisplayNoFix(int satellites);
 
 // State 5 — Error screen: error message
 void displayError(const char *errorMsg);

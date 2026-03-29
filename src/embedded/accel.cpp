@@ -41,8 +41,8 @@ bool initAccel() {
         return false;
     }
 
-    // I2cInit() re-runs Wire.begin(), which resets the bus back to 100kHz.
-    Wire.setClock(400000);
+    // I2cInit() re-runs Wire.begin(), so re-apply the configured shared bus speed.
+    Wire.setClock(I2C_BUS_HZ);
 
     // The library hardcodes BMI160_ACCEL_RANGE_2G in setSensConf -- override it
     // to match ACCEL_FULL_SCALE_G from config.h.

@@ -72,10 +72,14 @@ Edit the relevant `provisioning/nvs_<car>.csv` file and replace `CHANGE_ME` with
 key,type,encoding,value
 sector,namespace,,
 device_id,data,string,my-car
-wifi_ssid,data,string,MyPhoneHotspot
-wifi_pass,data,string,mysecretpassword
+wifi_ssid_0,data,string,MyPhoneHotspot
+wifi_pass_0,data,string,mysecretpassword
+wifi_ssid_1,data,string,HomeWifi
+wifi_pass_1,data,string,myhomewifipassword
 aes_key,data,string,0123456789abcdef0123456789abcdef
 ```
+
+The firmware scans once at boot and only attempts stored SSIDs that are currently visible, in the order listed in the CSV.
 
 ### 3. Install the NVS generation tool
 

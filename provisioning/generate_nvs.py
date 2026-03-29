@@ -8,7 +8,7 @@ Usage (must use PlatformIO's bundled Python, not system Python):
 Outputs one .bin file per car into provisioning/.
 Car names are discovered automatically from nvs_*.csv files in the same directory.
 
-Fill in wifi_ssid and wifi_pass in the CSV files before running.
+Fill in wifi_ssid_<n> and wifi_pass_<n> in the CSV files before running.
 
 Requires esp-idf-nvs-partition-gen installed into PlatformIO's Python environment:
     ~\.platformio\penv\Scripts\pip install esp-idf-nvs-partition-gen

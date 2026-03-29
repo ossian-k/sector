@@ -19,6 +19,8 @@ static int    _mock_scan_ssid_count    = 0;
 static bool   _mock_scan_running       = false;
 static bool   _mock_wifi_began         = false;
 static String _mock_wifi_ssid_arg      = {};
+static int    _mock_wifi_begin_calls   = 0;
+static int    _mock_wifi_status_on_begin = WL_CONNECTED;
 static int    _mock_wifi_disconnect_calls = 0;
 
 class WiFiClass {
@@ -28,7 +30,9 @@ public:
     void begin(const char* ssid, const char* pass) {
         (void)pass;
         _mock_wifi_began    = true;
+        _mock_wifi_begin_calls++;
         _mock_wifi_ssid_arg = ssid;
+        _mock_wifi_status = _mock_wifi_status_on_begin;
     }
 
     int status() const { return _mock_wifi_status; }

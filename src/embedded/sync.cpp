@@ -440,18 +440,107 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
     return synced;
 }
 
-}  // namespace
-
-bool connectWiFi(const String &ssid, const String &password) {
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(ssid.c_str(), password.c_str());
-
+static bool waitForConnection(unsigned long timeoutMs) {
     unsigned long start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < WIFI_CONNECT_TIMEOUT_MS) {
+    while (WiFi.status() != WL_CONNECTED && millis() - start < timeoutMs) {
         delay(250);
     }
-
     return WiFi.status() == WL_CONNECTED;
+}
+
+static bool ssidVisible(const String &ssid, String *visibleSSIDs, int visibleCount) {
+    for (int i = 0; i < visibleCount; i++) {
+        if (visibleSSIDs[i] == ssid) return true;
+    }
+    return false;
+}
+
+static int scanVisibleNetworks(String *visibleSSIDs, int maxVisible) {
+    int started = WiFi.scanNetworks(true, false);
+    if (started == WIFI_SCAN_FAILED) {
+        Serial.printf("WiFi scan failed to start\n");
+        return WIFI_SCAN_FAILED;
+    }
+
+    unsigned long start = millis();
+    int scanCount = started;
+    while (scanCount == WIFI_SCAN_RUNNING && millis() - start < WIFI_SCAN_TIMEOUT_MS) {
+        delay(100);
+        scanCount = WiFi.scanComplete();
+    }
+
+    if (scanCount == WIFI_SCAN_RUNNING) {
+        Serial.printf("WiFi scan timed out\n");
+        WiFi.scanDelete();
+        return WIFI_SCAN_FAILED;
+    }
+    if (scanCount == WIFI_SCAN_FAILED) {
+        Serial.printf("WiFi scan failed\n");
+        WiFi.scanDelete();
+        return WIFI_SCAN_FAILED;
+    }
+
+    int visibleCount = 0;
+    for (int i = 0; i < scanCount && visibleCount < maxVisible; i++) {
+        visibleSSIDs[visibleCount++] = WiFi.SSID(i);
+    }
+    WiFi.scanDelete();
+    return visibleCount;
+}
+
+}  // namespace
+
+bool connectWiFi(const WiFiCredential *networks, size_t count, String *connectedSsidOut) {
+    if (connectedSsidOut != nullptr) {
+        *connectedSsidOut = "";
+    }
+    if (networks == nullptr || count == 0) {
+        return false;
+    }
+
+    WiFi.mode(WIFI_STA);
+
+    static const int MAX_SCANNED_SSIDS = 16;
+    String visibleSSIDs[MAX_SCANNED_SSIDS];
+    int visibleCount = scanVisibleNetworks(visibleSSIDs, MAX_SCANNED_SSIDS);
+    bool scanSucceeded = visibleCount >= 0;
+
+    if (scanSucceeded) {
+        Serial.printf("WiFi scan found %d visible SSID(s)\n", visibleCount);
+        for (size_t i = 0; i < count; i++) {
+            if (!ssidVisible(networks[i].ssid, visibleSSIDs, visibleCount)) {
+                continue;
+            }
+
+            Serial.printf("Trying visible WiFi: %s\n", networks[i].ssid.c_str());
+            WiFi.disconnect(false);
+            WiFi.begin(networks[i].ssid.c_str(), networks[i].password.c_str());
+            if (waitForConnection(WIFI_CONNECT_TIMEOUT_MS)) {
+                if (connectedSsidOut != nullptr) {
+                    *connectedSsidOut = networks[i].ssid;
+                }
+                return true;
+            }
+        }
+
+        Serial.printf("No stored WiFi networks are currently visible\n");
+        return false;
+    }
+
+    Serial.printf("Falling back to sequential WiFi connection attempts\n");
+    for (size_t i = 0; i < count; i++) {
+        Serial.printf("Trying WiFi without scan match: %s\n", networks[i].ssid.c_str());
+        WiFi.disconnect(false);
+        WiFi.begin(networks[i].ssid.c_str(), networks[i].password.c_str());
+        if (waitForConnection(WIFI_CONNECT_TIMEOUT_MS)) {
+            if (connectedSsidOut != nullptr) {
+                *connectedSsidOut = networks[i].ssid;
+            }
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void disconnectWiFi() {
@@ -472,7 +561,7 @@ int syncMetricsFiles(const String &deviceId, const String &mac) {
     return syncEntriesOfType(deviceId, mac, "metrics", files, fileCount, nullptr);
 }
 
-void initBackgroundSync(const String &, const String &, const String &, const String &) {
+void initBackgroundSync(const String &, const String &, const WiFiCredential *, size_t) {
     backgroundSyncActive = false;
     recordsSyncedToday = 0;
 }

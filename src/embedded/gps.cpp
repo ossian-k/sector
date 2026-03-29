@@ -1,7 +1,7 @@
 #include "gps.h"
 #include "config.h"
 
-static HardwareSerial GPSSerial(0);  // UART0
+static HardwareSerial GPSSerial(GPS_UART_NUM);
 
 static constexpr uint8_t UBX_SYNC_1 = 0xB5;
 static constexpr uint8_t UBX_SYNC_2 = 0x62;
@@ -47,12 +47,44 @@ static GPSRecord latestRecord = {};
 static bool hasLatestRecord = false;
 static bool latestRecordFresh = false;
 static GPSDebugStats gpsDebugStats = {};
+static unsigned long gpsUartBaud = 0;
 static uint32_t lastNavITow = 0;
 static bool hasLastNavITow = false;
 static float latestHdop = -1.0f;
 static uint32_t latestHdopITow = 0;
 
-// UBX-CFG-PRT: switch UART1 to 115200 baud, 8N1, UBX+NMEA in/out
+struct GPSProfile {
+    const char *name;
+    unsigned long runtimeBaud;
+    uint16_t measRateMs;
+    uint8_t navPvtRate;
+    uint8_t navDopRate;
+    bool switchBaud;
+};
+
+struct GPSProfileResult {
+    bool configured;
+    bool sawValidFix;
+    uint32_t freshUpdates;
+    uint32_t validFixSamples;
+    int maxSatellites;
+    GPSDebugStats stats;
+};
+
+static const GPSProfile GPS_PRODUCTION_PROFILE = {
+    "prod_9600_10Hz_PVT",
+    GPS_BAUD,
+    100,
+    1,
+    0,
+    false
+};
+
+static bool configureGPSProfile(const GPSProfile &profile);
+
+// UBX-CFG-PRT: switch UART1 to 115200 baud, 8N1, UBX+NMEA input, UBX-only output.
+// Keeping NMEA enabled on output allows boot/runtime ASCII chatter (for example NMEA-TXT)
+// to reappear on the GPS line even though the parser only accepts UBX.
 static const uint8_t UBX_CFG_PRT_115200[] = {
     0xB5, 0x62,
     0x06, 0x00,
@@ -63,7 +95,7 @@ static const uint8_t UBX_CFG_PRT_115200[] = {
     0xC0, 0x08, 0x00, 0x00,
     0x00, 0xC2, 0x01, 0x00,
     0x07, 0x00,
-    0x03, 0x00,
+    0x01, 0x00,
     0x00, 0x00,
     0x00, 0x00,
     0xB0, 0x7E
@@ -167,8 +199,14 @@ static bool isBadGpsSample(const GPSHealthSample &sample) {
 
 static void recordNonUbxByte(uint8_t b) {
     gpsDebugStats.non_ubx_bytes++;
+    if (b == 0x00) {
+        gpsDebugStats.zero_bytes++;
+    }
     if (b == '$') {
         gpsDebugStats.non_ubx_dollar_signs++;
+    }
+    if (gpsDebugStats.non_ubx_hex_len < sizeof(gpsDebugStats.non_ubx_hex)) {
+        gpsDebugStats.non_ubx_hex[gpsDebugStats.non_ubx_hex_len++] = b;
     }
     if (b >= 32 && b <= 126 && gpsDebugStats.non_ubx_prefix_len < sizeof(gpsDebugStats.non_ubx_prefix) - 1) {
         gpsDebugStats.non_ubx_prefix[gpsDebugStats.non_ubx_prefix_len++] = (char)b;
@@ -293,6 +331,46 @@ static bool sendCfgMsgRate(uint8_t msgClass, uint8_t msgId, uint8_t rate) {
     return sendUbxCommandAndWaitForAck(cmd, sizeof(cmd));
 }
 
+static bool sendCfgRate(uint16_t measRateMs, uint16_t navRate = 1, uint16_t timeRef = 1) {
+    uint8_t cmd[14] = {
+        UBX_SYNC_1, UBX_SYNC_2,
+        0x06, 0x08,
+        0x06, 0x00,
+        (uint8_t)(measRateMs & 0xFF), (uint8_t)(measRateMs >> 8),
+        (uint8_t)(navRate & 0xFF),    (uint8_t)(navRate >> 8),
+        (uint8_t)(timeRef & 0xFF),    (uint8_t)(timeRef >> 8),
+        0x00, 0x00
+    };
+    appendUbxChecksum(cmd, 6);
+    return sendUbxCommandAndWaitForAck(cmd, sizeof(cmd));
+}
+
+static bool sendCfgPrtUart(unsigned long baudRate, uint16_t inProtoMask, uint16_t outProtoMask) {
+    uint8_t cmd[28] = {
+        UBX_SYNC_1, UBX_SYNC_2,
+        0x06, 0x00,
+        0x14, 0x00,
+        0x01,
+        0x00,
+        0x00, 0x00,
+        0xC0, 0x08, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        (uint8_t)(inProtoMask & 0xFF),  (uint8_t)(inProtoMask >> 8),
+        (uint8_t)(outProtoMask & 0xFF), (uint8_t)(outProtoMask >> 8),
+        0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00
+    };
+
+    cmd[14] = (uint8_t)(baudRate & 0xFF);
+    cmd[15] = (uint8_t)((baudRate >> 8) & 0xFF);
+    cmd[16] = (uint8_t)((baudRate >> 16) & 0xFF);
+    cmd[17] = (uint8_t)((baudRate >> 24) & 0xFF);
+    appendUbxChecksum(cmd, 20);
+    sendUbxCommandNoAck(cmd, sizeof(cmd));
+    return true;
+}
+
 static bool sendCfgMsgRateWithRetry(uint8_t msgClass, uint8_t msgId, uint8_t rate,
                                     uint8_t attempts = 3, unsigned long retryDelayMs = 75) {
     for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
@@ -328,6 +406,25 @@ static void settleAndFlushGPS(unsigned long settleMs) {
 #ifndef UNIT_TEST
     flushGPSInput();
 #endif
+}
+
+static void beginGpsUart(unsigned long baud) {
+    gpsUartBaud = baud;
+    GPSSerial.begin(baud, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+}
+
+static bool initGPSAtBaud(unsigned long baud) {
+    resetGpsState();
+    beginGpsUart(baud);
+
+    unsigned long start = millis();
+    while (millis() - start < 2000) {
+        if (GPSSerial.available()) {
+            return true;
+        }
+        delay(10);
+    }
+    return false;
 }
 
 static uint8_t normaliseFixType(uint8_t fixType) {
@@ -450,6 +547,7 @@ static void processGpsByte(uint8_t b) {
                 navParser.ckA = 0;
                 navParser.ckB = 0;
             } else {
+                gpsDebugStats.sync2_mismatches++;
                 recordNonUbxByte(b);
                 navParser.state = UbxParserState::WAIT_SYNC1;
             }
@@ -518,43 +616,131 @@ static void processGpsByte(uint8_t b) {
 }
 
 bool initGPS() {
-    resetGpsState();
-    GPSSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
-
-    unsigned long start = millis();
-    while (millis() - start < 2000) {
-        if (GPSSerial.available()) {
-            return true;
-        }
-        delay(10);
-    }
-    return false;
+    return initGPSAtBaud(GPS_BAUD);
 }
 
 bool configureGPS10Hz() {
+    return configureGPSProfile(GPS_PRODUCTION_PROFILE);
+}
+
+static bool configureGPSProfile(const GPSProfile &profile) {
     settleAndFlushGPS(200);
 
-    // Disable default NMEA chatter so the main loop only has to process the
-    // UBX navigation messages that readGPS() actually parses.
     logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x00, 0), "CFG-MSG disable NMEA-GGA");
     logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x01, 0), "CFG-MSG disable NMEA-GLL");
     logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x02, 0), "CFG-MSG disable NMEA-GSA");
     logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x03, 0), "CFG-MSG disable NMEA-GSV");
     logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x04, 0), "CFG-MSG disable NMEA-RMC");
     logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x05, 0), "CFG-MSG disable NMEA-VTG");
+    logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x41, 0), "CFG-MSG disable NMEA-TXT");
 
-    if (!logConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_PVT, 1), "CFG-MSG enable NAV-PVT")) return false;
-    if (!logConfigStepResult(sendUbxCommandAndWaitForAck(UBX_CFG_RATE_10HZ, sizeof(UBX_CFG_RATE_10HZ)),
-                             "CFG-RATE 10Hz")) return false;
-    logOptionalConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 1),
-                                "CFG-MSG enable NAV-DOP");
+    if (!logConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_PVT, profile.navPvtRate),
+                             "CFG-MSG enable NAV-PVT")) return false;
+    if (!logConfigStepResult(sendCfgRate(profile.measRateMs), "CFG-RATE")) return false;
 
-    sendUbxCommandNoAck(UBX_CFG_PRT_115200, sizeof(UBX_CFG_PRT_115200));
-    delay(100);
-    GPSSerial.begin(GPS_BAUD_HIGH, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
-    settleAndFlushGPS(50);
+    if (profile.navDopRate > 0) {
+        logOptionalConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_DOP, profile.navDopRate),
+                                    "CFG-MSG set NAV-DOP rate");
+    } else {
+        logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 0),
+                                    "CFG-MSG disable NAV-DOP");
+    }
+
+    if (profile.switchBaud && profile.runtimeBaud != gpsUartBaud) {
+        sendCfgPrtUart(profile.runtimeBaud, 0x0007, 0x0001);
+        delay(100);
+        beginGpsUart(profile.runtimeBaud);
+        settleAndFlushGPS(50);
+    }
+
     resetGpsState();
     return true;
+}
+
+static bool initAndConfigureGPSProfile(const GPSProfile &profile) {
+    const unsigned long initCandidates[2] = { profile.runtimeBaud, GPS_BAUD };
+    for (size_t i = 0; i < 2; ++i) {
+        const unsigned long initBaud = initCandidates[i];
+        if ((i == 1) && initBaud == initCandidates[0]) {
+            continue;
+        }
+
+        if (!initGPSAtBaud(initBaud)) {
+            continue;
+        }
+
+        if (configureGPSProfile(profile)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static GPSProfileResult observeGPSProfile(const GPSProfile &profile, unsigned long windowMs) {
+    GPSProfileResult result = {};
+    result.maxSatellites = -1;
+    result.configured = initAndConfigureGPSProfile(profile);
+    if (!result.configured) {
+        result.stats = takeGPSDebugStats();
+        return result;
+    }
+
+    unsigned long start = millis();
+    while (millis() - start < windowMs) {
+        GPSRecord record = {};
+        readGPS(record);
+
+        if (record.fresh_update) {
+            result.freshUpdates++;
+        }
+        if (record.gps_valid) {
+            result.sawValidFix = true;
+            result.validFixSamples++;
+        }
+        if (record.satellites > result.maxSatellites) {
+            result.maxSatellites = record.satellites;
+        }
+        delay(20);
+    }
+
+    result.stats = takeGPSDebugStats();
+    return result;
+}
+
+void runGPSCapabilitySweep(unsigned long windowMs) {
+    static const GPSProfile profiles[] = {
+        { "9600_1Hz_PVT",            GPS_BAUD,      1000, 1, 0,  false },
+        { "9600_5Hz_PVT_DOP",        GPS_BAUD,      200, 1, 1,  false },
+        { "9600_10Hz_PVT",           GPS_BAUD,      100, 1, 0,  false },
+        { "9600_10Hz_PVT_1Hz_DOP",   GPS_BAUD,      100, 1, 10, false },
+    };
+
+    Serial.printf("GPS sweep: %u profile(s), %lu ms each\n",
+                  (unsigned)(sizeof(profiles) / sizeof(profiles[0])),
+                  windowMs);
+
+    for (size_t i = 0; i < (sizeof(profiles) / sizeof(profiles[0])); ++i) {
+        const GPSProfile &profile = profiles[i];
+        Serial.printf("GPS sweep: begin %s\n", profile.name);
+        GPSProfileResult result = observeGPSProfile(profile, windowMs);
+        Serial.printf("GPS sweep: %s configured=%d baud=%lu fresh=%lu valid=%lu fix=%d maxSat=%d pvt=%lu dop=%lu nonUbx=%lu zero=%lu dollars=%lu sync2bad=%lu cksumErr=%lu overlen=%lu sig='%s'\n",
+                      profile.name,
+                      result.configured ? 1 : 0,
+                      getGPSUartBaud(),
+                      (unsigned long)result.freshUpdates,
+                      (unsigned long)result.validFixSamples,
+                      result.sawValidFix ? 1 : 0,
+                      result.maxSatellites,
+                      (unsigned long)result.stats.nav_pvt_messages,
+                      (unsigned long)result.stats.nav_dop_messages,
+                      (unsigned long)result.stats.non_ubx_bytes,
+                      (unsigned long)result.stats.zero_bytes,
+                      (unsigned long)result.stats.non_ubx_dollar_signs,
+                      (unsigned long)result.stats.sync2_mismatches,
+                      (unsigned long)result.stats.ubx_checksum_failures,
+                      (unsigned long)result.stats.ubx_overlength_resets,
+                      result.stats.non_ubx_prefix);
+    }
 }
 
 void readGPS(GPSRecord &record) {
@@ -590,6 +776,10 @@ GPSDebugStats takeGPSDebugStats() {
     GPSDebugStats stats = gpsDebugStats;
     gpsDebugStats = {};
     return stats;
+}
+
+unsigned long getGPSUartBaud() {
+    return gpsUartBaud;
 }
 
 GPSRecoveryAction updateGPSRecoveryState(GPSRecoveryState &state,
@@ -668,10 +858,8 @@ bool recoverGPS(bool fullReinit) {
         return true;
     }
 
-    GPSSerial.begin(GPS_BAUD, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
     settleAndFlushGPS(100);
-
-    if (!initGPS()) {
+    if (!initGPSAtBaud(GPS_BAUD)) {
         return false;
     }
 
@@ -682,6 +870,15 @@ bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount),
                 bool (*shouldAbort)()) {
     unsigned long start = millis();
     int lastSatCount = -1;
+    unsigned long lastWatchdogMs = start;
+    unsigned long lastStatusMs = start;
+    uint32_t freshUpdatesThisWindow = 0;
+    GPSRecoveryState recoveryState = {};
+    GPSRecord lastRecord = {};
+
+    auto hasBootUsableFix = [](const GPSRecord &r) -> bool {
+        return r.fix_type >= 2 && r.satellites >= MIN_SATELLITES;
+    };
 
     while (millis() - start < timeoutMs) {
         if (shouldAbort && shouldAbort()) {
@@ -690,6 +887,7 @@ bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount),
 
         GPSRecord record = {};
         readGPS(record);
+        lastRecord = record;
 
         if (record.satellites != lastSatCount) {
             lastSatCount = record.satellites;
@@ -698,8 +896,40 @@ bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount),
             }
         }
 
-        if (record.gps_valid) {
+        if (record.fresh_update) {
+            freshUpdatesThisWindow++;
+        }
+
+        if (record.gps_valid || hasBootUsableFix(record)) {
             return true;
+        }
+
+        if (millis() - lastStatusMs >= 1000) {
+            Serial.printf("GPS wait: sats=%d fixType=%u valid=%d fresh=%d date=%04d-%02u-%02u %02u:%02u:%02u hdop=%.2f\n",
+                          lastRecord.satellites,
+                          (unsigned)lastRecord.fix_type,
+                          lastRecord.gps_valid ? 1 : 0,
+                          lastRecord.fresh_update ? 1 : 0,
+                          lastRecord.year,
+                          (unsigned)lastRecord.month,
+                          (unsigned)lastRecord.day,
+                          (unsigned)lastRecord.hour,
+                          (unsigned)lastRecord.minute,
+                          (unsigned)lastRecord.second,
+                          lastRecord.hdop);
+            lastStatusMs += 1000;
+        }
+
+        if (millis() - lastWatchdogMs >= 1000) {
+            GPSWatchdogResult watchdog = runGPSWatchdog(recoveryState,
+                                                       freshUpdatesThisWindow,
+                                                       true);
+            freshUpdatesThisWindow = 0;
+            lastWatchdogMs += 1000;
+
+            if (!watchdog.gps_available) {
+                return false;
+            }
         }
 
         delay(100);

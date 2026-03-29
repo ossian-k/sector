@@ -26,10 +26,14 @@ struct GPSDebugStats {
     uint32_t nav_dop_messages;
     uint32_t ubx_checksum_failures;
     uint32_t ubx_overlength_resets;
+    uint32_t sync2_mismatches;
     uint32_t non_ubx_bytes;
+    uint32_t zero_bytes;
     uint32_t non_ubx_dollar_signs;
     uint8_t non_ubx_prefix_len;
     char non_ubx_prefix[25];
+    uint8_t non_ubx_hex_len;
+    uint8_t non_ubx_hex[8];
 };
 
 enum GPSRecoveryAction {
@@ -59,12 +63,12 @@ struct GPSWatchdogResult {
     bool gps_available;
 };
 
-// Initialise GPS on UART0 at 9600 baud
+// Initialise GPS on the dedicated GPS UART at 9600 baud
 // Returns false if no data received within a brief check
 bool initGPS();
 
-// Configure baud rate, UBX message set, and navigation rate for 10Hz operation.
-// Returns true when the receiver ACKs the pre-baud-switch configuration steps.
+// Configure the selected production GPS profile.
+// Current production profile: 9600 baud, 10Hz, UBX-NAV-PVT only.
 bool configureGPS10Hz();
 
 // Read available UBX data from GPS and populate record with the latest solution.
@@ -72,6 +76,13 @@ void readGPS(GPSRecord &record);
 
 // Returns GPS UART/debug counters since the previous call and clears them.
 GPSDebugStats takeGPSDebugStats();
+
+// Returns the baud currently configured on the GPS UART.
+unsigned long getGPSUartBaud();
+
+// Runs a diagnostic sweep of selected GPS configuration profiles and prints
+// one summary line per profile to USB Serial.
+void runGPSCapabilitySweep(unsigned long windowMs);
 
 // Update the GPS recovery watchdog state from a 1Hz health sample.
 GPSRecoveryAction updateGPSRecoveryState(GPSRecoveryState &state,
@@ -85,7 +96,7 @@ GPSWatchdogResult runGPSWatchdog(GPSRecoveryState &state,
                                  bool gpsAvailable);
 
 // Attempt GPS recovery. `fullReinit=false` flushes input and resets parser state.
-// `fullReinit=true` re-runs GPS initialisation and 10Hz configuration.
+// `fullReinit=true` re-runs GPS initialisation and the production GPS profile.
 bool recoverGPS(bool fullReinit);
 
 // Wait for GPS fix with minimum satellites. Returns true if fix acquired.

@@ -84,6 +84,14 @@ void setUp() {
     _mock_unsynced_file_count = 0;
     _mock_metrics_file_count = 0;
     _mock_wifi_status = WL_CONNECTED;
+    _mock_scan_result = 0;
+    _mock_scan_ssid_count = 0;
+    _mock_scan_running = false;
+    _mock_wifi_began = false;
+    _mock_wifi_ssid_arg = String();
+    _mock_wifi_begin_calls = 0;
+    _mock_wifi_status_on_begin = WL_CONNECTED;
+    _mock_wifi_disconnect_calls = 0;
     _mock_http_last_body = String();
     _mock_http_last_url = String();
     _mock_http_header_name = String();
@@ -170,11 +178,67 @@ void test_sync_metrics_files_uses_same_control_plane() {
     TEST_ASSERT_TRUE(_mock_client_written.indexOf("1,2,3") >= 0);
 }
 
+void test_connect_wifi_prefers_first_visible_configured_network() {
+    WiFiCredential networks[2] = {
+        { "HiddenHotspot", "secret1" },
+        { "PhoneHotspot", "secret2" },
+    };
+    _mock_scan_result = 1;
+    _mock_scan_ssid_count = 1;
+    _mock_scan_ssids[0] = "PhoneHotspot";
+    _mock_wifi_status = WL_CONNECTED;
+
+    String connectedSSID;
+    bool connected = connectWiFi(networks, 2, &connectedSSID);
+
+    TEST_ASSERT_TRUE(connected);
+    TEST_ASSERT_EQUAL(1, _mock_wifi_begin_calls);
+    TEST_ASSERT_EQUAL_STRING("PhoneHotspot", _mock_wifi_ssid_arg.c_str());
+    TEST_ASSERT_EQUAL_STRING("PhoneHotspot", connectedSSID.c_str());
+}
+
+void test_connect_wifi_skips_connection_attempt_when_no_stored_network_is_visible() {
+    WiFiCredential networks[2] = {
+        { "PhoneHotspot", "secret1" },
+        { "HomeWifi", "secret2" },
+    };
+    _mock_scan_result = 1;
+    _mock_scan_ssid_count = 1;
+    _mock_scan_ssids[0] = "NeighbourWifi";
+    _mock_wifi_status = WL_CONNECTED;
+
+    bool connected = connectWiFi(networks, 2, nullptr);
+
+    TEST_ASSERT_FALSE(connected);
+    TEST_ASSERT_EQUAL(0, _mock_wifi_begin_calls);
+}
+
+void test_connect_wifi_falls_back_to_sequential_attempts_when_scan_fails() {
+    WiFiCredential networks[2] = {
+        { "PhoneHotspot", "secret1" },
+        { "HomeWifi", "secret2" },
+    };
+    _mock_scan_result = WIFI_SCAN_FAILED;
+    _mock_scan_ssid_count = 0;
+    _mock_wifi_status = WL_CONNECTED;
+
+    String connectedSSID;
+    bool connected = connectWiFi(networks, 2, &connectedSSID);
+
+    TEST_ASSERT_TRUE(connected);
+    TEST_ASSERT_EQUAL(1, _mock_wifi_begin_calls);
+    TEST_ASSERT_EQUAL_STRING("PhoneHotspot", _mock_wifi_ssid_arg.c_str());
+    TEST_ASSERT_EQUAL_STRING("PhoneHotspot", connectedSSID.c_str());
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_sync_log_files_runs_session_put_commit_and_records_manifest);
     RUN_TEST(test_sync_log_files_marks_already_committed_when_session_returns_no_put);
     RUN_TEST(test_sync_log_files_records_put_failure);
     RUN_TEST(test_sync_metrics_files_uses_same_control_plane);
+    RUN_TEST(test_connect_wifi_prefers_first_visible_configured_network);
+    RUN_TEST(test_connect_wifi_skips_connection_attempt_when_no_stored_network_is_visible);
+    RUN_TEST(test_connect_wifi_falls_back_to_sequential_attempts_when_scan_fails);
     return UNITY_END();
 }

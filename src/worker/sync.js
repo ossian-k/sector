@@ -133,10 +133,11 @@ async function syncTripMetrics(db, client, start) {
     .first();
   let lastId = stateRow?.last_synced_id ?? 0;
 
-  // Pre-build the DO UPDATE SET clause — all columns except the conflict keys.
+  // Pre-build the DO UPDATE SET clause — never rewrite the primary key or
+  // the natural key columns when a match is found.
   const updateSet = TRIP_METRICS_COLUMNS
     .filter((c) => c !== "id" && c !== "device_id" && c !== "date")
-    .map((c) => `${c} = EXCLUDED.${c}`)
+    .map((c) => `${c} = source.${c}`)
     .join(", ");
 
   while (true) {
@@ -157,11 +158,15 @@ async function syncTripMetrics(db, client, start) {
     if (!results || results.length === 0) break;
 
     // 500 rows × 20 cols = 10,000 params — fits in a single query.
-    const { sql, params } = buildInsert(
+    const { sql, params } = buildMerge(
       "trip_metrics",
       TRIP_METRICS_COLUMNS,
       results,
-      `ON CONFLICT (device_id, date) DO UPDATE SET ${updateSet}`
+      [
+        "target.id = source.id",
+        "(target.device_id = source.device_id AND target.date = source.date)",
+      ],
+      updateSet
     );
     await client.query(sql, params);
 
@@ -200,5 +205,28 @@ function buildInsert(tableName, columns, rows, onConflict) {
     `INSERT INTO ${tableName} (${columns.join(", ")}) ` +
     `VALUES ${valueClauses.join(", ")} ` +
     onConflict;
+  return { sql, params };
+}
+
+function buildMerge(tableName, columns, rows, matchClauses, updateSet) {
+  const params = [];
+  const valueClauses = rows.map((row) => {
+    const placeholders = columns.map((col) => {
+      params.push(row[col] ?? null);
+      return `$${params.length}`;
+    });
+    return `(${placeholders.join(", ")})`;
+  });
+
+  const matchCondition = matchClauses.join(" OR ");
+
+  const sql =
+    `MERGE INTO ${tableName} AS target ` +
+    `USING (VALUES ${valueClauses.join(", ")}) AS source (${columns.join(", ")}) ` +
+    `ON ${matchCondition} ` +
+    `WHEN MATCHED THEN UPDATE SET ${updateSet} ` +
+    `WHEN NOT MATCHED THEN INSERT (${columns.join(", ")}) ` +
+    `VALUES (${columns.map((col) => `source.${col}`).join(", ")})`;
+
   return { sql, params };
 }
