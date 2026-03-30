@@ -40,12 +40,27 @@ const GPS_LOGS_COLUMNS = [
   "longitudinal_g", "lateral_g", "braking_g",
 ];
 
+const GPS_LOGS_COLUMN_TYPES = [
+  "INTEGER", "VARCHAR", "VARCHAR", "BIGINT", "TIMESTAMP", "DOUBLE", "DOUBLE", "FLOAT",
+  "FLOAT", "FLOAT", "INTEGER", "FLOAT", "FLOAT", "FLOAT",
+  "FLOAT", "FLOAT", "BOOLEAN", "FLOAT", "FLOAT", "FLOAT",
+  "FLOAT", "FLOAT", "FLOAT",
+];
+
 const TRIP_METRICS_COLUMNS = [
   "id", "device_id", "date", "total_distance", "top_speed", "zero_to_60",
   "zero_to_100", "quarter_mile", "quarter_trap", "peak_accel_g",
   "peak_braking_g", "peak_lateral_g", "peak_jerk", "peak_throttle_aggression",
   "seconds_under_30", "seconds_30_to_60", "seconds_60_to_100",
   "seconds_over_100", "moving_seconds", "stationary_seconds",
+];
+
+const TRIP_METRICS_COLUMN_TYPES = [
+  "INTEGER", "VARCHAR", "DATE", "FLOAT", "FLOAT", "FLOAT",
+  "FLOAT", "FLOAT", "FLOAT", "FLOAT",
+  "FLOAT", "FLOAT", "FLOAT", "FLOAT",
+  "INTEGER", "INTEGER", "INTEGER",
+  "INTEGER", "INTEGER", "INTEGER",
 ];
 
 // ---------------------------------------------------------------------------
@@ -98,16 +113,17 @@ async function syncGpsLogs(db, client, start) {
     // Insert in sub-chunks to stay within pg's parameter limit.
     for (let i = 0; i < results.length; i += GPS_LOGS_INSERT_CHUNK) {
       const chunk = results.slice(i, i + GPS_LOGS_INSERT_CHUNK);
-      const { sql, params } = buildInsert(
+      const sql = buildInsert(
         "gps_logs",
         GPS_LOGS_COLUMNS,
+        GPS_LOGS_COLUMN_TYPES,
         chunk,
         // Be tolerant of any replayed D1 rows. A targeted conflict clause on
         // (device_id, record_hash) does not catch duplicate primary-key ids if
         // sync_state is replayed or MotherDuck already contains the same row.
         "ON CONFLICT DO NOTHING"
       );
-      await client.query(sql, params);
+      await client.query(sql);
     }
 
     const newLastId = results[results.length - 1].id;
@@ -158,9 +174,10 @@ async function syncTripMetrics(db, client, start) {
     if (!results || results.length === 0) break;
 
     // 500 rows × 20 cols = 10,000 params — fits in a single query.
-    const { sql, params } = buildMerge(
+    const sql = buildMerge(
       "trip_metrics",
       TRIP_METRICS_COLUMNS,
+      TRIP_METRICS_COLUMN_TYPES,
       results,
       [
         "target.id = source.id",
@@ -168,7 +185,7 @@ async function syncTripMetrics(db, client, start) {
       ],
       updateSet
     );
-    await client.query(sql, params);
+    await client.query(sql);
 
     const newLastId = results[results.length - 1].id;
     await db
@@ -192,30 +209,26 @@ async function syncTripMetrics(db, client, start) {
 //   rows       — array of D1 result row objects
 //   onConflict — full ON CONFLICT ... clause string
 // ---------------------------------------------------------------------------
-function buildInsert(tableName, columns, rows, onConflict) {
-  const params = [];
+function buildInsert(tableName, columns, columnTypes, rows, onConflict) {
   const valueClauses = rows.map((row) => {
-    const placeholders = columns.map((col) => {
-      params.push(row[col] ?? null);
-      return `$${params.length}`;
-    });
-    return `(${placeholders.join(", ")})`;
+    const values = columns.map((col, index) =>
+      renderSqlLiteral(row[col] ?? null, columnTypes[index])
+    );
+    return `(${values.join(", ")})`;
   });
   const sql =
     `INSERT INTO ${tableName} (${columns.join(", ")}) ` +
     `VALUES ${valueClauses.join(", ")} ` +
     onConflict;
-  return { sql, params };
+  return sql;
 }
 
-function buildMerge(tableName, columns, rows, matchClauses, updateSet) {
-  const params = [];
+function buildMerge(tableName, columns, columnTypes, rows, matchClauses, updateSet) {
   const valueClauses = rows.map((row) => {
-    const placeholders = columns.map((col) => {
-      params.push(row[col] ?? null);
-      return `$${params.length}`;
-    });
-    return `(${placeholders.join(", ")})`;
+    const values = columns.map((col, index) =>
+      renderSqlLiteral(row[col] ?? null, columnTypes[index])
+    );
+    return `(${values.join(", ")})`;
   });
 
   const matchCondition = matchClauses.join(" OR ");
@@ -228,5 +241,25 @@ function buildMerge(tableName, columns, rows, matchClauses, updateSet) {
     `WHEN NOT MATCHED THEN INSERT (${columns.join(", ")}) ` +
     `VALUES (${columns.map((col) => `source.${col}`).join(", ")})`;
 
-  return { sql, params };
+  return sql;
+}
+
+function renderSqlLiteral(value, columnType) {
+  if (value === null || value === undefined) {
+    return `CAST(NULL AS ${columnType})`;
+  }
+
+  if (columnType === "BOOLEAN") {
+    return value ? "TRUE" : "FALSE";
+  }
+
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      return `CAST(NULL AS ${columnType})`;
+    }
+    return String(value);
+  }
+
+  const escaped = String(value).replace(/'/g, "''");
+  return `CAST('${escaped}' AS ${columnType})`;
 }

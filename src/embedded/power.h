@@ -14,6 +14,7 @@ bool isPowerLost();
 void ledOn();
 void ledOff();
 void updateLoggingLed(bool logWriteSucceeded);
+void ledSelfTest();
 
 // LED flash patterns for status/error indication
 // count=0 means slow flash (GPS waiting); count=N means N flashes + 1s pause (error)

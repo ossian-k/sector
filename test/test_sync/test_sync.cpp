@@ -36,16 +36,26 @@ bool isSDMounted() { return true; }
 bool initLogsDir() { return true; }
 float getSDFreeSpaceGB() { return 8.0f; }
 int countUnsyncedFiles() { return _mock_unsynced_file_count; }
-int countSyncedFiles() { return 0; }
+int countSyncedFiles() { return _mock_metrics_file_count; }
+int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles) {
+    if (skipFiles >= _mock_unsynced_file_count) return 0;
+    int available = _mock_unsynced_file_count - skipFiles;
+    int count = (available < maxFiles) ? available : maxFiles;
+    for (int i = 0; i < count; i++) paths[i] = _mock_unsynced_files[skipFiles + i];
+    return count;
+}
 int getUnsyncedFiles(String *paths, int maxFiles) {
-    int count = (_mock_unsynced_file_count < maxFiles) ? _mock_unsynced_file_count : maxFiles;
-    for (int i = 0; i < count; i++) paths[i] = _mock_unsynced_files[i];
+    return getUnsyncedFilesPage(paths, maxFiles, 0);
+}
+int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles) {
+    if (skipFiles >= _mock_metrics_file_count) return 0;
+    int available = _mock_metrics_file_count - skipFiles;
+    int count = (available < maxFiles) ? available : maxFiles;
+    for (int i = 0; i < count; i++) paths[i] = _mock_metrics_files[skipFiles + i];
     return count;
 }
 int getUnsyncedMetricsFiles(String *paths, int maxFiles) {
-    int count = (_mock_metrics_file_count < maxFiles) ? _mock_metrics_file_count : maxFiles;
-    for (int i = 0; i < count; i++) paths[i] = _mock_metrics_files[i];
-    return count;
+    return getUnsyncedMetricsFilesPage(paths, maxFiles, 0);
 }
 bool writeRecord(const String&, const GPSRecord&, const AccelSummary&) { return true; }
 bool initEncryption(const String&) { return true; }
@@ -114,7 +124,7 @@ void test_sync_log_files_runs_session_put_commit_and_records_manifest() {
     setUnsyncedFiles({logPath});
     writeMockFile(logPath, "encrypted-bytes");
 
-    _mock_http_queue_response(200, "{\"session_id\":\"s1\",\"object_key\":\"raw/device/log1\",\"put_url\":\"https://uploads.example.com/raw/device/log1\"}");
+    _mock_http_queue_response(200, "{\"session_id\":\"s1\",\"uploads\":[{\"path\":\"/logs/2026-03-18-14.logenc\",\"object_key\":\"raw/device/log1\",\"put_url\":\"https://uploads.example.com/raw/device/log1\"}]}");
     _mock_http_queue_response(200, "{\"committed\":1}");
 
     int synced = syncLogFiles("device-1", "AA11", nullptr);
@@ -135,7 +145,7 @@ void test_sync_log_files_marks_already_committed_when_session_returns_no_put() {
     setUnsyncedFiles({logPath});
     writeMockFile(logPath, "ignored");
 
-    _mock_http_queue_response(200, "{\"session_id\":\"s2\",\"object_key\":\"raw/device/log2\"}");
+    _mock_http_queue_response(200, "{\"session_id\":\"s2\",\"uploads\":[{\"path\":\"/logs/2026-03-18-15.logenc\",\"object_key\":\"raw/device/log2\"}]}");
 
     int synced = syncLogFiles("device-1", "AA11", nullptr);
 
@@ -152,7 +162,7 @@ void test_sync_log_files_records_put_failure() {
     setUnsyncedFiles({logPath});
     writeMockFile(logPath, "encrypted-bytes");
 
-    _mock_http_queue_response(200, "{\"session_id\":\"s3\",\"object_key\":\"raw/device/log3\",\"put_url\":\"https://uploads.example.com/raw/device/log3\"}");
+    _mock_http_queue_response(200, "{\"session_id\":\"s3\",\"uploads\":[{\"path\":\"/logs/2026-03-18-16.logenc\",\"object_key\":\"raw/device/log3\",\"put_url\":\"https://uploads.example.com/raw/device/log3\"}]}");
     _mock_client_response = "HTTP/1.1 500 FAIL\r\n\r\n";
 
     int synced = syncLogFiles("device-1", "AA11", nullptr);
@@ -169,7 +179,7 @@ void test_sync_metrics_files_uses_same_control_plane() {
     setMetricsFiles({metricsPath});
     writeMockFile(metricsPath, "1,2,3");
 
-    _mock_http_queue_response(200, "{\"session_id\":\"m1\",\"object_key\":\"raw/device/metrics1\",\"put_url\":\"https://uploads.example.com/raw/device/metrics1\"}");
+    _mock_http_queue_response(200, "{\"session_id\":\"m1\",\"uploads\":[{\"path\":\"/logs/2026-03-18.metrics\",\"object_key\":\"raw/device/metrics1\",\"put_url\":\"https://uploads.example.com/raw/device/metrics1\"}]}");
     _mock_http_queue_response(200, "{\"committed\":1}");
 
     int synced = syncMetricsFiles("device-1", "AA11");

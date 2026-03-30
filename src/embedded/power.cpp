@@ -30,14 +30,28 @@ void ledOff() {
 
 void updateLoggingLed(bool logWriteSucceeded) {
     static bool loggingLedOn = false;
+    static uint8_t successfulWriteCount = 0;
 
     if (logWriteSucceeded) {
-        if (loggingLedOn) {
-            ledOff();
-        } else {
-            ledOn();
+        successfulWriteCount++;
+        if (successfulWriteCount >= 2) {
+            if (loggingLedOn) {
+                ledOff();
+            } else {
+                ledOn();
+            }
+            loggingLedOn = !loggingLedOn;
+            successfulWriteCount = 0;
         }
-        loggingLedOn = !loggingLedOn;
+    }
+}
+
+void ledSelfTest() {
+    for (int i = 0; i < 3; i++) {
+        ledOn();
+        delay(500);
+        ledOff();
+        delay(500);
     }
 }
 

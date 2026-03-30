@@ -224,6 +224,7 @@ void setup() {
         bootError("POWER MONITOR FAIL", 6);
     }
     Serial.println("Power monitor OK");
+    ledSelfTest();
 
     // ── Step 3: Initialise SD card ───────────────────────────────────
     #if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_SD

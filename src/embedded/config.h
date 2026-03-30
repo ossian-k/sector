@@ -12,7 +12,7 @@
 
 #define I2C_SDA_PIN         0       // Shared I2C SDA (BMI160 + OLED)
 #define I2C_SCL_PIN         1       // Shared I2C SCL (BMI160 + OLED)
-#define I2C_BUS_HZ          100000  // Shared I2C bus speed; lowered for breadboard signal integrity
+#define I2C_BUS_HZ          400000  // Shared I2C bus speed for IMU + OLED
 
 #define POWER_MONITOR_PIN   3       // Voltage divider ADC input (ADC1_CH3)
 #define LED_PIN             8       // Onboard blue LED (active LOW)
@@ -91,7 +91,7 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define WIFI_CONNECT_TIMEOUT_MS 10000 // 10s WiFi connection timeout
 #define SYNC_HTTP_TIMEOUT_MS   30000
 #define SYNC_MAX_RETRIES       3
-#define SYNC_UPLOAD_BUFFER_SIZE 1024
+#define SYNC_UPLOAD_BUFFER_SIZE 8192
 
 // ── Background Sync Configuration ───────────────────────────────────
 #define ENABLE_BACKGROUND_SYNC              0     // Runtime HTTP upload blocks the 10Hz loop on ESP32-C3
@@ -102,6 +102,7 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 // ── Timing ──────────────────────────────────────────────────────────
 #define LOOP_INTERVAL_MS    100     // 10Hz main loop
 #define DISPLAY_UPDATE_INTERVAL 10  // Update display every 10th iteration (1Hz)
+#define LOG_FLUSH_INTERVAL_MS 1000  // Flush open log file to SD at least once per second
 #define LOGGING_LED_ON_MS   30      // Pulse width after each successful log write
 #define SHUTDOWN_DISPLAY_HOLD_MS 200 // Keep shutdown screen up briefly after SD writes complete
 

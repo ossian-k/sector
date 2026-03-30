@@ -32,8 +32,10 @@ float  getSDFreeSpaceGB()                                       { return 0.0f; }
 int    countUnsyncedFiles()                                     { return 0; }
 int    countSyncedFiles()                                       { return 0; }
 int    getUnsyncedFiles(String*, int)                           { return 0; }
+int    getUnsyncedFilesPage(String*, int, int)                  { return 0; }
 bool   markFileSynced(const String&)                            { return true; }
 int    getUnsyncedMetricsFiles(String*, int)                    { return 0; }
+int    getUnsyncedMetricsFilesPage(String*, int, int)           { return 0; }
 bool   writeRecord(const String&, const GPSRecord&, const AccelSummary&) { return true; }
 
 // ── Unit under test ───────────────────────────────────────────────────────────

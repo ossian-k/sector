@@ -115,7 +115,7 @@ Set the deployed Worker URLs in [`src/embedded/config.h`](src/embedded/config.h)
 The current hot path is:
 
 ```text
-ESP32 -> /sync/session -> signed PUT /upload/... -> R2 -> /sync/commit -> Queue consumer
+ESP32 -> /sync/session -> direct presigned PUT to R2 -> /sync/commit -> Queue consumer
 ```
 
 The queue consumer decrypts uploaded `.logenc` objects server-side using the per-device AES key stored in D1 `device_keys`, parses them, and writes the operational copy into D1. A scheduled Worker then syncs D1 to MotherDuck every 5 minutes for query workloads.
@@ -135,6 +135,9 @@ wrangler d1 migrations apply sector-prod-db
 # Set Worker secrets
 wrangler secret put API_KEY
 wrangler secret put UPLOAD_SIGNING_SECRET
+wrangler secret put R2_ACCOUNT_ID
+wrangler secret put R2_ACCESS_KEY_ID
+wrangler secret put R2_SECRET_ACCESS_KEY
 wrangler secret put MOTHERDUCK_DATABASE
 wrangler secret put MOTHERDUCK_TOKEN
 wrangler secret put QUERY_PASSWORD
@@ -159,12 +162,12 @@ Current bindings from [`src/worker/wrangler.toml`](src/worker/wrangler.toml):
 | Method | Path | Body | Auth |
 |---|---|---|---|
 | POST | `/sync/session` | JSON manifest of closed `.logenc` and `.metrics` files | `X-API-Key` when `API_KEY` is set |
-| PUT | `/upload/:objectKey` | Raw file bytes | signed query string |
+| PUT | presigned R2 URL | Raw file bytes | query-string signature |
 | POST | `/sync/commit` | JSON list of uploaded files | `X-API-Key` when `API_KEY` is set |
 | POST | `/metrics` | Single metrics CSV line | `X-API-Key` when `API_KEY` is set |
 | POST | `/query` | SQL string (`text/plain`) | `X-Query-Password` |
 
-Signed upload URLs returned by `/sync/session` currently expire 15 minutes after issuance. The Worker enforces expiry when the `PUT` request starts.
+Signed upload URLs returned by `/sync/session` currently expire 15 minutes after issuance. The Worker signs them for a specific R2 object key; `/sync/commit` still verifies the uploaded object exists and matches the expected size before queueing ingest.
 
 ## Storage Format
 

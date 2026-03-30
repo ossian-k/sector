@@ -20,6 +20,8 @@ static bool sdMounted = true;
 #else
 static bool sdMounted = false;
 static File logFile;
+static String openLogPath;
+static unsigned long lastLogFlushMs = 0;
 #endif
 
 static bool buildRecordEpochMs(const GPSRecord &gps, int64_t &epochMsOut) {
@@ -196,15 +198,30 @@ bool openLogFile(const String &logPath) {
 #ifdef UNIT_TEST
     return true;
 #else
-    if (logFile) logFile.close();
+    if (logFile && openLogPath == logPath) {
+        return true;
+    }
+    if (logFile) {
+        logFile.flush();
+        logFile.close();
+    }
     logFile = SD.open(logPath, FILE_APPEND);
+    if (logFile) {
+        openLogPath = logPath;
+        lastLogFlushMs = millis();
+    } else {
+        openLogPath = "";
+    }
     return (bool)logFile;
 #endif
 }
 
 void flushLogFile() {
 #ifndef UNIT_TEST
-    if (logFile) logFile.flush();
+    if (logFile) {
+        logFile.flush();
+        lastLogFlushMs = millis();
+    }
 #endif
 }
 
@@ -214,6 +231,8 @@ void closeLogFile() {
         logFile.flush();
         logFile.close();
     }
+    openLogPath = "";
+    lastLogFlushMs = 0;
 #endif
 }
 
@@ -302,6 +321,12 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     logFile.write(nonce, GCM_NONCE_LEN);
     logFile.write(ciphertext, totalPtLen);
     logFile.write(tag, GCM_TAG_LEN);
+
+    unsigned long nowMs = millis();
+    if ((unsigned long)(nowMs - lastLogFlushMs) >= LOG_FLUSH_INTERVAL_MS) {
+        logFile.flush();
+        lastLogFlushMs = nowMs;
+    }
 #endif
 
 #ifdef UNIT_TEST
@@ -389,19 +414,41 @@ int countUnsyncedFiles() {
 }
 
 int countSyncedFiles() {
-    return 0;
-}
-
-int getUnsyncedFiles(String *paths, int maxFiles) {
     if (!sdMounted) return 0;
     int count = 0;
     File dir = SD.open(LOG_DIR);
     if (!dir) return 0;
 
     File entry;
+    while ((entry = dir.openNextFile())) {
+        String name = entry.name();
+        if (name.endsWith(METRICS_EXTENSION)) {
+            count++;
+        }
+        entry.close();
+    }
+    dir.close();
+    return count;
+}
+
+static int getFilesPageWithExtension(const char *extension, String *paths, int maxFiles, int skipFiles) {
+    if (!sdMounted) return 0;
+    if (maxFiles <= 0) return 0;
+
+    int count = 0;
+    int skipped = 0;
+    File dir = SD.open(LOG_DIR);
+    if (!dir) return 0;
+
+    File entry;
     while ((entry = dir.openNextFile()) && count < maxFiles) {
         String name = entry.name();
-        if (name.endsWith(LOG_EXTENSION)) {
+        if (name.endsWith(extension)) {
+            if (skipped < skipFiles) {
+                skipped++;
+                entry.close();
+                continue;
+            }
             // entry.name() returns full path on newer ESP32 SD lib (/logs/file.log)
             // and just the filename on older versions (file.log)
             paths[count++] = (name.length() > 0 && name.c_str()[0] == '/') ? name : String(LOG_DIR) + "/" + name;
@@ -412,23 +459,18 @@ int getUnsyncedFiles(String *paths, int maxFiles) {
     return count;
 }
 
-int getUnsyncedMetricsFiles(String *paths, int maxFiles) {
-    if (!sdMounted) return 0;
-    int count = 0;
-    File dir = SD.open(LOG_DIR);
-    if (!dir) return 0;
+int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles) {
+    return getFilesPageWithExtension(LOG_EXTENSION, paths, maxFiles, skipFiles);
+}
 
-    File entry;
-    while ((entry = dir.openNextFile()) && count < maxFiles) {
-        String name = entry.name();
-        if (name.endsWith(METRICS_EXTENSION)) {
-            // Check if there's a corresponding .synced marker
-            // Metrics don't get renamed, so we track via a simple approach:
-            // upload all .metrics files each boot (server upserts)
-            paths[count++] = (name.length() > 0 && name.c_str()[0] == '/') ? name : String(LOG_DIR) + "/" + name;
-        }
-        entry.close();
-    }
-    dir.close();
-    return count;
+int getUnsyncedFiles(String *paths, int maxFiles) {
+    return getUnsyncedFilesPage(paths, maxFiles, 0);
+}
+
+int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles) {
+    return getFilesPageWithExtension(METRICS_EXTENSION, paths, maxFiles, skipFiles);
+}
+
+int getUnsyncedMetricsFiles(String *paths, int maxFiles) {
+    return getUnsyncedMetricsFilesPage(paths, maxFiles, 0);
 }

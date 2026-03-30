@@ -1,5 +1,9 @@
+import { AwsClient } from "aws4fetch";
+
 const encoder = new TextEncoder();
 const UPLOAD_URL_TTL_MS = 15 * 60 * 1000;
+const UPLOAD_URL_TTL_S = Math.floor(UPLOAD_URL_TTL_MS / 1000);
+let presignClient = null;
 
 function json(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -71,6 +75,51 @@ async function signUploadToken(env, sessionId, deviceId, objectKey) {
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("");
+}
+
+function encodeObjectKey(objectKey) {
+  return objectKey
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+}
+
+function getPresignClient(env) {
+  if (!env.R2_ACCESS_KEY_ID || !env.R2_SECRET_ACCESS_KEY) {
+    throw new Error("Missing R2 S3 credentials");
+  }
+
+  if (!presignClient) {
+    presignClient = new AwsClient({
+      service: "s3",
+      region: "auto",
+      accessKeyId: env.R2_ACCESS_KEY_ID,
+      secretAccessKey: env.R2_SECRET_ACCESS_KEY,
+    });
+  }
+
+  return presignClient;
+}
+
+async function createPresignedUploadUrl(env, objectKey) {
+  if (!env.R2_ACCOUNT_ID || !env.R2_BUCKET_NAME) {
+    throw new Error("Missing R2 account or bucket configuration");
+  }
+
+  const client = getPresignClient(env);
+  const baseUrl =
+    `https://${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com/` +
+    `${encodeURIComponent(env.R2_BUCKET_NAME)}/${encodeObjectKey(objectKey)}` +
+    `?X-Amz-Expires=${UPLOAD_URL_TTL_S}`;
+
+  const signedRequest = await client.sign(
+    new Request(baseUrl, { method: "PUT" }),
+    {
+      aws: { signQuery: true },
+    },
+  );
+
+  return signedRequest.url.toString();
 }
 
 async function ingestCsvLines(db, deviceId, mac, lines) {
@@ -312,7 +361,6 @@ export async function handleSyncSession(request, env) {
   await upsertDevice(env.DB, deviceId, mac);
 
   const sessionId = crypto.randomUUID();
-  const origin = new URL(request.url).origin;
   const uploads = [];
   const uploadExpiresAt = isoNowPlus(UPLOAD_URL_TTL_MS);
 
@@ -339,6 +387,7 @@ export async function handleSyncSession(request, env) {
 
     const objectKey = buildObjectKey(deviceId, fileType, path);
     const token = await signUploadToken(env, sessionId, deviceId, objectKey);
+    const putUrl = await createPresignedUploadUrl(env, objectKey);
 
     await env.DB.prepare(
       `INSERT OR REPLACE INTO upload_objects
@@ -350,7 +399,7 @@ export async function handleSyncSession(request, env) {
     uploads.push({
       path,
       object_key: objectKey,
-      put_url: `${origin}/upload/${encodeURIComponent(objectKey)}?device_id=${encodeURIComponent(deviceId)}&session_id=${encodeURIComponent(sessionId)}&token=${token}`,
+      put_url: putUrl,
     });
   }
 

@@ -3,6 +3,9 @@ main = "index.js"
 compatibility_date = "2024-09-23"
 compatibility_flags = ["nodejs_compat"]  # required for pg (node-postgres)
 
+[vars]
+R2_BUCKET_NAME = "sector-raw-uploads"
+
 [observability]
 enabled = true
 
@@ -28,6 +31,9 @@ queue = "sector-upload-ingest"
 
 # Secrets — set via `wrangler secret put` (never add values here):
 #   API_KEY              — optional: protects /sync and /metrics ingest endpoints
+#   R2_ACCOUNT_ID        — Cloudflare account ID used for direct R2 presigned URLs
+#   R2_ACCESS_KEY_ID     — R2 S3 API access key ID
+#   R2_SECRET_ACCESS_KEY — R2 S3 API secret access key
 #   MOTHERDUCK_TOKEN     — MotherDuck authentication token
 #   MOTHERDUCK_DATABASE  — MotherDuck database name
 #   QUERY_PASSWORD       — shared password for web app /query access

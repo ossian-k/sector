@@ -56,9 +56,11 @@ int countSyncedFiles();
 
 // Get list of closed .logenc file paths.
 int getUnsyncedFiles(String *paths, int maxFiles);
+int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles);
 
 // Get list of .metrics file paths that haven't been synced
 int getUnsyncedMetricsFiles(String *paths, int maxFiles);
+int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles);
 
 // Call once at boot after loading NVS. Decodes hex key, initialises mbedTLS
 // GCM context, generates per-boot nonce salt via esp_fill_random().

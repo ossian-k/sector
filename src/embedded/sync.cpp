@@ -6,6 +6,9 @@
 #include <HTTPClient.h>
 #include <SD.h>
 #include <ctype.h>
+#ifndef UNIT_TEST
+#include <esp_system.h>
+#endif
 
 namespace {
 
@@ -23,6 +26,7 @@ struct UploadEntry {
     int retryCount = 0;
     String sessionId;
     String objectKey;
+    String putUrl;
     String lastError;
 };
 
@@ -33,8 +37,27 @@ struct UploadAssignment {
     String putUrl;
 };
 
-static const int MAX_UPLOAD_ENTRIES = 64;
+struct SyncRunStats {
+    unsigned long startedAtMs = 0;
+    unsigned long sessionMs = 0;
+    unsigned long putMs = 0;
+    unsigned long commitMs = 0;
+    unsigned long uploadedBytes = 0;
+};
+
+static const int MAX_UPLOAD_ENTRIES = 256;
+static const int SYNC_FILE_BATCH_SIZE = 32;
+static const int SYNC_CONTROL_BATCH_SIZE = 8;
 static UploadEntry gUploadEntries[MAX_UPLOAD_ENTRIES];
+static uint8_t gSyncUploadBuffer[SYNC_UPLOAD_BUFFER_SIZE];
+
+static unsigned long getFreeHeapBytes() {
+#ifdef UNIT_TEST
+    return 0;
+#else
+    return (unsigned long)esp_get_free_heap_size();
+#endif
+}
 
 static bool extractJsonString(const String &json, const char *key, String &valueOut) {
     String pattern = String("\"") + key + "\":\"";
@@ -43,6 +66,21 @@ static bool extractJsonString(const String &json, const char *key, String &value
     start += (int)pattern.length();
     int end = json.indexOf("\"", (unsigned int)start);
     if (end < 0) return false;
+    valueOut = json.substring((unsigned int)start, (unsigned int)end);
+    return true;
+}
+
+static bool extractJsonStringFromRange(const String &json, int startPos, int endPos, const char *key, String &valueOut) {
+    if (startPos < 0 || endPos <= startPos || startPos >= json.length()) return false;
+
+    String pattern = String("\"") + key + "\":\"";
+    int start = json.indexOf(pattern.c_str(), (unsigned int)startPos);
+    if (start < 0 || start >= endPos) return false;
+
+    start += (int)pattern.length();
+    int end = json.indexOf("\"", (unsigned int)start);
+    if (end < 0 || end > endPos) return false;
+
     valueOut = json.substring((unsigned int)start, (unsigned int)end);
     return true;
 }
@@ -289,32 +327,36 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) 
     }
 
     const unsigned long fileSize = (unsigned long)file.size();
-    Serial.printf("Sync uploading %s to %s:%u%s (%lu bytes)\n",
-                  filePath.c_str(), host.c_str(), port, path.c_str(), fileSize);
+    Serial.printf("Sync uploading %s to %s:%u (%lu bytes)\n",
+                  filePath.c_str(), host.c_str(), port, fileSize);
+    Serial.printf("Sync upload heap before %s: %lu bytes free\n",
+                  filePath.c_str(), getFreeHeapBytes());
 
     WiFiClientSecure client;
     client.setInsecure();
+    unsigned long connectStartMs = millis();
     if (!client.connect(host.c_str(), port)) {
         Serial.printf("Sync TLS connect failed for %s\n", filePath.c_str());
         file.close();
         return false;
     }
+    unsigned long connectMs = millis() - connectStartMs;
 
     client.print(String("PUT ") + path + " HTTP/1.1\r\n");
     client.print(String("Host: ") + host + "\r\n");
     client.print(String("Content-Length: ") + String(fileSize).c_str() + "\r\n");
     client.print("Connection: close\r\n\r\n");
 
-    uint8_t buffer[SYNC_UPLOAD_BUFFER_SIZE];
+    unsigned long uploadStartMs = millis();
     while (file.available()) {
-        int readBytes = file.read(buffer, sizeof(buffer));
+        int readBytes = file.read(gSyncUploadBuffer, sizeof(gSyncUploadBuffer));
         if (readBytes <= 0) {
             Serial.printf("Sync read failed while uploading %s\n", filePath.c_str());
             file.close();
             client.stop();
             return false;
         }
-        if (client.write(buffer, (size_t)readBytes) != (size_t)readBytes) {
+        if (client.write(gSyncUploadBuffer, (size_t)readBytes) != (size_t)readBytes) {
             Serial.printf("Sync socket write failed while uploading %s\n", filePath.c_str());
             file.close();
             client.stop();
@@ -322,45 +364,153 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) 
         }
     }
     file.close();
+    unsigned long uploadMs = millis() - uploadStartMs;
 
+    unsigned long responseStartMs = millis();
     String statusLine = client.readStringUntil('\n');
+    unsigned long responseMs = millis() - responseStartMs;
     client.stop();
     const bool ok =
         statusLine.indexOf("200") >= 0 || statusLine.indexOf("201") >= 0 || statusLine.indexOf("204") >= 0;
+    double kibPerSec = 0.0;
+    if (uploadMs > 0) {
+        kibPerSec = ((double)fileSize / 1024.0) / ((double)uploadMs / 1000.0);
+    }
+    Serial.printf("Sync upload timing for %s: connect=%lums upload=%lums response=%lums throughput=%.1f KiB/s buffer=%d\n",
+                  filePath.c_str(), connectMs, uploadMs, responseMs, kibPerSec, SYNC_UPLOAD_BUFFER_SIZE);
     Serial.printf("Sync upload %s for %s: %s\n",
                   ok ? "succeeded" : "failed", filePath.c_str(), statusLine.c_str());
     return ok;
 }
 
-static bool commitUpload(const String &deviceId, UploadEntry &entry) {
-    Serial.printf("Sync %s committing %s (session %s)\n",
-                  entry.type.c_str(), entry.path.c_str(), entry.sessionId.c_str());
-
-    String body = String("{\"device_id\":\"") + escapeJson(deviceId) +
-                  "\",\"session_id\":\"" + escapeJson(entry.sessionId) +
-                  "\",\"files\":[{\"path\":\"" + escapeJson(entry.path) +
-                  "\",\"object_key\":\"" + escapeJson(entry.objectKey) +
-                  "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() + "}]}";
-
-    int code = postJson(SYNC_COMMIT_ENDPOINT, body, nullptr);
-    if (code != 200) {
-        Serial.printf("Sync %s commit failed for %s: HTTP %d\n",
-                      entry.type.c_str(), entry.path.c_str(), code);
-        entry.lastError = "commit_failed";
-        appendManifestEntry(entry);
+static bool parseBatchAssignmentForPath(const String &response, const String &path, UploadAssignment &assignmentOut) {
+    assignmentOut = UploadAssignment();
+    if (!extractJsonString(response, "session_id", assignmentOut.sessionId)) {
         return false;
     }
 
-    entry.state = UPLOAD_COMMITTED;
-    entry.lastError = "";
-    appendManifestEntry(entry);
-    Serial.printf("Sync %s committed %s successfully\n",
-                  entry.type.c_str(), entry.path.c_str());
+    String pathPattern = String("\"path\":\"") + escapeJson(path) + "\"";
+    int pathPos = response.indexOf(pathPattern.c_str());
+    if (pathPos < 0) {
+        return false;
+    }
+
+    int objectStart = response.substring(0, (unsigned int)pathPos).lastIndexOf('{');
+    int objectEnd = response.indexOf("}", (unsigned int)pathPos);
+    if (objectStart < 0 || objectEnd < 0 || objectEnd <= objectStart) {
+        return false;
+    }
+
+    if (!extractJsonStringFromRange(response, objectStart, objectEnd, "object_key", assignmentOut.objectKey)) {
+        return false;
+    }
+
+    assignmentOut.hasUpload = extractJsonStringFromRange(response, objectStart, objectEnd, "put_url", assignmentOut.putUrl);
+    return true;
+}
+
+static int requestUploadAssignmentsBatch(const String &deviceId, const String &mac,
+                                         const String &type, UploadEntry **entries, int entryCount) {
+    if (entryCount <= 0) return 0;
+
+    String body = String("{\"device_id\":\"") + escapeJson(deviceId) +
+                  "\",\"mac\":\"" + escapeJson(mac) + "\",\"files\":[";
+    for (int i = 0; i < entryCount; i++) {
+        UploadEntry &entry = *entries[i];
+        Serial.printf("Sync %s requesting session for %s (%lu bytes)\n",
+                      type.c_str(), entry.path.c_str(), (unsigned long)entry.sizeBytes);
+        if (i > 0) body += ",";
+        body += String("{\"path\":\"") + escapeJson(entry.path) +
+                "\",\"type\":\"" + entry.type +
+                "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() +
+                ",\"mtime_epoch\":0}";
+    }
+    body += "]}";
+
+    String response;
+    int code = postJson(SYNC_SESSION_ENDPOINT, body, &response);
+    if (code != 200) {
+        for (int i = 0; i < entryCount; i++) {
+            UploadEntry &entry = *entries[i];
+            Serial.printf("Sync %s session request failed for %s: HTTP %d\n",
+                          type.c_str(), entry.path.c_str(), code);
+            entry.lastError = "session_failed";
+            appendManifestEntry(entry);
+        }
+        return 0;
+    }
+
+    int readyCount = 0;
+    for (int i = 0; i < entryCount; i++) {
+        UploadEntry &entry = *entries[i];
+        UploadAssignment assignment = {};
+        if (!parseBatchAssignmentForPath(response, entry.path, assignment)) {
+            entry.lastError = "session_parse_failed";
+            appendManifestEntry(entry);
+            continue;
+        }
+
+        entry.sessionId = assignment.sessionId;
+        entry.objectKey = assignment.objectKey;
+        entry.putUrl = assignment.putUrl;
+        entry.lastError = "";
+
+        if (!assignment.hasUpload) {
+            Serial.printf("Sync %s already committed upstream for %s (session %s)\n",
+                          type.c_str(), entry.path.c_str(), entry.sessionId.c_str());
+            entry.state = UPLOAD_COMMITTED;
+            appendManifestEntry(entry);
+            continue;
+        }
+
+        Serial.printf("Sync %s received upload assignment for %s (session %s)\n",
+                      type.c_str(), entry.path.c_str(), entry.sessionId.c_str());
+        entries[readyCount++] = &entry;
+    }
+    return readyCount;
+}
+
+static bool commitUploadBatch(const String &deviceId, const String &type, UploadEntry **entries, int entryCount) {
+    if (entryCount <= 0) return true;
+
+    const String sessionId = entries[0]->sessionId;
+    String body = String("{\"device_id\":\"") + escapeJson(deviceId) +
+                  "\",\"session_id\":\"" + escapeJson(sessionId) +
+                  "\",\"files\":[";
+    for (int i = 0; i < entryCount; i++) {
+        UploadEntry &entry = *entries[i];
+        Serial.printf("Sync %s committing %s (session %s)\n",
+                      type.c_str(), entry.path.c_str(), entry.sessionId.c_str());
+        if (i > 0) body += ",";
+        body += String("{\"path\":\"") + escapeJson(entry.path) +
+                "\",\"object_key\":\"" + escapeJson(entry.objectKey) +
+                "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() + "}";
+    }
+    body += "]}";
+
+    int code = postJson(SYNC_COMMIT_ENDPOINT, body, nullptr);
+    if (code != 200) {
+        for (int i = 0; i < entryCount; i++) {
+            Serial.printf("Sync %s commit failed for %s: HTTP %d\n",
+                          type.c_str(), entries[i]->path.c_str(), code);
+        }
+        return false;
+    }
+
+    for (int i = 0; i < entryCount; i++) {
+        UploadEntry &entry = *entries[i];
+        entry.state = UPLOAD_COMMITTED;
+        entry.lastError = "";
+        appendManifestEntry(entry);
+        Serial.printf("Sync %s committed %s successfully\n",
+                      type.c_str(), entry.path.c_str());
+    }
     return true;
 }
 
 static int syncEntriesOfType(const String &deviceId, const String &mac, const String &type,
-                             String *files, int fileCount,
+                             int totalLocalFiles,
+                             int (*listFilesPage)(String *paths, int maxFiles, int skipFiles),
                              void (*displayCallback)(const char *filename, int current, int total)) {
     if (!isSDMounted()) {
         Serial.printf("Sync %s skipped: SD not mounted\n", type.c_str());
@@ -371,10 +521,19 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
         gUploadEntries[i] = UploadEntry();
     }
     int entryCount = loadManifestEntries(gUploadEntries, MAX_UPLOAD_ENTRIES);
-    reconcileLocalFiles(type, files, fileCount, gUploadEntries, entryCount);
+    String files[SYNC_FILE_BATCH_SIZE];
+    for (int offset = 0; offset < totalLocalFiles && entryCount < MAX_UPLOAD_ENTRIES; offset += SYNC_FILE_BATCH_SIZE) {
+        int fileCount = listFilesPage(files, SYNC_FILE_BATCH_SIZE, offset);
+        if (fileCount <= 0) {
+            break;
+        }
+        reconcileLocalFiles(type, files, fileCount, gUploadEntries, entryCount);
+    }
 
     int synced = 0;
     int total = 0;
+    SyncRunStats stats = {};
+    stats.startedAtMs = millis();
     for (int i = 0; i < entryCount; i++) {
         if (gUploadEntries[i].type == type && gUploadEntries[i].state != UPLOAD_COMMITTED) {
             total++;
@@ -382,59 +541,107 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
     }
 
     Serial.printf("Sync %s starting: %d local file(s), %d pending upload(s)\n",
-                  type.c_str(), fileCount, total);
+                  type.c_str(), totalLocalFiles, total);
+    if (entryCount >= MAX_UPLOAD_ENTRIES && totalLocalFiles > entryCount) {
+        Serial.printf("Sync %s manifest capacity reached: tracking first %d of %d local file(s)\n",
+                      type.c_str(), MAX_UPLOAD_ENTRIES, totalLocalFiles);
+    }
 
-    int current = 0;
+    UploadEntry *pendingEntries[MAX_UPLOAD_ENTRIES];
+    int pendingCount = 0;
     for (int i = 0; i < entryCount; i++) {
         UploadEntry &entry = gUploadEntries[i];
-        if (entry.type != type || entry.state == UPLOAD_COMMITTED) {
-            continue;
+        if (entry.type == type && entry.state != UPLOAD_COMMITTED) {
+            pendingEntries[pendingCount++] = &entry;
         }
+    }
 
-        current++;
-        int lastSlash = entry.path.lastIndexOf('/');
-        String filename = (lastSlash >= 0) ? entry.path.substring((unsigned int)lastSlash + 1) : entry.path;
-        if (displayCallback) {
-            displayCallback(filename.c_str(), current, total);
-        }
+    for (int batchStart = 0; batchStart < pendingCount; batchStart += SYNC_CONTROL_BATCH_SIZE) {
+        int batchCount = pendingCount - batchStart;
+        if (batchCount > SYNC_CONTROL_BATCH_SIZE) batchCount = SYNC_CONTROL_BATCH_SIZE;
 
-        Serial.printf("Sync %s progress %d/%d: %s (state=%s)\n",
-                      type.c_str(), current, total, entry.path.c_str(), uploadStateToString(entry.state));
-
-        UploadAssignment assignment = {};
-        if (entry.state == UPLOAD_PENDING) {
-            if (!requestUploadAssignment(deviceId, mac, entry, assignment)) {
-                recordFailure(entry, "session_failed");
-                continue;
+        for (int i = 0; i < batchCount; i++) {
+            UploadEntry &entry = *pendingEntries[batchStart + i];
+            int current = batchStart + i + 1;
+            int lastSlash = entry.path.lastIndexOf('/');
+            String filename = (lastSlash >= 0) ? entry.path.substring((unsigned int)lastSlash + 1) : entry.path;
+            if (displayCallback) {
+                displayCallback(filename.c_str(), current, total);
             }
+            Serial.printf("Sync %s progress %d/%d: %s (state=%s)\n",
+                          type.c_str(), current, total, entry.path.c_str(), uploadStateToString(entry.state));
+        }
 
-            if (!assignment.hasUpload) {
+        UploadEntry *batchEntries[SYNC_CONTROL_BATCH_SIZE];
+        for (int i = 0; i < batchCount; i++) {
+            batchEntries[i] = pendingEntries[batchStart + i];
+        }
+
+        unsigned long sessionStartMs = millis();
+        int readyCount = requestUploadAssignmentsBatch(deviceId, mac, type, batchEntries, batchCount);
+        unsigned long sessionElapsedMs = millis() - sessionStartMs;
+        stats.sessionMs += sessionElapsedMs;
+        for (int i = 0; i < batchCount; i++) {
+            Serial.printf("Sync %s session stage took %lums for %s\n",
+                          type.c_str(), sessionElapsedMs, batchEntries[i]->path.c_str());
+            if (batchEntries[i]->state == UPLOAD_COMMITTED) {
                 synced++;
-                continue;
             }
+        }
 
-            entry.sessionId = assignment.sessionId;
-            entry.objectKey = assignment.objectKey;
-            entry.lastError = "";
-            entry.state = UPLOAD_PENDING;
+        UploadEntry *commitEntries[SYNC_CONTROL_BATCH_SIZE];
+        int commitCount = 0;
+        for (int i = 0; i < readyCount; i++) {
+            UploadEntry &entry = *batchEntries[i];
             appendManifestEntry(entry);
 
-            if (!uploadFileToSignedUrl(assignment.putUrl, entry.path)) {
+            unsigned long putStartMs = millis();
+            bool putOk = uploadFileToSignedUrl(entry.putUrl, entry.path);
+            unsigned long putElapsedMs = millis() - putStartMs;
+            stats.putMs += putElapsedMs;
+            Serial.printf("Sync %s put stage took %lums for %s\n",
+                          type.c_str(), putElapsedMs, entry.path.c_str());
+            if (!putOk) {
                 recordFailure(entry, "put_failed");
                 continue;
             }
 
             entry.state = UPLOAD_PUT_OK;
+            entry.putUrl = "";
             appendManifestEntry(entry);
+            stats.uploadedBytes += entry.sizeBytes;
+            commitEntries[commitCount++] = &entry;
         }
 
-        if (entry.state == UPLOAD_PUT_OK && commitUpload(deviceId, entry)) {
-            synced++;
-        } else if (entry.state == UPLOAD_PUT_OK) {
-            recordFailure(entry, "commit_failed");
+        if (commitCount > 0) {
+            unsigned long commitStartMs = millis();
+            bool commitOk = commitUploadBatch(deviceId, type, commitEntries, commitCount);
+            unsigned long commitElapsedMs = millis() - commitStartMs;
+            stats.commitMs += commitElapsedMs;
+            for (int i = 0; i < commitCount; i++) {
+                Serial.printf("Sync %s commit stage took %lums for %s\n",
+                              type.c_str(), commitElapsedMs, commitEntries[i]->path.c_str());
+            }
+            if (commitOk) {
+                synced += commitCount;
+            } else {
+                for (int i = 0; i < commitCount; i++) {
+                    commitEntries[i]->putUrl = "";
+                    recordFailure(*commitEntries[i], "commit_failed");
+                }
+            }
         }
     }
 
+    unsigned long totalMs = millis() - stats.startedAtMs;
+    double avgKiBSec = 0.0;
+    if (stats.putMs > 0) {
+        avgKiBSec = ((double)stats.uploadedBytes / 1024.0) / ((double)stats.putMs / 1000.0);
+    }
+    Serial.printf("Sync %s summary: files=%d uploaded=%lu bytes total=%lums session=%lums put=%lums commit=%lums avg_put=%.1f KiB/s buffer=%d batch=%d\n",
+                  type.c_str(), synced, (unsigned long)stats.uploadedBytes, totalMs,
+                  stats.sessionMs, stats.putMs, stats.commitMs, avgKiBSec,
+                  SYNC_UPLOAD_BUFFER_SIZE, SYNC_CONTROL_BATCH_SIZE);
     Serial.printf("Sync %s complete: %d/%d file(s) synced this run\n",
                   type.c_str(), synced, total);
     return synced;
@@ -550,15 +757,13 @@ void disconnectWiFi() {
 
 int syncLogFiles(const String &deviceId, const String &mac,
                  void (*displayCallback)(const char *filename, int current, int total)) {
-    String files[32];
-    int fileCount = getUnsyncedFiles(files, 32);
-    return syncEntriesOfType(deviceId, mac, "log", files, fileCount, displayCallback);
+    int totalLocalFiles = countUnsyncedFiles();
+    return syncEntriesOfType(deviceId, mac, "log", totalLocalFiles, getUnsyncedFilesPage, displayCallback);
 }
 
 int syncMetricsFiles(const String &deviceId, const String &mac) {
-    String files[32];
-    int fileCount = getUnsyncedMetricsFiles(files, 32);
-    return syncEntriesOfType(deviceId, mac, "metrics", files, fileCount, nullptr);
+    int totalLocalFiles = countSyncedFiles();
+    return syncEntriesOfType(deviceId, mac, "metrics", totalLocalFiles, getUnsyncedMetricsFilesPage, nullptr);
 }
 
 void initBackgroundSync(const String &, const String &, const WiFiCredential *, size_t) {

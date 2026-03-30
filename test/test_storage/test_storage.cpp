@@ -75,6 +75,23 @@ void test_get_unsynced_files_returns_full_paths() {
     TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18-10.logenc", paths[1].c_str());
 }
 
+void test_get_unsynced_files_page_skips_prior_matches() {
+    const char* names[] = {
+        "2026-03-17-09.logenc",
+        "2026-03-17.metrics",
+        "2026-03-18-10.logenc",
+        "2026-03-19-11.logenc"
+    };
+    setupDir(names, 4);
+
+    String paths[2];
+    int count = getUnsyncedFilesPage(paths, 2, 1);
+
+    TEST_ASSERT_EQUAL(2, count);
+    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18-10.logenc", paths[0].c_str());
+    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-19-11.logenc", paths[1].c_str());
+}
+
 void test_get_unsynced_metrics_files_returns_metrics_only() {
     const char* names[] = {
         "2026-03-17-09.logenc",
@@ -130,6 +147,7 @@ int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_count_unsynced_files_only_counts_logenc);
     RUN_TEST(test_get_unsynced_files_returns_full_paths);
+    RUN_TEST(test_get_unsynced_files_page_skips_prior_matches);
     RUN_TEST(test_get_unsynced_metrics_files_returns_metrics_only);
     RUN_TEST(test_write_record_column_count);
     RUN_TEST(test_write_record_sdbusy_cleared);
