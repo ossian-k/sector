@@ -10,11 +10,16 @@ bool initPower();
 // indicating the 5V rail has dropped below ~4.1V
 bool isPowerLost();
 
-// LED control (active LOW on GPIO 8)
+// Status LED control. On-device this targets the onboard RGB LED. Native tests
+// fall back to a binary GPIO mock so assertions remain deterministic.
 void ledOn();
 void ledOff();
 void updateLoggingLed(bool logWriteSucceeded);
 void ledSelfTest();
+void setStatusLedLoggingMode();
+void setStatusLedWaitingMode();
+void setStatusLedSyncMode();
+void serviceStatusLed();
 
 // LED flash patterns for status/error indication
 // count=0 means slow flash (GPS waiting); count=N means N flashes + 1s pause (error)

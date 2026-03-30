@@ -42,6 +42,7 @@ void setUp() {
     nextRecordSequence = 1;
     _mock_getLocalTime_result = false;
     _mock_local_time = {};
+    configureStoragePaths("device-1");
 }
 
 void tearDown() {}
@@ -71,8 +72,8 @@ void test_get_unsynced_files_returns_full_paths() {
     TEST_ASSERT_EQUAL(2, count);
     TEST_ASSERT_TRUE(paths[0].endsWith(".logenc"));
     TEST_ASSERT_TRUE(paths[1].endsWith(".logenc"));
-    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-17-09.logenc", paths[0].c_str());
-    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18-10.logenc", paths[1].c_str());
+    TEST_ASSERT_EQUAL_STRING("/device-1/log/2026-03-17-09.logenc", paths[0].c_str());
+    TEST_ASSERT_EQUAL_STRING("/device-1/log/2026-03-18-10.logenc", paths[1].c_str());
 }
 
 void test_get_unsynced_files_page_skips_prior_matches() {
@@ -88,8 +89,8 @@ void test_get_unsynced_files_page_skips_prior_matches() {
     int count = getUnsyncedFilesPage(paths, 2, 1);
 
     TEST_ASSERT_EQUAL(2, count);
-    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18-10.logenc", paths[0].c_str());
-    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-19-11.logenc", paths[1].c_str());
+    TEST_ASSERT_EQUAL_STRING("/device-1/log/2026-03-18-10.logenc", paths[0].c_str());
+    TEST_ASSERT_EQUAL_STRING("/device-1/log/2026-03-19-11.logenc", paths[1].c_str());
 }
 
 void test_get_unsynced_metrics_files_returns_metrics_only() {
@@ -131,16 +132,16 @@ void test_write_record_sdbusy_cleared() {
 }
 
 void test_boot_session_log_path_format() {
-    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18-14-b00000042.logenc",
+    TEST_ASSERT_EQUAL_STRING("/device-1/log/2026-03-18-14-b00000042.logenc",
                              getLogPath(2026, 3, 18, 14, 42).c_str());
 }
 
 void test_legacy_hourly_log_path_zero_pads_when_boot_id_omitted() {
-    TEST_ASSERT_EQUAL_STRING("/logs/2026-01-05-03.logenc", getLogPath(2026, 1, 5, 3).c_str());
+    TEST_ASSERT_EQUAL_STRING("/device-1/log/2026-01-05-03.logenc", getLogPath(2026, 1, 5, 3).c_str());
 }
 
 void test_metrics_path_format() {
-    TEST_ASSERT_EQUAL_STRING("/logs/2026-03-18.metrics", getMetricsPath(2026, 3, 18).c_str());
+    TEST_ASSERT_EQUAL_STRING("/device-1/metrics/2026-03-18.metrics", getMetricsPath(2026, 3, 18).c_str());
 }
 
 int main(int, char**) {

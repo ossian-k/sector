@@ -15,7 +15,9 @@
 #define I2C_BUS_HZ          400000  // Shared I2C bus speed for IMU + OLED
 
 #define POWER_MONITOR_PIN   3       // Voltage divider ADC input (ADC1_CH3)
-#define LED_PIN             8       // Onboard blue LED (active LOW)
+#define STATUS_LED_PIN      8       // Onboard RGB LED data pin (WS2812-class, 1 pixel)
+#define STATUS_LED_COUNT    1
+#define STATUS_LED_BRIGHTNESS 48    // 0-255; modest brightness for status use
 
 // ── Power Monitor ADC ────────────────────────────────────────────────
 // R1 = 10kΩ, R2 = 10kΩ → divider ratio 0.5 → V_gpio = V_rail × 0.5

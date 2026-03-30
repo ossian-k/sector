@@ -438,9 +438,9 @@ ADC polling gives a precise, software-defined trigger voltage (4.1V), unlike a d
 ### 4.1 Log File Format
 
 ```
-Hourly log: /logs/YYYY-MM-DD-HH.logenc
-Metrics:    /logs/YYYY-MM-DD.metrics
-Manifest:   /logs/upload_manifest.jsonl
+Hourly log: /<device-id>/log/YYYY-MM-DD-HH.logenc
+Metrics:    /<device-id>/metrics/YYYY-MM-DD.metrics
+Manifest:   /<device-id>/upload_manifest.jsonl
 ```
 
 Each `.logenc` file contains AES-128-GCM encrypted per-record payloads. After server-side decryption, the plaintext CSV record format is:
@@ -460,6 +460,8 @@ gps_valid, avg_x, avg_y, avg_z
 Records with `gps_valid=0` are excluded from route, distance, and speed calculations but retained for G-force and vibration analysis.
 
 The upload manifest stores one line per discovered file with its path, type, size, mtime, session and object metadata, and state transitions (`pending`, `put_ok`, `committed`).
+
+The current firmware configures storage paths from the provisioned `device_id`, so a device such as `car1` writes files under `/car1/log`, `/car1/metrics`, and `/car1/upload_manifest.jsonl`. During sync, the cloud object key preserves that normalized path shape without the leading slash, for example `car1/log/2026-03-31-14-b00000042.logenc`.
 
 ### 4.2 Metrics File Format
 
@@ -497,16 +499,51 @@ The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the
 
 > **Current implementation note:** This section has legacy row-batch material below. Where there is a conflict, the current firmware behaviour is:
 >
-> - Logs rotate hourly as `/logs/YYYY-MM-DD-HH.logenc`
-> - Boot sync scans closed `.logenc` and `.metrics` files plus `/logs/upload_manifest.jsonl`
-> - The device calls `POST /sync/session`, uploads raw file bytes to signed `PUT /upload/:objectKey` URLs, then calls `POST /sync/commit`
+> - Logs rotate hourly as `/<device-id>/log/YYYY-MM-DD-HH.logenc`
+> - Metrics are written as `/<device-id>/metrics/YYYY-MM-DD.metrics`
+> - The upload manifest lives at `/<device-id>/upload_manifest.jsonl`
+> - Boot sync scans the per-device directories first and also falls back to legacy `/logs` entries for backward compatibility
+> - The device calls `POST /sync/session`, uploads raw file bytes directly to R2 using presigned `PUT` URLs, then calls `POST /sync/commit`
 > - Cloudflare R2 is the first durable landing point
+> - R2 object keys preserve the normalized local path shape, minus the leading slash
 > - A Cloudflare Queue consumer performs server-side decrypt and parse work after upload
 > - `ENABLE_BACKGROUND_SYNC` is currently disabled because live HTTP upload blocks the 10Hz loop on ESP32-C3
 >
 > **Current limitation:** the active current-hour `.logenc` file should be treated as pending until it is closed by rollover or reboot. The supported sync path today is upload of closed files.
+>
+> **Measured behaviour (March 30, 2026):**
+>
+> - Direct-to-R2 uploads removed the Worker from the upload body path but did not materially increase single-device throughput on ESP32-C3
+> - Measured sustained upload throughput on ESP32-C3 remains roughly `160-190 KiB/s` for multi-megabyte `.logenc` files over `WiFiClientSecure`
+> - Batched `/sync/session` and `/sync/commit` requests reduce control-plane overhead, but total sync time is still dominated by the file `PUT` stage
+> - Large uploaded objects can still trigger `Worker exceeded CPU time limit` in the async queue consumer during decrypt/parse ingest
 
 ### 5.1 Boot Sync Flow
+
+**Current production flow (supersedes the legacy row-batch description below):**
+
+```
+Boot -> Attempt hotspot (10s timeout)
+     -> Walk /<device-id>/log and /<device-id>/metrics for closed files
+     -> Fall back to legacy /logs entries if present
+     -> Reconcile /<device-id>/upload_manifest.jsonl with current local files
+     -> POST /sync/session with one or more file descriptors
+     -> For each file the server says is missing:
+         PUT raw file bytes directly to presigned R2 URL
+     -> POST /sync/commit for uploaded files
+     -> Queue async ingest for committed objects
+     -> WiFi.disconnect()    <- connection released; radio stays active
+     -> Continue boot
+```
+
+**Current production notes:**
+
+- Files are uploaded whole, not as row batches
+- The ESP32 streams bytes from SD card to an HTTPS `PUT` request using `WiFiClientSecure`
+- The current firmware uses a static upload buffer and batched `/sync/session` and `/sync/commit` requests
+- The cloud object key now mirrors the normalized local file path instead of flattening everything to `device/type/fileName`
+- The dominant bottleneck measured so far is the ESP32-C3 TLS upload path, not Worker or D1 control-plane latency
+- `ENABLE_BACKGROUND_SYNC` remains disabled in production
 
 ```
 Boot → Attempt hotspot (10s timeout)
@@ -567,17 +604,17 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 
 ## 6. Cloud Architecture
 
-> **Current implementation note:** The hot path is now `ESP32 -> /sync/session -> signed PUT /upload/... -> R2 -> /sync/commit -> Queue consumer`.
+> **Current implementation note:** The hot path is now `ESP32 -> /sync/session -> direct presigned PUT to R2 -> /sync/commit -> Queue consumer`.
 >
 > Current cloud responsibilities:
 >
-> - Cloudflare Worker issues signed upload URLs and verifies commits
+> - Cloudflare Worker issues direct R2 presigned upload URLs and verifies commits
 > - Cloudflare R2 stores raw uploaded objects
 > - D1 stores `upload_objects` metadata and `device_keys`
 > - The queue consumer decrypts `.logenc` objects server-side and currently writes parsed telemetry into D1 `gps_logs` / `trip_metrics`
 > - The scheduled Worker still syncs D1 to MotherDuck every 5 minutes
 >
-> This means the hotspot-critical path is file upload, not row-by-row D1 ingestion.
+> This means the hotspot-critical path is file upload, not row-by-row D1 ingestion. As of March 30, 2026, queue-consumer CPU limits during decrypt/parse of large objects are a known backend constraint separate from upload throughput.
 
 ### 6.1 Stack
 
@@ -592,6 +629,19 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 | Route Replay  | Kepler.gl           | Free, browser-based     | £0   |
 
 ### 6.2 Data Flow
+
+**Current production data flow:**
+
+```
+ESP32-C3 -> Cloudflare Worker (/sync/session)
+ESP32-C3 -> Direct presigned PUT to Cloudflare R2
+ESP32-C3 -> Cloudflare Worker (/sync/commit)
+Cloudflare Queue consumer -> decrypt / parse from R2 -> D1
+D1 -> Scheduled Worker (every 5 min) -> MotherDuck
+MotherDuck -> Cloudflare Worker (/query) -> Custom web app (Cloudflare Pages)
+```
+
+**Legacy row-batch data flow (historical only):**
 
 ```
 ESP32-C3 → Cloudflare Worker (/sync, /metrics) → D1
@@ -804,7 +854,7 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | /logs missing on first boot          | `SD.mkdir('/logs')` called in `initStorage()`. Halt with 2-flash if mkdir fails.                            |
 | Duplicate records on sync retry      | D1 `INSERT OR IGNORE` on `UNIQUE(device_id, seq)`.                                                          |
 | Stale GPS parser state at 10Hz loop  | Firmware logs only on fresh GPS updates; repeated UTC timestamps no longer generate duplicate/stale rows.   |
-| Cloudflare Worker ingest pressure    | Raw files land in R2 first. Decrypt and parse happen asynchronously in the queue consumer.                  |
+| Cloudflare Worker ingest pressure    | Raw files land in R2 first. Decrypt and parse happen asynchronously in the queue consumer, but large objects can still exceed Worker CPU limits and may require chunked ingest. |
 | ESP32-C3 RAM during upload           | File bytes are streamed from SD to the signed PUT URL. No full request body is built in RAM.                |
 | Current-hour upload edge case        | Only closed hourly files should be treated as eligible for upload. Partial active-hour uploads are deferred.|
 | 0–60 accuracy ±0.05s at 10Hz         | Sufficient precision for competitive comparison between friends.                                            |
@@ -884,3 +934,4 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 3.1     | March 2026 | GPS configuration hardened with UBX ACK checks and explicit NMEA message-rate configuration at 115200 baud. Main loop now writes records only when a fresh GPS update is observed. Added per-device `seq` to every GPS log row, changing cloud dedupe from `UNIQUE(device_id, timestamp)` to `UNIQUE(device_id, seq)`. CSV log format updated from 16 to 17 fields. |
 | 3.2     | March 2026 | Firmware GPS path migrated from TinyGPSPlus/NMEA parsing to native u-blox UBX binary parsing. `UBX-NAV-PVT` now provides time, position, speed, heading, fix status, and satellites; `UBX-NAV-DOP` provides `hdop`. Receiver configuration is now performed at 9600 baud with the baud switch to 115200 last. README and specification updated to reflect the new GPS architecture. |
 | 3.3     | March 2026 | Sync architecture changed from row-batch `/sync` uploads to file-based `session -> signed PUT -> commit`. Logs now rotate hourly as encrypted `.logenc` files, raw uploads land in Cloudflare R2, upload state is tracked in D1 `upload_objects`, AES keys are stored in D1 `device_keys`, and a queue consumer performs server-side decrypt and parse before the existing D1 -> MotherDuck scheduled sync. MotherDuck connection config changed from a single connection string secret to `MOTHERDUCK_DATABASE` plus `MOTHERDUCK_TOKEN`. |
+| 3.4     | March 2026 | Upload path updated from Worker-proxied `PUT /upload/...` to direct presigned R2 uploads. Firmware now batches `/sync/session` and `/sync/commit` requests, emits run-level sync timing summaries, and uses a static upload buffer. Field measurements showed ESP32-C3 upload throughput remains roughly `160-190 KiB/s` despite these changes, indicating the dominant bottleneck is the device TLS upload path rather than Worker or D1 control-plane overhead. |

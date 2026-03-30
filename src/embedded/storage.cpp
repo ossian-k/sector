@@ -15,6 +15,7 @@ static uint32_t nonceCounter = 0;
 static SPIClass spiSD(FSPI);
 static int64_t lastLoggedEpochMs = -1;
 static uint32_t nextRecordSequence = 1;
+static String storageDeviceId;
 #ifdef UNIT_TEST
 static bool sdMounted = true;
 #else
@@ -88,6 +89,47 @@ static void formatEpochMsIso8601(int64_t epochMs, char *out, size_t outLen) {
 
 volatile bool sdBusy = false;
 
+static String sanitizePathSegment(const String &value) {
+    String out;
+    for (size_t i = 0; i < value.length(); i++) {
+        char c = value[i];
+        const bool ok =
+            (c >= 'A' && c <= 'Z') ||
+            (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.';
+        out += ok ? c : '_';
+    }
+    return out;
+}
+
+static String getStorageRootDir() {
+    const String safeDeviceId = sanitizePathSegment(storageDeviceId.length() > 0 ? storageDeviceId : "unassigned");
+    return String("/") + safeDeviceId;
+}
+
+static String getTypeDir(const char *type) {
+    return getStorageRootDir() + "/" + type;
+}
+
+static const int MAX_TRACKED_STORAGE_PATHS = 256;
+
+static bool containsPath(const String *paths, int count, const String &candidate) {
+    for (int i = 0; i < count; i++) {
+        if (paths[i] == candidate) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static String normalizeEntryPath(const String &dirPath, const String &name) {
+    if (name.length() > 0 && name.c_str()[0] == '/') {
+        return name;
+    }
+    return String(dirPath + "/" + name);
+}
+
 bool initSD() {
     sdMounted = false;
     spiSD.begin(SD_CLK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
@@ -120,30 +162,50 @@ bool isSDMounted() {
     return sdMounted;
 }
 
+void configureStoragePaths(const String &deviceId) {
+    storageDeviceId = deviceId;
+}
+
 bool initLogsDir() {
     if (!sdMounted) return false;
-    if (!SD.exists(LOG_DIR)) {
-        return SD.mkdir(LOG_DIR);
+    const String rootDir = getStorageRootDir();
+    const String logDir = getTypeDir("log");
+    const String metricsDir = getTypeDir("metrics");
+
+    if (!SD.exists(rootDir.c_str()) && !SD.mkdir(rootDir.c_str())) {
+        return false;
+    }
+    if (!SD.exists(logDir.c_str()) && !SD.mkdir(logDir.c_str())) {
+        return false;
+    }
+    if (!SD.exists(metricsDir.c_str()) && !SD.mkdir(metricsDir.c_str())) {
+        return false;
     }
     return true;
 }
 
 String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t bootSessionId) {
-    char buf[56];
+    const String logDir = getTypeDir("log");
+    char buf[96];
     if (bootSessionId == 0) {
         snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d%s",
-                 LOG_DIR, year, month, day, hour, LOG_EXTENSION);
+                 logDir.c_str(), year, month, day, hour, LOG_EXTENSION);
     } else {
         snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-b%08lu%s",
-                 LOG_DIR, year, month, day, hour, (unsigned long)bootSessionId, LOG_EXTENSION);
+                 logDir.c_str(), year, month, day, hour, (unsigned long)bootSessionId, LOG_EXTENSION);
     }
     return String(buf);
 }
 
 String getMetricsPath(int year, uint8_t month, uint8_t day) {
-    char buf[32];
-    snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d%s", LOG_DIR, year, month, day, METRICS_EXTENSION);
+    const String metricsDir = getTypeDir("metrics");
+    char buf[96];
+    snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d%s", metricsDir.c_str(), year, month, day, METRICS_EXTENSION);
     return String(buf);
+}
+
+String getUploadManifestPath() {
+    return getStorageRootDir() + "/upload_manifest.jsonl";
 }
 
 #ifndef UNIT_TEST
@@ -398,60 +460,80 @@ float getSDFreeSpaceGB() {
 int countUnsyncedFiles() {
     if (!sdMounted) return 0;
     int count = 0;
-    File dir = SD.open(LOG_DIR);
-    if (!dir) return 0;
+    const String dirs[] = { getTypeDir("log"), String(LOG_DIR) };
+    String seen[MAX_TRACKED_STORAGE_PATHS];
+    int seenCount = 0;
 
-    File entry;
-    while ((entry = dir.openNextFile())) {
-        String name = entry.name();
-        if (name.endsWith(LOG_EXTENSION)) {
-            count++;
+    for (const String &dirPath : dirs) {
+        File dir = SD.open(dirPath);
+        if (!dir) continue;
+
+        File entry;
+        while ((entry = dir.openNextFile())) {
+            String name = entry.name();
+            if (name.endsWith(LOG_EXTENSION)) {
+                const String path = normalizeEntryPath(dirPath, name);
+                if (!containsPath(seen, seenCount, path) && seenCount < MAX_TRACKED_STORAGE_PATHS) {
+                    seen[seenCount++] = path;
+                    count++;
+                }
+            }
+            entry.close();
         }
-        entry.close();
+        dir.close();
     }
-    dir.close();
     return count;
 }
 
 int countSyncedFiles() {
     if (!sdMounted) return 0;
     int count = 0;
-    File dir = SD.open(LOG_DIR);
-    if (!dir) return 0;
+    const String dirs[] = { getTypeDir("metrics"), String(LOG_DIR) };
+    String seen[MAX_TRACKED_STORAGE_PATHS];
+    int seenCount = 0;
 
-    File entry;
-    while ((entry = dir.openNextFile())) {
-        String name = entry.name();
-        if (name.endsWith(METRICS_EXTENSION)) {
-            count++;
+    for (const String &dirPath : dirs) {
+        File dir = SD.open(dirPath);
+        if (!dir) continue;
+
+        File entry;
+        while ((entry = dir.openNextFile())) {
+            String name = entry.name();
+            if (name.endsWith(METRICS_EXTENSION)) {
+                const String path = normalizeEntryPath(dirPath, name);
+                if (!containsPath(seen, seenCount, path) && seenCount < MAX_TRACKED_STORAGE_PATHS) {
+                    seen[seenCount++] = path;
+                    count++;
+                }
+            }
+            entry.close();
         }
-        entry.close();
+        dir.close();
     }
-    dir.close();
     return count;
 }
 
-static int getFilesPageWithExtension(const char *extension, String *paths, int maxFiles, int skipFiles) {
+static int getFilesPageWithExtension(const String &dirPath, const char *extension,
+                                     String *paths, int maxFiles, int skipFiles) {
     if (!sdMounted) return 0;
     if (maxFiles <= 0) return 0;
 
     int count = 0;
     int skipped = 0;
-    File dir = SD.open(LOG_DIR);
+    File dir = SD.open(dirPath);
     if (!dir) return 0;
 
     File entry;
     while ((entry = dir.openNextFile()) && count < maxFiles) {
         String name = entry.name();
         if (name.endsWith(extension)) {
+            const String fullPath = normalizeEntryPath(dirPath, name);
             if (skipped < skipFiles) {
                 skipped++;
                 entry.close();
                 continue;
             }
-            // entry.name() returns full path on newer ESP32 SD lib (/logs/file.log)
-            // and just the filename on older versions (file.log)
-            paths[count++] = (name.length() > 0 && name.c_str()[0] == '/') ? name : String(LOG_DIR) + "/" + name;
+            paths[count++] = fullPath;
         }
         entry.close();
     }
@@ -459,8 +541,42 @@ static int getFilesPageWithExtension(const char *extension, String *paths, int m
     return count;
 }
 
+static int getFilesPageAcrossDirs(const char *extension, String *paths, int maxFiles, int skipFiles,
+                                  const String *dirPaths, int dirCount) {
+    int count = 0;
+    int remainingSkip = skipFiles;
+    String seen[MAX_TRACKED_STORAGE_PATHS];
+    int seenCount = 0;
+
+    for (int i = 0; i < dirCount && count < maxFiles; i++) {
+        File dir = SD.open(dirPaths[i]);
+        if (dir) {
+            File entry;
+            while ((entry = dir.openNextFile())) {
+                const String name = entry.name();
+                if (name.endsWith(extension)) {
+                    const String fullPath = normalizeEntryPath(dirPaths[i], name);
+                    if (!containsPath(seen, seenCount, fullPath) && seenCount < MAX_TRACKED_STORAGE_PATHS) {
+                        seen[seenCount++] = fullPath;
+                        if (remainingSkip > 0) {
+                            remainingSkip--;
+                        } else if (count < maxFiles) {
+                            paths[count++] = fullPath;
+                        }
+                    }
+                }
+                entry.close();
+            }
+            dir.close();
+        }
+    }
+
+    return count;
+}
+
 int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles) {
-    return getFilesPageWithExtension(LOG_EXTENSION, paths, maxFiles, skipFiles);
+    const String dirs[] = { getTypeDir("log"), String(LOG_DIR) };
+    return getFilesPageAcrossDirs(LOG_EXTENSION, paths, maxFiles, skipFiles, dirs, 2);
 }
 
 int getUnsyncedFiles(String *paths, int maxFiles) {
@@ -468,7 +584,8 @@ int getUnsyncedFiles(String *paths, int maxFiles) {
 }
 
 int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles) {
-    return getFilesPageWithExtension(METRICS_EXTENSION, paths, maxFiles, skipFiles);
+    const String dirs[] = { getTypeDir("metrics"), String(LOG_DIR) };
+    return getFilesPageAcrossDirs(METRICS_EXTENSION, paths, maxFiles, skipFiles, dirs, 2);
 }
 
 int getUnsyncedMetricsFiles(String *paths, int maxFiles) {

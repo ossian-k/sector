@@ -78,17 +78,30 @@ void test_execute_shutdown_calls_deep_sleep() {
 }
 
 void test_led_on_sets_pin_low() {
+    setStatusLedLoggingMode();
     ledOn();
 
-    TEST_ASSERT_EQUAL(LED_PIN, _mock_digital_writes.pin);
+    TEST_ASSERT_EQUAL(STATUS_LED_PIN, _mock_digital_writes.pin);
     TEST_ASSERT_EQUAL(LOW,     _mock_digital_writes.value);
 }
 
 void test_led_off_sets_pin_high() {
     ledOff();
 
-    TEST_ASSERT_EQUAL(LED_PIN, _mock_digital_writes.pin);
+    TEST_ASSERT_EQUAL(STATUS_LED_PIN, _mock_digital_writes.pin);
     TEST_ASSERT_EQUAL(HIGH,    _mock_digital_writes.value);
+}
+
+void test_update_logging_led_toggles_on_every_successful_write() {
+    setStatusLedLoggingMode();
+
+    updateLoggingLed(true);
+    TEST_ASSERT_EQUAL(STATUS_LED_PIN, _mock_digital_writes.pin);
+    TEST_ASSERT_EQUAL(LOW, _mock_digital_writes.value);
+
+    updateLoggingLed(true);
+    TEST_ASSERT_EQUAL(STATUS_LED_PIN, _mock_digital_writes.pin);
+    TEST_ASSERT_EQUAL(HIGH, _mock_digital_writes.value);
 }
 
 void test_read_voltage_at_threshold_is_approx_loss_voltage() {
@@ -124,6 +137,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_execute_shutdown_calls_deep_sleep);
     RUN_TEST(test_led_on_sets_pin_low);
     RUN_TEST(test_led_off_sets_pin_high);
+    RUN_TEST(test_update_logging_led_toggles_on_every_successful_write);
     RUN_TEST(test_read_voltage_at_threshold_is_approx_loss_voltage);
     RUN_TEST(test_read_voltage_at_max_adc_returns_max_rail);
     RUN_TEST(test_read_voltage_at_zero_returns_zero);

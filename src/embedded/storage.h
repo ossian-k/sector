@@ -17,17 +17,23 @@ bool initSD();
 // True when the SD card filesystem was mounted successfully.
 bool isSDMounted();
 
-// Create /logs directory if missing
+// Configure the per-device on-card layout root.
+void configureStoragePaths(const String &deviceId);
+
+// Create the per-device directories if missing.
 // Returns false on failure
 bool initLogsDir();
 
 // Get the encrypted log path for a given UTC date/hour and boot session:
-// /logs/YYYY-MM-DD-HH-bNNNNNNNN.logenc
+// /<device-id>/log/YYYY-MM-DD-HH-bNNNNNNNN.logenc
 // If bootSessionId is zero, the legacy hourly filename is returned.
 String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t bootSessionId = 0);
 
-// Get the metrics file path for a given date: /logs/YYYY-MM-DD.metrics
+// Get the metrics file path for a given date: /<device-id>/metrics/YYYY-MM-DD.metrics
 String getMetricsPath(int year, uint8_t month, uint8_t day);
+
+// Get the upload manifest path for the configured device root.
+String getUploadManifestPath();
 
 // Open (or reopen) the log file for persistent appending.
 // Must be called before writeRecord(). Call again on day rollover.
@@ -48,10 +54,10 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
 // Get SD card free space in GB
 float getSDFreeSpaceGB();
 
-// Count closed .logenc files in /logs.
+// Count closed .logenc files in the configured log directory.
 int countUnsyncedFiles();
 
-// Count .metrics files in /logs.
+// Count .metrics files in the configured metrics directory.
 int countSyncedFiles();
 
 // Get list of closed .logenc file paths.

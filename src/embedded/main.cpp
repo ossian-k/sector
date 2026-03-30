@@ -86,7 +86,7 @@ static void syncDisplayCallback(const char *filename, int current, int total) {
 // ── Satellite update callback for fix wait ───────────────────────────
 static void satUpdateCallback(int satCount) {
     displayWaitingForFix(satCount);
-    // Slow flash LED while waiting
+    setStatusLedWaitingMode();
     ledOn();
     delay(50);
     ledOff();
@@ -207,6 +207,7 @@ void setup() {
     deviceMac = String(macBuf);
 
     Serial.printf("Device: %s (MAC: %s)\n", deviceId.c_str(), deviceMac.c_str());
+    configureStoragePaths(deviceId);
 
     // ── Step 1b: Initialise AES-128-GCM encryption ───────────────────
     if (aesKeyHex.length() == 0) {
@@ -286,6 +287,7 @@ void setup() {
 
     if (wifiConnected) {
         Serial.printf("WiFi connected: %s\n", connectedSSID.c_str());
+        setStatusLedSyncMode();
 
         // ── Step 8: Batch sync unsynced files ────────────────────────
         if (displayAvailable) {
@@ -306,12 +308,17 @@ void setup() {
         // Leave radio initialised for background sync — only release the connection
         WiFi.disconnect();
         Serial.println("WiFi disconnected (radio active for background sync)");
+        setStatusLedLoggingMode();
+        ledOff();
     } else {
         Serial.println("WiFi: no hotspot found, skipping sync");
+        setStatusLedWaitingMode();
         if (displayAvailable) {
             displayBootSync("no hotspot found", "", 0, 0);
             delay(1500);
         }
+        setStatusLedLoggingMode();
+        ledOff();
     }
     #endif
 
@@ -366,11 +373,14 @@ void setup() {
         if (displayAvailable) {
             displayWaitingForFix(0);
         }
+        setStatusLedWaitingMode();
         gpsFixAcquired = waitForFix(GPS_FIX_TIMEOUT_MS, satUpdateCallback, powerLossAbortCheck);
     }
 
     if (gpsFixAcquired) {
         Serial.println("GPS fix acquired");
+        setStatusLedLoggingMode();
+        ledOff();
 
         // ── Step 11: Sync RTC from GPS ───────────────────────────────
         GPSRecord initialRecord;
@@ -430,6 +440,8 @@ void setup() {
     }
 
     updateLoggingLed(false);
+    setStatusLedLoggingMode();
+    ledOff();
     Serial.println("=== Main loop starting ===");
 }
 
@@ -450,6 +462,9 @@ void loop() {
     #if ENABLE_BACKGROUND_SYNC
     syncTick();
     #endif
+    if (backgroundSyncActive) {
+        serviceStatusLed();
+    }
 
     // ── Read GPS ─────────────────────────────────────────────────────
     GPSRecord gpsRecord;

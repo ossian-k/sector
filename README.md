@@ -10,7 +10,7 @@ A vehicle data logger built on the ESP32-C3 Super Mini. It records GPS position 
 - AES-128-GCM encrypted hourly log files named `YYYY-MM-DD-HH.logenc`
 - Daily metrics files named `YYYY-MM-DD.metrics`
 - Boot-time bulk sync using `session -> signed PUT -> commit`
-- Upload manifest at `/logs/upload_manifest.jsonl`
+- Per-device SD layout: `/<device-id>/log`, `/<device-id>/metrics`, `/<device-id>/upload_manifest.jsonl`
 - OLED status display
 - Power-loss-safe shutdown path
 - First-boot provisioning via Serial, or pre-provisioning via NVS
@@ -38,7 +38,7 @@ A vehicle data logger built on the ESP32-C3 Super Mini. It records GPS position 
 | SD MOSI | 6 |
 | SD MISO | 5 |
 | Power monitor | 3 |
-| LED (active LOW) | 8 |
+| Status LED (onboard RGB) | 8 |
 
 ## Build & Flash
 
@@ -171,9 +171,17 @@ Signed upload URLs returned by `/sync/session` currently expire 15 minutes after
 
 ## Storage Format
 
-- Hourly encrypted log files: `/logs/YYYY-MM-DD-HH.logenc`
-- Daily metrics files: `/logs/YYYY-MM-DD.metrics`
-- Upload manifest: `/logs/upload_manifest.jsonl`
+- Hourly encrypted log files: `/<device-id>/log/YYYY-MM-DD-HH.logenc`
+- Daily metrics files: `/<device-id>/metrics/YYYY-MM-DD.metrics`
+- Upload manifest: `/<device-id>/upload_manifest.jsonl`
+
+Example for device `car1`:
+
+- `/car1/log/2026-03-31-14-b00000042.logenc`
+- `/car1/metrics/2026-03-31.metrics`
+- `/car1/upload_manifest.jsonl`
+
+The R2 object key now matches that normalized local path shape without the leading slash, for example `car1/log/2026-03-31-14-b00000042.logenc`.
 
 Each decrypted log record is a 17-field CSV row:
 
@@ -186,9 +194,9 @@ gps_valid,avg_x,avg_y,avg_z
 ## Boot Sequence
 
 1. Load device credentials from NVS.
-2. Initialise power monitor, SD card, `/logs`, IMU, and OLED.
+2. Initialise power monitor, SD card, per-device storage directories, IMU, and OLED.
 3. Connect to WiFi.
-4. Scan for closed `.logenc` and `.metrics` files.
+4. Scan for closed `.logenc` and `.metrics` files in the per-device directories, with legacy `/logs` fallback.
 5. Run `session -> PUT -> commit` upload flow.
 6. Disconnect WiFi.
 7. Initialise GPS and wait for fix.

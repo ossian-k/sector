@@ -61,9 +61,24 @@ async function upsertDevice(db, deviceId, mac) {
 }
 
 function buildObjectKey(deviceId, fileType, path) {
-  const fileName = path.split("/").pop();
-  const safeName = fileName.replace(/[^A-Za-z0-9._-]/g, "_");
-  return `${deviceId}/${fileType}/${safeName}`;
+  const normalizedPath = String(path || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .replace(/\/+/g, "/");
+
+  if (normalizedPath) {
+    const safeSegments = normalizedPath
+      .split("/")
+      .filter(Boolean)
+      .map((segment) => segment.replace(/[^A-Za-z0-9._-]/g, "_"));
+    if (safeSegments.length > 0) {
+      return safeSegments.join("/");
+    }
+  }
+
+  const safeDeviceId = String(deviceId || "unknown").replace(/[^A-Za-z0-9._-]/g, "_");
+  const safeFileType = String(fileType || "upload").replace(/[^A-Za-z0-9._-]/g, "_");
+  return `${safeDeviceId}/${safeFileType}/upload.bin`;
 }
 
 async function signUploadToken(env, sessionId, deviceId, objectKey) {
