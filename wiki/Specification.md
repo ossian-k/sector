@@ -503,7 +503,7 @@ The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the
 > - Metrics are written as `/<device-id>/metrics/YYYY-MM-DD.metrics`
 > - The upload manifest lives at `/<device-id>/upload_manifest.jsonl`
 > - Boot sync scans the per-device directories first and also falls back to legacy `/logs` entries for backward compatibility
-> - The device calls `POST /sync/challenge`, signs `POST /sync/session`, uploads raw file bytes directly to R2 using presigned `PUT` URLs, then repeats the challenge/sign flow for `POST /sync/commit`
+> - The device calls `POST /sync/challenge`, signs `POST /sync/session`, uploads raw file bytes directly to R2 using presigned `PUT` URLs, then calls `POST /sync/commit` with the `commit_token` returned by the session response
 > - Cloudflare R2 is the first durable landing point
 > - R2 object keys preserve the normalized local path shape, minus the leading slash
 > - A Cloudflare Queue consumer performs server-side decrypt and parse work after upload
@@ -531,8 +531,7 @@ Boot -> Attempt hotspot (10s timeout)
      -> Signed POST /sync/session with one or more file descriptors
      -> For each file the server says is missing:
          PUT raw file bytes directly to presigned R2 URL
-     -> POST /sync/challenge
-     -> Signed POST /sync/commit for uploaded files
+     -> POST /sync/commit with session_id + commit_token for uploaded files
      -> Queue async ingest for committed objects
      -> WiFi.disconnect()    <- connection released; radio stays active
      -> Continue boot
@@ -542,7 +541,7 @@ Boot -> Attempt hotspot (10s timeout)
 
 - Files are uploaded whole, not as row batches
 - The ESP32 streams bytes from SD card to an HTTPS `PUT` request using `WiFiClientSecure`
-- The current firmware uses a static upload buffer, batched `/sync/session` and `/sync/commit` requests, and one-time Worker-issued challenges for each signed control-plane request
+- The current firmware uses a static upload buffer, batched `/sync/session` and `/sync/commit` requests, and one-time Worker-issued challenges only for the session request
 - The cloud object key now mirrors the normalized local file path instead of flattening everything to `device/type/fileName`
 - The dominant bottleneck measured so far is the ESP32-C3 TLS upload path, not Worker or D1 control-plane latency
 - `ENABLE_BACKGROUND_SYNC` remains disabled in production
@@ -606,7 +605,7 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 
 ## 6. Cloud Architecture
 
-> **Current implementation note:** The hot path is now `ESP32 -> /sync/challenge -> signed /sync/session -> direct presigned PUT to R2 -> /sync/challenge -> signed /sync/commit -> Queue consumer`.
+> **Current implementation note:** The hot path is now `ESP32 -> /sync/challenge -> signed /sync/session -> direct presigned PUT to R2 -> /sync/commit (with commit_token) -> Queue consumer`.
 >
 > Current cloud responsibilities:
 >
@@ -638,7 +637,6 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 ESP32-C3 -> Cloudflare Worker (/sync/challenge)
 ESP32-C3 -> Cloudflare Worker (/sync/session)
 ESP32-C3 -> Direct presigned PUT to Cloudflare R2
-ESP32-C3 -> Cloudflare Worker (/sync/challenge)
 ESP32-C3 -> Cloudflare Worker (/sync/commit)
 Cloudflare Queue consumer -> decrypt / parse from R2 -> D1
 D1 -> Scheduled Worker (every 5 min) -> MotherDuck
@@ -955,4 +953,4 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 3.2     | March 2026 | Firmware GPS path migrated from TinyGPSPlus/NMEA parsing to native u-blox UBX binary parsing. `UBX-NAV-PVT` now provides time, position, speed, heading, fix status, and satellites; `UBX-NAV-DOP` provides `hdop`. Receiver configuration is now performed at 9600 baud with the baud switch to 115200 last. README and specification updated to reflect the new GPS architecture. |
 | 3.3     | March 2026 | Sync architecture changed from row-batch `/sync` uploads to file-based `session -> signed PUT -> commit`. Logs now rotate hourly as encrypted `.logenc` files, raw uploads land in Cloudflare R2, upload state is tracked in D1 `upload_objects`, AES keys are stored in D1 `device_keys`, and a queue consumer performs server-side decrypt and parse before the existing D1 -> MotherDuck scheduled sync. MotherDuck connection config changed from a single connection string secret to `MOTHERDUCK_DATABASE` plus `MOTHERDUCK_TOKEN`. |
 | 3.4     | March 2026 | Upload path updated from Worker-proxied `PUT /upload/...` to direct presigned R2 uploads. Firmware now batches `/sync/session` and `/sync/commit` requests, emits run-level sync timing summaries, and uses a static upload buffer. Field measurements showed ESP32-C3 upload throughput remains roughly `160-190 KiB/s` despite these changes, indicating the dominant bottleneck is the device TLS upload path rather than Worker or D1 control-plane overhead. |
-| 3.5     | March 2026 | Sync control-plane authentication changed from optional shared API key headers to per-device challenge-response HMAC auth derived from each device's provisioned AES key. New Worker endpoint `POST /sync/challenge` added. D1 `sync_auth_challenges` table tracks one-time challenges with expiry and single-use semantics. Firmware sync TLS hardening replaced `setInsecure()` with CA-validated HTTPS using an embedded root CA PEM. The direct presigned R2 `PUT` upload path is unchanged. |
+| 3.5     | March 2026 | Sync control-plane authentication changed from optional shared API key headers to per-device challenge-response HMAC auth derived from each device's provisioned AES key. New Worker endpoint `POST /sync/challenge` added. D1 `sync_auth_challenges` table tracks one-time challenges with expiry and single-use semantics. `/sync/session` now returns a short-lived `commit_token` so `/sync/commit` no longer needs a second challenge round trip. Firmware sync TLS hardening replaced `setInsecure()` with CA-validated HTTPS using an embedded root CA PEM. The direct presigned R2 `PUT` upload path is unchanged. |

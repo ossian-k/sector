@@ -115,7 +115,7 @@ Set the deployed Worker URLs in [`src/embedded/config.h`](src/embedded/config.h)
 The current hot path is:
 
 ```text
-ESP32 -> /sync/session -> direct presigned PUT to R2 -> /sync/commit -> Queue consumer
+ESP32 -> /sync/challenge -> signed /sync/session -> direct presigned PUT to R2 -> /sync/commit (with commit_token) -> Queue consumer
 ```
 
 The queue consumer decrypts uploaded `.logenc` objects server-side using the per-device AES key stored in D1 `device_keys`, parses them, and writes the operational copy into D1. A scheduled Worker then syncs D1 to MotherDuck every 5 minutes for query workloads.
@@ -162,11 +162,11 @@ Current bindings from [`src/worker/wrangler.toml`](src/worker/wrangler.toml):
 | POST | `/sync/challenge` | JSON `{device_id}` | none; returns one-time challenge |
 | POST | `/sync/session` | JSON manifest of closed `.logenc` and `.metrics` files | HMAC headers derived from the device AES key |
 | PUT | presigned R2 URL | Raw file bytes | query-string signature |
-| POST | `/sync/commit` | JSON list of uploaded files | HMAC headers derived from the device AES key |
+| POST | `/sync/commit` | JSON list of uploaded files plus `commit_token` from `/sync/session` | commit token tied to the authenticated session |
 | POST | `/metrics` | Single metrics CSV line | legacy endpoint; no longer used by firmware |
 | POST | `/query` | SQL string (`text/plain`) | `X-Query-Password` |
 
-Signed upload URLs returned by `/sync/session` currently expire 15 minutes after issuance. The Worker signs them for a specific R2 object key; `/sync/commit` still verifies the uploaded object exists and matches the expected size before queueing ingest. The Worker no longer exposes a proxied `/upload/...` compatibility endpoint.
+Signed upload URLs returned by `/sync/session` currently expire 15 minutes after issuance. The Worker also returns a short-lived `commit_token` bound to that authenticated session; `/sync/commit` uses that token and still verifies each uploaded object exists and matches the expected size before queueing ingest. The Worker no longer exposes a proxied `/upload/...` compatibility endpoint.
 
 ## Storage Format
 

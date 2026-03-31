@@ -365,6 +365,7 @@ export async function handleSyncSession(request, env) {
   await upsertDevice(env.DB, deviceId, mac);
 
   const sessionId = crypto.randomUUID();
+  const commitToken = crypto.randomUUID().replace(/-/g, "");
   const uploads = [];
   const uploadExpiresAt = isoNowPlus(UPLOAD_URL_TTL_MS);
 
@@ -397,7 +398,7 @@ export async function handleSyncSession(request, env) {
          (device_id, mac, path, file_type, size_bytes, mtime_epoch, session_id,
           object_key, upload_token, upload_expires_at, upload_state, ingest_status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending')`
-    ).bind(deviceId, mac, path, fileType, sizeBytes, mtimeEpoch, sessionId, objectKey, "", uploadExpiresAt).run();
+    ).bind(deviceId, mac, path, fileType, sizeBytes, mtimeEpoch, sessionId, objectKey, commitToken, uploadExpiresAt).run();
 
     uploads.push({
       path,
@@ -406,17 +407,28 @@ export async function handleSyncSession(request, env) {
     });
   }
 
-  return json({ session_id: sessionId, upload_expires_at: uploadExpiresAt, uploads });
+  return json({ session_id: sessionId, commit_token: commitToken, upload_expires_at: uploadExpiresAt, uploads });
 }
 
 export async function handleSyncCommit(request, env) {
   const body = await request.json();
   const deviceId = body?.device_id;
   const sessionId = body?.session_id;
+  const commitToken = body?.commit_token;
   const files = Array.isArray(body?.files) ? body.files : [];
 
-  if (!deviceId || !sessionId || files.length === 0) {
-    return json({ error: "device_id, session_id and files are required" }, 400);
+  if (!deviceId || !sessionId || !commitToken || files.length === 0) {
+    return json({ error: "device_id, session_id, commit_token and files are required" }, 400);
+  }
+
+  const tokenRow = await env.DB.prepare(
+    `SELECT upload_token
+       FROM upload_objects
+      WHERE device_id = ? AND session_id = ?
+      LIMIT 1`
+  ).bind(deviceId, sessionId).first();
+  if (!tokenRow?.upload_token || tokenRow.upload_token !== commitToken) {
+    return json({ error: "Invalid commit token" }, 401);
   }
 
   let committed = 0;

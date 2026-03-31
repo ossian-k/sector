@@ -50,10 +50,6 @@ export default {
       if (request.method !== "POST") {
         return new Response("Method Not Allowed", { status: 405 });
       }
-      const auth = await verifySignedSyncRequest(request, env);
-      if (!auth.ok) {
-        return new Response("Unauthorized", { status: 401 });
-      }
       return handleSyncCommit(request, env);
     }
 

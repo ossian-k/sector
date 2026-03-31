@@ -270,6 +270,7 @@ struct UploadEntry {
     uint32_t sizeBytes = 0;
     int retryCount = 0;
     String sessionId;
+    String commitToken;
     String objectKey;
     String putUrl;
     String lastError;
@@ -278,6 +279,7 @@ struct UploadEntry {
 struct UploadAssignment {
     bool hasUpload = false;
     String sessionId;
+    String commitToken;
     String objectKey;
     String putUrl;
 };
@@ -391,6 +393,7 @@ static bool appendManifestEntry(const UploadEntry &entry) {
                   "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() +
                   ",\"retry_count\":" + String((unsigned long)entry.retryCount).c_str() +
                   ",\"session_id\":\"" + escapeJson(entry.sessionId) +
+                  "\",\"commit_token\":\"" + escapeJson(entry.commitToken) +
                   "\",\"object_key\":\"" + escapeJson(entry.objectKey) +
                   "\",\"last_error\":\"" + escapeJson(entry.lastError) + "\"}\n";
     file.printf("%s", line.c_str());
@@ -435,6 +438,7 @@ static int loadManifestEntries(UploadEntry *entries, int maxEntries) {
         extractJsonUInt(line, "retry_count", retries);
         parsed.retryCount = (int)retries;
         extractJsonString(line, "session_id", parsed.sessionId);
+        extractJsonString(line, "commit_token", parsed.commitToken);
         extractJsonString(line, "object_key", parsed.objectKey);
         extractJsonString(line, "last_error", parsed.lastError);
 
@@ -584,6 +588,7 @@ static bool requestUploadAssignment(const String &deviceId, const String &mac,
     }
 
     extractJsonString(response, "session_id", assignmentOut.sessionId);
+    extractJsonString(response, "commit_token", assignmentOut.commitToken);
     assignmentOut.hasUpload = extractJsonString(response, "put_url", assignmentOut.putUrl);
     extractJsonString(response, "object_key", assignmentOut.objectKey);
 
@@ -695,6 +700,9 @@ static bool parseBatchAssignmentForPath(const String &response, const String &pa
     if (!extractJsonString(response, "session_id", assignmentOut.sessionId)) {
         return false;
     }
+    if (!extractJsonString(response, "commit_token", assignmentOut.commitToken)) {
+        return false;
+    }
 
     String pathPattern = String("\"path\":\"") + escapeJson(path) + "\"";
     int pathPos = response.indexOf(pathPattern.c_str());
@@ -758,9 +766,10 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
         }
 
         entry.sessionId = assignment.sessionId;
+        entry.commitToken = assignment.commitToken;
+        entry.lastError = "";
         entry.objectKey = assignment.objectKey;
         entry.putUrl = assignment.putUrl;
-        entry.lastError = "";
 
         if (!assignment.hasUpload) {
             Serial.printf("Sync %s already committed upstream for %s (session %s)\n",
@@ -781,8 +790,10 @@ static bool commitUploadBatch(const String &deviceId, const String &type, Upload
     if (entryCount <= 0) return true;
 
     const String sessionId = entries[0]->sessionId;
+    const String commitToken = entries[0]->commitToken;
     String body = String("{\"device_id\":\"") + escapeJson(deviceId) +
                   "\",\"session_id\":\"" + escapeJson(sessionId) +
+                  "\",\"commit_token\":\"" + escapeJson(commitToken) +
                   "\",\"files\":[";
     for (int i = 0; i < entryCount; i++) {
         UploadEntry &entry = *entries[i];
@@ -795,7 +806,7 @@ static bool commitUploadBatch(const String &deviceId, const String &type, Upload
     }
     body += "]}";
 
-    int code = postJson(SYNC_COMMIT_ENDPOINT, "/sync/commit", deviceId, body, nullptr);
+    int code = postJson(SYNC_COMMIT_ENDPOINT, "/sync/commit", deviceId, body, nullptr, false);
     if (code != 200) {
         for (int i = 0; i < entryCount; i++) {
             Serial.printf("Sync %s commit failed for %s: HTTP %d\n",

@@ -164,8 +164,7 @@ void test_sync_log_files_runs_session_put_commit_and_records_manifest() {
     writeMockFile(logPath, "encrypted-bytes");
 
     _mock_http_queue_response(200, "{\"challenge\":\"c1\"}");
-    _mock_http_queue_response(200, "{\"session_id\":\"s1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-14.logenc\",\"object_key\":\"device-1/log/2026-03-18-14.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-14.logenc\"}]}");
-    _mock_http_queue_response(200, "{\"challenge\":\"c2\"}");
+    _mock_http_queue_response(200, "{\"session_id\":\"s1\",\"commit_token\":\"tok1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-14.logenc\",\"object_key\":\"device-1/log/2026-03-18-14.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-14.logenc\"}]}");
     _mock_http_queue_response(200, "{\"committed\":1}");
 
     int synced = syncLogFiles("device-1", "AA11", nullptr);
@@ -174,7 +173,7 @@ void test_sync_log_files_runs_session_put_commit_and_records_manifest() {
     const int commitRequestIndex = findRequestIndex(SYNC_COMMIT_ENDPOINT);
 
     TEST_ASSERT_EQUAL(1, synced);
-    TEST_ASSERT_EQUAL(4, _mock_http_request_count);
+    TEST_ASSERT_EQUAL(3, _mock_http_request_count);
     TEST_ASSERT_TRUE(_mock_client_written.indexOf("PUT /device-1/log/2026-03-18-14.logenc HTTP/1.1") >= 0);
     TEST_ASSERT_TRUE(_mock_client_written.indexOf("encrypted-bytes") >= 0);
     TEST_ASSERT_TRUE(sessionRequestIndex >= 0);
@@ -184,9 +183,8 @@ void test_sync_log_files_runs_session_put_commit_and_records_manifest() {
     TEST_ASSERT_EQUAL_STRING("c1", _mock_http_get_request_header(sessionRequestIndex, "X-Challenge").c_str());
     TEST_ASSERT_TRUE(_mock_http_get_request_header(sessionRequestIndex, "X-Body-SHA256").length() > 0);
     TEST_ASSERT_TRUE(_mock_http_get_request_header(sessionRequestIndex, "X-Signature").length() > 0);
-    TEST_ASSERT_EQUAL_STRING("c2", _mock_http_get_request_header(commitRequestIndex, "X-Challenge").c_str());
-    TEST_ASSERT_NOT_EQUAL(_mock_http_get_request_header(sessionRequestIndex, "X-Signature"),
-                          _mock_http_get_request_header(commitRequestIndex, "X-Signature"));
+    TEST_ASSERT_EQUAL_STRING("", _mock_http_get_request_header(commitRequestIndex, "X-Challenge").c_str());
+    TEST_ASSERT_TRUE(_mock_http_request_bodies[commitRequestIndex].indexOf("\"commit_token\":\"tok1\"") >= 0);
     TEST_ASSERT_TRUE(_mock_client_set_ca_cert_called);
     TEST_ASSERT_FALSE(_mock_client_set_insecure_called);
 
@@ -203,7 +201,7 @@ void test_sync_log_files_marks_already_committed_when_session_returns_no_put() {
     writeMockFile(logPath, "ignored");
 
     _mock_http_queue_response(200, "{\"challenge\":\"c3\"}");
-    _mock_http_queue_response(200, "{\"session_id\":\"s2\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\"}]}");
+    _mock_http_queue_response(200, "{\"session_id\":\"s2\",\"commit_token\":\"tok2\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\"}]}");
 
     int synced = syncLogFiles("device-1", "AA11", nullptr);
 
@@ -222,7 +220,7 @@ void test_sync_log_files_records_put_failure() {
     writeMockFile(logPath, "encrypted-bytes");
 
     _mock_http_queue_response(200, "{\"challenge\":\"c4\"}");
-    _mock_http_queue_response(200, "{\"session_id\":\"s3\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-16.logenc\",\"object_key\":\"device-1/log/2026-03-18-16.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-16.logenc\"}]}");
+    _mock_http_queue_response(200, "{\"session_id\":\"s3\",\"commit_token\":\"tok3\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-16.logenc\",\"object_key\":\"device-1/log/2026-03-18-16.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-16.logenc\"}]}");
     _mock_client_response = "HTTP/1.1 500 FAIL\r\n\r\n";
 
     int synced = syncLogFiles("device-1", "AA11", nullptr);
@@ -240,8 +238,7 @@ void test_sync_metrics_files_uses_same_control_plane() {
     writeMockFile(metricsPath, "1,2,3");
 
     _mock_http_queue_response(200, "{\"challenge\":\"m0\"}");
-    _mock_http_queue_response(200, "{\"session_id\":\"m1\",\"uploads\":[{\"path\":\"/device-1/metrics/2026-03-18.metrics\",\"object_key\":\"device-1/metrics/2026-03-18.metrics\",\"put_url\":\"https://uploads.example.com/device-1/metrics/2026-03-18.metrics\"}]}");
-    _mock_http_queue_response(200, "{\"challenge\":\"m2\"}");
+    _mock_http_queue_response(200, "{\"session_id\":\"m1\",\"commit_token\":\"mtok\",\"uploads\":[{\"path\":\"/device-1/metrics/2026-03-18.metrics\",\"object_key\":\"device-1/metrics/2026-03-18.metrics\",\"put_url\":\"https://uploads.example.com/device-1/metrics/2026-03-18.metrics\"}]}");
     _mock_http_queue_response(200, "{\"committed\":1}");
 
     int synced = syncMetricsFiles("device-1", "AA11");
@@ -326,8 +323,7 @@ void test_background_sync_excludes_active_log_and_commits_closed_file() {
     initBackgroundSync("device-1", "AA11", networks, 1);
 
     _mock_http_queue_response(200, "{\"challenge\":\"bgc1\"}");
-    _mock_http_queue_response(200, "{\"session_id\":\"bg1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
-    _mock_http_queue_response(200, "{\"challenge\":\"bgc2\"}");
+    _mock_http_queue_response(200, "{\"session_id\":\"bg1\",\"commit_token\":\"bgtok1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
     _mock_http_queue_response(200, "{\"committed\":1}");
 
     _mock_millis_val = 1;
@@ -367,7 +363,7 @@ void test_background_sync_aborts_when_motion_resumes() {
     initBackgroundSync("device-1", "AA11", networks, 1);
 
     _mock_http_queue_response(200, "{\"challenge\":\"bgc3\"}");
-    _mock_http_queue_response(200, "{\"session_id\":\"bg2\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
+    _mock_http_queue_response(200, "{\"session_id\":\"bg2\",\"commit_token\":\"bgtok2\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
 
     _mock_millis_val = 1;
     updateBackgroundSyncInputs(0.0f, true, "", 5);
