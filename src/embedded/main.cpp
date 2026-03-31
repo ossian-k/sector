@@ -86,10 +86,6 @@ static void syncDisplayCallback(const char *filename, int current, int total) {
 // ── Satellite update callback for fix wait ───────────────────────────
 static void satUpdateCallback(int satCount) {
     displayWaitingForFix(satCount);
-    setStatusLedWaitingMode();
-    ledOn();
-    delay(50);
-    ledOff();
 }
 
 // ── Power loss abort check — used during blocking waitForFix() ───────

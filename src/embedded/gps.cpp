@@ -1,5 +1,6 @@
 #include "gps.h"
 #include "config.h"
+#include "power.h"
 
 static HardwareSerial GPSSerial(GPS_UART_NUM);
 
@@ -881,6 +882,7 @@ bool waitForFix(unsigned long timeoutMs, void (*onSatUpdate)(int satCount),
     };
 
     while (millis() - start < timeoutMs) {
+        serviceStatusLed();
         if (shouldAbort && shouldAbort()) {
             return false;
         }

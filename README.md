@@ -134,7 +134,6 @@ wrangler d1 migrations apply sector-prod-db
 
 # Set Worker secrets
 wrangler secret put API_KEY
-wrangler secret put UPLOAD_SIGNING_SECRET
 wrangler secret put R2_ACCOUNT_ID
 wrangler secret put R2_ACCESS_KEY_ID
 wrangler secret put R2_SECRET_ACCESS_KEY
@@ -167,7 +166,7 @@ Current bindings from [`src/worker/wrangler.toml`](src/worker/wrangler.toml):
 | POST | `/metrics` | Single metrics CSV line | `X-API-Key` when `API_KEY` is set |
 | POST | `/query` | SQL string (`text/plain`) | `X-Query-Password` |
 
-Signed upload URLs returned by `/sync/session` currently expire 15 minutes after issuance. The Worker signs them for a specific R2 object key; `/sync/commit` still verifies the uploaded object exists and matches the expected size before queueing ingest.
+Signed upload URLs returned by `/sync/session` currently expire 15 minutes after issuance. The Worker signs them for a specific R2 object key; `/sync/commit` still verifies the uploaded object exists and matches the expected size before queueing ingest. The Worker no longer exposes a proxied `/upload/...` compatibility endpoint.
 
 ## Storage Format
 

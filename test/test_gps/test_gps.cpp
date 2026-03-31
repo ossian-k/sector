@@ -6,6 +6,8 @@
 
 unsigned long _mock_millis_val = 0;
 
+void serviceStatusLed() {}
+
 #include "config.h"
 #include "gps.cpp"
 

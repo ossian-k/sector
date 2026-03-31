@@ -4,6 +4,7 @@
 #include "display.h"
 #include "storage.h"
 #include <esp_sleep.h>
+#include <math.h>
 
 #if defined(ARDUINO_ARCH_ESP32) && !defined(PIO_UNIT_TESTING) && !defined(UNIT_TEST)
 #include <Adafruit_NeoPixel.h>
@@ -34,9 +35,10 @@ enum class LedMode : uint8_t {
 
 LedMode g_ledMode = LedMode::Logging;
 bool g_loggingLedLit = false;
-unsigned long g_lastBreatheUpdateMs = 0;
-uint8_t g_breatheLevel = 24;
-int8_t g_breatheDelta = 6;
+uint8_t g_successfulWriteCount = 0;
+unsigned long g_syncPulseStartedMs = 0;
+bool g_syncPulseLit = false;
+bool g_waitingBlinkLit = false;
 
 LedColor colorForMode(LedMode mode) {
     switch (mode) {
@@ -93,7 +95,7 @@ float readVoltage() {
 }
 
 void ledOn() {
-    if (g_ledMode == LedMode::Sync) {
+    if (g_ledMode == LedMode::Sync || g_ledMode == LedMode::WaitingForGps) {
         serviceStatusLed();
         return;
     }
@@ -109,11 +111,15 @@ void updateLoggingLed(bool logWriteSucceeded) {
         return;
     }
 
-    g_loggingLedLit = !g_loggingLedLit;
-    if (g_loggingLedLit) {
-        ledOn();
-    } else {
-        ledOff();
+    g_successfulWriteCount++;
+    if (g_successfulWriteCount >= 2) {
+        g_loggingLedLit = !g_loggingLedLit;
+        if (g_loggingLedLit) {
+            ledOn();
+        } else {
+            ledOff();
+        }
+        g_successfulWriteCount = 0;
     }
 }
 
@@ -163,41 +169,52 @@ void executeShutdown() {
 
 void setStatusLedLoggingMode() {
     setLedMode(LedMode::Logging);
+    g_successfulWriteCount = 0;
 }
 
 void setStatusLedWaitingMode() {
     setLedMode(LedMode::WaitingForGps);
+    g_waitingBlinkLit = false;
 }
 
 void setStatusLedSyncMode() {
     setLedMode(LedMode::Sync);
-    g_lastBreatheUpdateMs = 0;
-    g_breatheLevel = 24;
-    g_breatheDelta = 6;
-    serviceStatusLed();
+    g_syncPulseStartedMs = 0;
+    g_syncPulseLit = false;
+    ledOff();
 }
 
 void serviceStatusLed() {
+    if (g_ledMode == LedMode::WaitingForGps) {
+        const unsigned long phaseMs = millis() % 1000UL;
+        const bool shouldBeLit = phaseMs < 250UL;
+        if (shouldBeLit != g_waitingBlinkLit) {
+            g_waitingBlinkLit = shouldBeLit;
+            if (shouldBeLit) {
+                applyLedColor(LED_COLOR_AMBER);
+            } else {
+                ledOff();
+            }
+        }
+        return;
+    }
+
     if (g_ledMode != LedMode::Sync) {
         return;
     }
 
     const unsigned long now = millis();
-    if (g_lastBreatheUpdateMs != 0 && (now - g_lastBreatheUpdateMs) < 25) {
-        return;
-    }
-    g_lastBreatheUpdateMs = now;
+    constexpr unsigned long kSyncPulseOnMs = 40;
+    constexpr unsigned long kSyncPulsePeriodMs = 220;
 
-    const int nextLevel = static_cast<int>(g_breatheLevel) + g_breatheDelta;
-    if (nextLevel >= 180) {
-        g_breatheLevel = 180;
-        g_breatheDelta = -6;
-    } else if (nextLevel <= 12) {
-        g_breatheLevel = 12;
-        g_breatheDelta = 6;
-    } else {
-        g_breatheLevel = static_cast<uint8_t>(nextLevel);
+    if (g_syncPulseLit && (now - g_syncPulseStartedMs) >= kSyncPulseOnMs) {
+        g_syncPulseLit = false;
+        ledOff();
     }
 
-    applyLedColor(scaleColor(LED_COLOR_BLUE, g_breatheLevel));
+    if ((g_syncPulseStartedMs == 0) || ((now - g_syncPulseStartedMs) >= kSyncPulsePeriodMs)) {
+        g_syncPulseStartedMs = now;
+        g_syncPulseLit = true;
+        applyLedColor(LED_COLOR_BLUE);
+    }
 }

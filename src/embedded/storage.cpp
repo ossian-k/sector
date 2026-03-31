@@ -130,6 +130,10 @@ static String normalizeEntryPath(const String &dirPath, const String &name) {
     return String(dirPath + "/" + name);
 }
 
+static bool pathExists(const String &path) {
+    return SD.exists(path.c_str());
+}
+
 bool initSD() {
     sdMounted = false;
     spiSD.begin(SD_CLK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
@@ -460,57 +464,55 @@ float getSDFreeSpaceGB() {
 int countUnsyncedFiles() {
     if (!sdMounted) return 0;
     int count = 0;
-    const String dirs[] = { getTypeDir("log"), String(LOG_DIR) };
-    String seen[MAX_TRACKED_STORAGE_PATHS];
-    int seenCount = 0;
+    const String primaryDir = getTypeDir("log");
+    const String fallbackDir = String(LOG_DIR);
 
-    for (const String &dirPath : dirs) {
+    auto countMatchesInDir = [&](const String &dirPath) -> int {
+        int dirCount = 0;
         File dir = SD.open(dirPath);
-        if (!dir) continue;
+        if (!dir) return 0;
 
         File entry;
         while ((entry = dir.openNextFile())) {
-            String name = entry.name();
-            if (name.endsWith(LOG_EXTENSION)) {
-                const String path = normalizeEntryPath(dirPath, name);
-                if (!containsPath(seen, seenCount, path) && seenCount < MAX_TRACKED_STORAGE_PATHS) {
-                    seen[seenCount++] = path;
-                    count++;
-                }
+            if (String(entry.name()).endsWith(LOG_EXTENSION)) {
+                dirCount++;
             }
             entry.close();
         }
         dir.close();
-    }
-    return count;
+        return dirCount;
+    };
+
+    count = countMatchesInDir(primaryDir);
+    if (count > 0) return count;
+    return countMatchesInDir(fallbackDir);
 }
 
 int countSyncedFiles() {
     if (!sdMounted) return 0;
-    int count = 0;
-    const String dirs[] = { getTypeDir("metrics"), String(LOG_DIR) };
-    String seen[MAX_TRACKED_STORAGE_PATHS];
-    int seenCount = 0;
+    const String primaryDir = getTypeDir("metrics");
+    const String fallbackDir = String(LOG_DIR);
 
-    for (const String &dirPath : dirs) {
+    auto countMatchesInDir = [&](const String &dirPath) -> int {
+        if (!pathExists(dirPath)) return 0;
+        int dirCount = 0;
         File dir = SD.open(dirPath);
-        if (!dir) continue;
+        if (!dir) return 0;
 
         File entry;
         while ((entry = dir.openNextFile())) {
-            String name = entry.name();
-            if (name.endsWith(METRICS_EXTENSION)) {
-                const String path = normalizeEntryPath(dirPath, name);
-                if (!containsPath(seen, seenCount, path) && seenCount < MAX_TRACKED_STORAGE_PATHS) {
-                    seen[seenCount++] = path;
-                    count++;
-                }
+            if (String(entry.name()).endsWith(METRICS_EXTENSION)) {
+                dirCount++;
             }
             entry.close();
         }
         dir.close();
-    }
-    return count;
+        return dirCount;
+    };
+
+    int count = countMatchesInDir(primaryDir);
+    if (count > 0) return count;
+    return countMatchesInDir(fallbackDir);
 }
 
 static int getFilesPageWithExtension(const String &dirPath, const char *extension,
@@ -543,35 +545,15 @@ static int getFilesPageWithExtension(const String &dirPath, const char *extensio
 
 static int getFilesPageAcrossDirs(const char *extension, String *paths, int maxFiles, int skipFiles,
                                   const String *dirPaths, int dirCount) {
-    int count = 0;
-    int remainingSkip = skipFiles;
-    String seen[MAX_TRACKED_STORAGE_PATHS];
-    int seenCount = 0;
+    if (dirCount <= 0) return 0;
 
-    for (int i = 0; i < dirCount && count < maxFiles; i++) {
-        File dir = SD.open(dirPaths[i]);
-        if (dir) {
-            File entry;
-            while ((entry = dir.openNextFile())) {
-                const String name = entry.name();
-                if (name.endsWith(extension)) {
-                    const String fullPath = normalizeEntryPath(dirPaths[i], name);
-                    if (!containsPath(seen, seenCount, fullPath) && seenCount < MAX_TRACKED_STORAGE_PATHS) {
-                        seen[seenCount++] = fullPath;
-                        if (remainingSkip > 0) {
-                            remainingSkip--;
-                        } else if (count < maxFiles) {
-                            paths[count++] = fullPath;
-                        }
-                    }
-                }
-                entry.close();
-            }
-            dir.close();
-        }
+    int primaryCount = getFilesPageWithExtension(dirPaths[0], extension, paths, maxFiles, skipFiles);
+    if (primaryCount > 0) {
+        return primaryCount;
     }
 
-    return count;
+    if (dirCount == 1) return 0;
+    return getFilesPageWithExtension(dirPaths[1], extension, paths, maxFiles, skipFiles);
 }
 
 int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles) {

@@ -81,17 +81,6 @@ function buildObjectKey(deviceId, fileType, path) {
   return `${safeDeviceId}/${safeFileType}/upload.bin`;
 }
 
-async function signUploadToken(env, sessionId, deviceId, objectKey) {
-  const secret = env.UPLOAD_SIGNING_SECRET || env.API_KEY || "dev-upload-secret";
-  const digest = await crypto.subtle.digest(
-    "SHA-256",
-    encoder.encode(`${secret}|${sessionId}|${deviceId}|${objectKey}`)
-  );
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
-
 function encodeObjectKey(objectKey) {
   return objectKey
     .split("/")
@@ -401,7 +390,6 @@ export async function handleSyncSession(request, env) {
     }
 
     const objectKey = buildObjectKey(deviceId, fileType, path);
-    const token = await signUploadToken(env, sessionId, deviceId, objectKey);
     const putUrl = await createPresignedUploadUrl(env, objectKey);
 
     await env.DB.prepare(
@@ -409,7 +397,7 @@ export async function handleSyncSession(request, env) {
          (device_id, mac, path, file_type, size_bytes, mtime_epoch, session_id,
           object_key, upload_token, upload_expires_at, upload_state, ingest_status)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 'pending')`
-    ).bind(deviceId, mac, path, fileType, sizeBytes, mtimeEpoch, sessionId, objectKey, token, uploadExpiresAt).run();
+    ).bind(deviceId, mac, path, fileType, sizeBytes, mtimeEpoch, sessionId, objectKey, "", uploadExpiresAt).run();
 
     uploads.push({
       path,
@@ -419,40 +407,6 @@ export async function handleSyncSession(request, env) {
   }
 
   return json({ session_id: sessionId, upload_expires_at: uploadExpiresAt, uploads });
-}
-
-export async function handleUploadPut(request, env, url) {
-  const objectKey = decodeURIComponent(url.pathname.replace(/^\/upload\//, ""));
-  const deviceId = url.searchParams.get("device_id");
-  const sessionId = url.searchParams.get("session_id");
-  const token = url.searchParams.get("token");
-
-  if (!objectKey || !deviceId || !sessionId || !token) {
-    return new Response("Missing upload parameters", { status: 400 });
-  }
-
-  const row = await env.DB.prepare(
-    `SELECT upload_token, upload_expires_at
-       FROM upload_objects
-      WHERE device_id = ? AND session_id = ? AND object_key = ?`
-  ).bind(deviceId, sessionId, objectKey).first();
-
-  if (!row || row.upload_token !== token) {
-    return new Response("Unauthorized", { status: 401 });
-  }
-
-  if (row.upload_expires_at && Date.parse(row.upload_expires_at) < Date.now()) {
-    return new Response("Upload URL expired", { status: 403 });
-  }
-
-  await env.RAW_UPLOADS.put(objectKey, request.body);
-  await env.DB.prepare(
-    `UPDATE upload_objects
-        SET upload_state = 'put_ok', uploaded_at = ?
-      WHERE device_id = ? AND session_id = ? AND object_key = ?`
-  ).bind(new Date().toISOString(), deviceId, sessionId, objectKey).run();
-
-  return new Response(null, { status: 200 });
 }
 
 export async function handleSyncCommit(request, env) {

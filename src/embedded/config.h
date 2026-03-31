@@ -89,7 +89,6 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 
 // ── Sync Configuration ──────────────────────────────────────────────
 #define WIFI_MAX_NETWORKS      4     // Maximum stored WiFi credential pairs
-#define WIFI_SCAN_TIMEOUT_MS   5000  // Scan timeout before falling back to sequential tries
 #define WIFI_CONNECT_TIMEOUT_MS 10000 // 10s WiFi connection timeout
 #define SYNC_HTTP_TIMEOUT_MS   30000
 #define SYNC_MAX_RETRIES       3
