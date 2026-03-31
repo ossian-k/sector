@@ -565,6 +565,25 @@ int getUnsyncedFiles(String *paths, int maxFiles) {
     return getUnsyncedFilesPage(paths, maxFiles, 0);
 }
 
+bool getNextUnsyncedClosedLogFile(String *pathOut, const String &activeLogPath) {
+    if (pathOut == nullptr) return false;
+    *pathOut = "";
+
+    String paths[16];
+    for (int skip = 0;; skip += 16) {
+        int count = getUnsyncedFilesPage(paths, 16, skip);
+        if (count <= 0) {
+            return false;
+        }
+        for (int i = 0; i < count; i++) {
+            if (paths[i].length() == 0) continue;
+            if (activeLogPath.length() > 0 && paths[i] == activeLogPath) continue;
+            *pathOut = paths[i];
+            return true;
+        }
+    }
+}
+
 int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles) {
     const String dirs[] = { getTypeDir("metrics"), String(LOG_DIR) };
     return getFilesPageAcrossDirs(METRICS_EXTENSION, paths, maxFiles, skipFiles, dirs, 2);
@@ -572,4 +591,12 @@ int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles) {
 
 int getUnsyncedMetricsFiles(String *paths, int maxFiles) {
     return getUnsyncedMetricsFilesPage(paths, maxFiles, 0);
+}
+
+String getCurrentOpenLogPath() {
+#ifdef UNIT_TEST
+    return String();
+#else
+    return openLogPath;
+#endif
 }

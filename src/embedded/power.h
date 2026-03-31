@@ -20,6 +20,7 @@ void setStatusLedLoggingMode();
 void setStatusLedWaitingMode();
 void setStatusLedSyncMode();
 void serviceStatusLed();
+void refreshStatusLed();
 
 // LED flash patterns for status/error indication
 // count=0 means slow flash (GPS waiting); count=N means N flashes + 1s pause (error)

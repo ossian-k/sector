@@ -19,6 +19,7 @@ static String _mock_unsynced_files[8];
 static int _mock_unsynced_file_count = 0;
 static String _mock_metrics_files[8];
 static int _mock_metrics_file_count = 0;
+static String _mock_current_open_log_path;
 
 String getLogPath(int y, uint8_t m, uint8_t d, uint8_t h, uint32_t bootSessionId) {
     char buf[64];
@@ -48,6 +49,16 @@ int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles) {
 int getUnsyncedFiles(String *paths, int maxFiles) {
     return getUnsyncedFilesPage(paths, maxFiles, 0);
 }
+bool getNextUnsyncedClosedLogFile(String *pathOut, const String &activeLogPath) {
+    if (pathOut == nullptr) return false;
+    *pathOut = "";
+    for (int i = 0; i < _mock_unsynced_file_count; i++) {
+        if (_mock_unsynced_files[i] == activeLogPath) continue;
+        *pathOut = _mock_unsynced_files[i];
+        return true;
+    }
+    return false;
+}
 int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles) {
     if (skipFiles >= _mock_metrics_file_count) return 0;
     int available = _mock_metrics_file_count - skipFiles;
@@ -63,6 +74,7 @@ bool initEncryption(const String&) { return true; }
 bool openLogFile(const String&) { return true; }
 void flushLogFile() {}
 void closeLogFile() {}
+String getCurrentOpenLogPath() { return _mock_current_open_log_path; }
 int readAndDecryptRecord(File&, char*, size_t) { return -1; }
 void serviceStatusLed() {}
 void setStatusLedSyncMode() {}
@@ -96,6 +108,7 @@ void setUp() {
     _mock_millis_val = 0;
     _mock_unsynced_file_count = 0;
     _mock_metrics_file_count = 0;
+    _mock_current_open_log_path = String();
     _mock_wifi_status = WL_CONNECTED;
     _mock_scan_result = 0;
     _mock_scan_ssid_count = 0;
@@ -118,6 +131,7 @@ void setUp() {
     _mock_client_response = "HTTP/1.1 200 OK\r\n\r\n";
     _mock_client_host = String();
     _mock_client_port = 0;
+    _prefs_clear();
     sdBusy = false;
 }
 
@@ -241,6 +255,84 @@ void test_connect_wifi_tries_next_network_when_first_fails() {
     TEST_ASSERT_EQUAL_STRING("HomeWifi", connectedSSID.c_str());
 }
 
+void test_background_sync_excludes_active_log_and_commits_closed_file() {
+    const char* activeLogPath = "/device-1/log/2026-03-18-16.logenc";
+    const char* closedLogPath = "/device-1/log/2026-03-18-15.logenc";
+    _mock_current_open_log_path = activeLogPath;
+    setUnsyncedFiles({activeLogPath, closedLogPath});
+    writeMockFile(closedLogPath, "closed-encrypted-bytes");
+
+    WiFiCredential networks[1] = { { "PhoneHotspot", "secret1" } };
+    initBackgroundSync("device-1", "AA11", networks, 1);
+
+    _mock_http_queue_response(200, "{\"session_id\":\"bg1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
+    _mock_http_queue_response(200, "{\"committed\":1}");
+
+    _mock_millis_val = 1;
+    updateBackgroundSyncInputs(0.0f, true, activeLogPath, 5);
+    syncTick(); // establish stationary start
+    _mock_millis_val = (STATIONARY_ENTER_SECONDS * 1000UL) + 2;
+    updateBackgroundSyncInputs(0.0f, true, activeLogPath, 5);
+    syncTick(); // wait -> wifi_connect
+    syncTick(); // start wifi
+    syncTick(); // wifi connected -> session
+    syncTick(); // session
+    syncTick(); // file open
+    syncTick(); // put connect
+    syncTick(); // put headers
+    syncTick(); // put body
+    syncTick(); // put response
+    syncTick(); // commit
+    syncTick(); // cleanup
+
+    TEST_ASSERT_TRUE(_mock_client_written.indexOf("PUT /device-1/log/2026-03-18-15.logenc HTTP/1.1") >= 0);
+    TEST_ASSERT_TRUE(_mock_client_written.indexOf("closed-encrypted-bytes") >= 0);
+    TEST_ASSERT_TRUE(_mock_client_written.indexOf("2026-03-18-16.logenc") < 0);
+    TEST_ASSERT_EQUAL(1, recordsSyncedToday);
+
+    File manifest = SD.open(getUploadManifestPath(), FILE_READ);
+    String content = manifest.readString();
+    TEST_ASSERT_TRUE(content.indexOf("\"state\":\"committed\"") >= 0);
+    TEST_ASSERT_TRUE(content.indexOf(closedLogPath) >= 0);
+}
+
+void test_background_sync_aborts_when_motion_resumes() {
+    const char* closedLogPath = "/device-1/log/2026-03-18-15.logenc";
+    setUnsyncedFiles({closedLogPath});
+    writeMockFile(closedLogPath, "closed-encrypted-bytes");
+
+    WiFiCredential networks[1] = { { "PhoneHotspot", "secret1" } };
+    initBackgroundSync("device-1", "AA11", networks, 1);
+
+    _mock_http_queue_response(200, "{\"session_id\":\"bg2\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
+
+    _mock_millis_val = 1;
+    updateBackgroundSyncInputs(0.0f, true, "", 5);
+    syncTick(); // establish stationary start
+    _mock_millis_val = (STATIONARY_ENTER_SECONDS * 1000UL) + 2;
+    updateBackgroundSyncInputs(0.0f, true, "", 5);
+    syncTick(); // wait -> wifi_connect
+    syncTick(); // start wifi
+    syncTick(); // wifi connected -> session
+    syncTick(); // session
+    syncTick(); // file open
+    syncTick(); // put connect
+
+    updateBackgroundSyncInputs(10.0f, true, "", 5);
+    syncTick();
+    _mock_millis_val += (STATIONARY_EXIT_SECONDS * 1000UL) + 1;
+    updateBackgroundSyncInputs(10.0f, true, "", 5);
+    syncTick();
+
+    TEST_ASSERT_EQUAL(0, recordsSyncedToday);
+    TEST_ASSERT_TRUE(_mock_client_written.indexOf("closed-encrypted-bytes") < 0);
+
+    File manifest = SD.open(getUploadManifestPath(), FILE_READ);
+    String content = manifest.readString();
+    TEST_ASSERT_TRUE(content.indexOf("aborted_motion") >= 0);
+    TEST_ASSERT_TRUE(content.indexOf("\"state\":\"committed\"") < 0);
+}
+
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_sync_log_files_runs_session_put_commit_and_records_manifest);
@@ -250,5 +342,7 @@ int main(int, char**) {
     RUN_TEST(test_connect_wifi_prefers_first_configured_network);
     RUN_TEST(test_connect_wifi_returns_false_when_all_attempts_fail);
     RUN_TEST(test_connect_wifi_tries_next_network_when_first_fails);
+    RUN_TEST(test_background_sync_excludes_active_log_and_commits_closed_file);
+    RUN_TEST(test_background_sync_aborts_when_motion_resumes);
     return UNITY_END();
 }

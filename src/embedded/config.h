@@ -95,10 +95,20 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define SYNC_UPLOAD_BUFFER_SIZE 8192
 
 // ── Background Sync Configuration ───────────────────────────────────
-#define ENABLE_BACKGROUND_SYNC              0     // Runtime HTTP upload blocks the 10Hz loop on ESP32-C3
-#define BACKGROUND_SYNC_INTERVAL_S          60    // Seconds between hotspot scan attempts
+#ifndef ENABLE_BACKGROUND_SYNC
+#define ENABLE_BACKGROUND_SYNC              0     // Opportunistic stationary-only closed-file sync
+#endif
+#define BACKGROUND_SYNC_INTERVAL_S          60    // Seconds between idle eligibility scans
 #define BACKGROUND_SYNC_CONNECT_TIMEOUT_MS  12000 // WiFi connection timeout
-#define BACKGROUND_SYNC_BATCH_SIZE          500   // Records per background batch
+#define BACKGROUND_SYNC_BATCH_SIZE          500   // Legacy batch size (boot sync only)
+#define STATIONARY_SPEED_THRESHOLD_MPH      1.0f
+#define STATIONARY_ENTER_SECONDS            120
+#define STATIONARY_EXIT_SECONDS             2
+#define SYNC_TICK_BUDGET_MS                 8
+#define SYNC_CONNECT_BACKOFF_S              300
+#define SYNC_RETRY_BACKOFF_S                120
+#define SYNC_MAX_CHUNK_BYTES                8192
+#define SYNC_DEFAULT_CHUNK_BYTES            4096
 
 // ── Timing ──────────────────────────────────────────────────────────
 #define LOOP_INTERVAL_MS    100     // 10Hz main loop

@@ -14,9 +14,12 @@ enum DisplayState {
     DISPLAY_SHUTDOWN        // State 6: Shutdown triggered
 };
 
+extern bool displayEnabled;
+
 // Initialise SSD1315 OLED display
 // Returns false on failure (non-critical — continue without display)
 bool initDisplay();
+bool setDisplayPower(bool enabled);
 
 // Show boot splash screen
 void displayBootSplash();

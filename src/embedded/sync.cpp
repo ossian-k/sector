@@ -6,6 +6,7 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <SD.h>
+#include <Preferences.h>
 #include <ctype.h>
 #ifndef UNIT_TEST
 #include <esp_system.h>
@@ -661,6 +662,210 @@ static bool waitForConnection(unsigned long timeoutMs) {
     return WiFi.status() == WL_CONNECTED;
 }
 
+enum BackgroundSyncState : uint8_t {
+    BG_SYNC_IDLE = 0,
+    BG_SYNC_WAIT_STATIONARY,
+    BG_SYNC_WIFI_CONNECT,
+    BG_SYNC_SESSION_REQUEST,
+    BG_SYNC_FILE_OPEN,
+    BG_SYNC_PUT_CONNECT,
+    BG_SYNC_PUT_HEADERS,
+    BG_SYNC_PUT_BODY,
+    BG_SYNC_PUT_RESPONSE,
+    BG_SYNC_COMMIT,
+    BG_SYNC_CLEANUP,
+    BG_SYNC_BACKOFF
+};
+
+struct BackgroundSyncRuntime {
+    String deviceId;
+    String mac;
+    WiFiCredential networks[WIFI_MAX_NETWORKS];
+    size_t networkCount = 0;
+
+    BackgroundSyncState state = BG_SYNC_IDLE;
+    UploadEntry entry = {};
+    File file;
+    WiFiClientSecure client;
+    String putHost;
+    String putPath;
+    uint16_t putPort = 443;
+    unsigned long stateStartedMs = 0;
+    unsigned long backoffUntilMs = 0;
+    unsigned long stationarySinceMs = 0;
+    unsigned long movingSinceMs = 0;
+    unsigned long lastLoopElapsedMs = 0;
+    float latestSpeedMph = 0.0f;
+    bool latestGpsValid = false;
+    String activeLogPath;
+    bool wifiAttemptStarted = false;
+    size_t wifiIndex = 0;
+    bool headersSent = false;
+    uint32_t bytesSent = 0;
+    uint32_t fileSize = 0;
+};
+
+static BackgroundSyncRuntime gBgSync;
+
+static void setBackgroundState(BackgroundSyncState state) {
+    gBgSync.state = state;
+    gBgSync.stateStartedMs = millis();
+    backgroundSyncActive = (state != BG_SYNC_IDLE && state != BG_SYNC_WAIT_STATIONARY && state != BG_SYNC_BACKOFF);
+    if (backgroundSyncActive) {
+        setStatusLedSyncMode();
+    }
+}
+
+static unsigned long backoffMs(unsigned long seconds) {
+    return seconds * 1000UL;
+}
+
+static void clearActiveUploadState() {
+    if (gBgSync.file) {
+        gBgSync.file.close();
+    }
+    gBgSync.client.stop();
+    gBgSync.putHost = "";
+    gBgSync.putPath = "";
+    gBgSync.putPort = 443;
+    gBgSync.headersSent = false;
+    gBgSync.bytesSent = 0;
+    gBgSync.fileSize = 0;
+    gBgSync.entry.putUrl = "";
+}
+
+static void startBackoff(unsigned long durationMs) {
+    clearActiveUploadState();
+    gBgSync.backoffUntilMs = millis() + durationMs;
+    setBackgroundState(BG_SYNC_BACKOFF);
+}
+
+static bool shouldAbortForMovement() {
+    if (!gBgSync.latestGpsValid) return true;
+    if (gBgSync.latestSpeedMph <= STATIONARY_SPEED_THRESHOLD_MPH) {
+        gBgSync.movingSinceMs = 0;
+        return false;
+    }
+
+    const unsigned long now = millis();
+    if (gBgSync.movingSinceMs == 0) {
+        gBgSync.movingSinceMs = now;
+        return false;
+    }
+    return (now - gBgSync.movingSinceMs) >= (STATIONARY_EXIT_SECONDS * 1000UL);
+}
+
+static bool canSpendSyncBudget() {
+    if (gBgSync.lastLoopElapsedMs >= (LOOP_INTERVAL_MS - SYNC_TICK_BUDGET_MS)) {
+        return false;
+    }
+    return true;
+}
+
+static size_t chooseChunkSize() {
+    if (!canSpendSyncBudget()) return 0;
+
+    const unsigned long spareMs =
+        (gBgSync.lastLoopElapsedMs < LOOP_INTERVAL_MS) ? (LOOP_INTERVAL_MS - gBgSync.lastLoopElapsedMs) : 0;
+    if (spareMs <= SYNC_TICK_BUDGET_MS) return 0;
+
+    size_t chunk = SYNC_DEFAULT_CHUNK_BYTES;
+    const unsigned long usableMs = spareMs - SYNC_TICK_BUDGET_MS;
+    if (usableMs >= 70) chunk = 8192;
+    else if (usableMs >= 55) chunk = 6144;
+    else if (usableMs >= 35) chunk = 4096;
+    else if (usableMs >= 20) chunk = 2048;
+    else chunk = 1024;
+
+    if (chunk > SYNC_MAX_CHUNK_BYTES) chunk = SYNC_MAX_CHUNK_BYTES;
+    if (chunk > sizeof(gSyncUploadBuffer)) chunk = sizeof(gSyncUploadBuffer);
+    return chunk;
+}
+
+static void markPendingFailure(const char *error) {
+    gBgSync.entry.state = UPLOAD_PENDING;
+    gBgSync.entry.lastError = error;
+    appendManifestEntry(gBgSync.entry);
+}
+
+static bool loadBackgroundEntryForPath(const String &path, UploadEntry &entryOut) {
+    for (int i = 0; i < MAX_UPLOAD_ENTRIES; i++) {
+        gUploadEntries[i] = UploadEntry();
+    }
+    int entryCount = loadManifestEntries(gUploadEntries, MAX_UPLOAD_ENTRIES);
+    for (int i = 0; i < entryCount; i++) {
+        if (gUploadEntries[i].path == path && gUploadEntries[i].type == "log") {
+            entryOut = gUploadEntries[i];
+            break;
+        }
+    }
+
+    if (entryOut.path.length() == 0) {
+        File file = SD.open(path, FILE_READ);
+        if (!file) return false;
+        entryOut.path = path;
+        entryOut.type = "log";
+        entryOut.state = UPLOAD_PENDING;
+        entryOut.sizeBytes = file.size();
+        file.close();
+        appendManifestEntry(entryOut);
+    }
+
+    return entryOut.state != UPLOAD_COMMITTED;
+}
+
+static bool selectNextBackgroundFile() {
+    String path;
+    if (!getNextUnsyncedClosedLogFile(&path, gBgSync.activeLogPath)) {
+        return false;
+    }
+
+    UploadEntry entry = {};
+    if (!loadBackgroundEntryForPath(path, entry)) {
+        return false;
+    }
+    if (entry.state == UPLOAD_COMMITTED) {
+        return false;
+    }
+
+    gBgSync.entry = entry;
+    gBgSync.fileSize = entry.sizeBytes;
+    return true;
+}
+
+static bool requestBackgroundUploadAssignment() {
+    UploadEntry *entries[1] = { &gBgSync.entry };
+    int readyCount = requestUploadAssignmentsBatch(gBgSync.deviceId, gBgSync.mac, "log", entries, 1);
+    if (gBgSync.entry.state == UPLOAD_COMMITTED) {
+        return false;
+    }
+    if (readyCount != 1) {
+        return false;
+    }
+    appendManifestEntry(gBgSync.entry);
+    return true;
+}
+
+static bool finishPutResponse() {
+    String statusLine = gBgSync.client.readStringUntil('\n');
+    const bool ok =
+        statusLine.indexOf("200") >= 0 || statusLine.indexOf("201") >= 0 || statusLine.indexOf("204") >= 0;
+    gBgSync.client.stop();
+    return ok;
+}
+
+static void maybeUpdateStationaryTimer() {
+    const unsigned long now = millis();
+    if (gBgSync.latestGpsValid && gBgSync.latestSpeedMph <= STATIONARY_SPEED_THRESHOLD_MPH) {
+        gBgSync.movingSinceMs = 0;
+        if (gBgSync.stationarySinceMs == 0) {
+            gBgSync.stationarySinceMs = now;
+        }
+    } else {
+        gBgSync.stationarySinceMs = 0;
+    }
+}
+
 }  // namespace
 
 bool connectWiFi(const WiFiCredential *networks, size_t count, String *connectedSsidOut) {
@@ -704,16 +909,247 @@ int syncMetricsFiles(const String &deviceId, const String &mac) {
     return syncEntriesOfType(deviceId, mac, "metrics", totalLocalFiles, getUnsyncedMetricsFilesPage, nullptr);
 }
 
-void initBackgroundSync(const String &, const String &, const WiFiCredential *, size_t) {
+void initBackgroundSync(const String &deviceId, const String &mac,
+                        const WiFiCredential *networks, size_t count) {
+    gBgSync = BackgroundSyncRuntime();
+    gBgSync.deviceId = deviceId;
+    gBgSync.mac = mac;
+    if (networks != nullptr) {
+        for (size_t i = 0; i < count && i < WIFI_MAX_NETWORKS; i++) {
+            gBgSync.networks[i] = networks[i];
+            gBgSync.networkCount++;
+        }
+    }
+    gBgSync.state = BG_SYNC_WAIT_STATIONARY;
     backgroundSyncActive = false;
     recordsSyncedToday = 0;
 }
 
-void syncTick() {}
+void updateBackgroundSyncInputs(float speedMph, bool gpsValid,
+                                const String &activeLogPath,
+                                unsigned long lastLoopElapsedMs) {
+    gBgSync.latestSpeedMph = speedMph;
+    gBgSync.latestGpsValid = gpsValid;
+    gBgSync.activeLogPath = activeLogPath;
+    gBgSync.lastLoopElapsedMs = lastLoopElapsedMs;
+    maybeUpdateStationaryTimer();
+}
 
-void resetSyncOffset(int, uint8_t, uint8_t) {}
+void syncTick() {
+    if (!ENABLE_BACKGROUND_SYNC) return;
+    if (gBgSync.networkCount == 0 || !isSDMounted()) return;
+    if (sdBusy) return;
 
-void ensureSyncDate(int, uint8_t, uint8_t) {}
+    if (gBgSync.state >= BG_SYNC_WIFI_CONNECT && shouldAbortForMovement()) {
+        markPendingFailure("aborted_motion");
+        startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+        return;
+    }
+
+    switch (gBgSync.state) {
+        case BG_SYNC_IDLE:
+        case BG_SYNC_WAIT_STATIONARY: {
+            backgroundSyncActive = false;
+            if (gBgSync.backoffUntilMs != 0 && millis() < gBgSync.backoffUntilMs) {
+                setBackgroundState(BG_SYNC_BACKOFF);
+                return;
+            }
+            if (gBgSync.stationarySinceMs == 0) {
+                setBackgroundState(BG_SYNC_WAIT_STATIONARY);
+                return;
+            }
+            if ((millis() - gBgSync.stationarySinceMs) < (STATIONARY_ENTER_SECONDS * 1000UL)) {
+                setBackgroundState(BG_SYNC_WAIT_STATIONARY);
+                return;
+            }
+            if (!selectNextBackgroundFile()) {
+                setBackgroundState(BG_SYNC_IDLE);
+                return;
+            }
+            gBgSync.wifiAttemptStarted = false;
+            gBgSync.wifiIndex = 0;
+            setBackgroundState(BG_SYNC_WIFI_CONNECT);
+            return;
+        }
+
+        case BG_SYNC_WIFI_CONNECT: {
+            if (!gBgSync.wifiAttemptStarted) {
+                if (gBgSync.wifiIndex >= gBgSync.networkCount) {
+                    startBackoff(backoffMs(SYNC_CONNECT_BACKOFF_S));
+                    return;
+                }
+                WiFi.mode(WIFI_STA);
+                WiFi.disconnect(false);
+                WiFi.begin(gBgSync.networks[gBgSync.wifiIndex].ssid.c_str(),
+                           gBgSync.networks[gBgSync.wifiIndex].password.c_str());
+                gBgSync.wifiAttemptStarted = true;
+                gBgSync.stateStartedMs = millis();
+                return;
+            }
+
+            if (WiFi.status() == WL_CONNECTED) {
+                setBackgroundState(BG_SYNC_SESSION_REQUEST);
+                return;
+            }
+
+            if ((millis() - gBgSync.stateStartedMs) >= BACKGROUND_SYNC_CONNECT_TIMEOUT_MS) {
+                gBgSync.wifiIndex++;
+                gBgSync.wifiAttemptStarted = false;
+            }
+            return;
+        }
+
+        case BG_SYNC_SESSION_REQUEST:
+            if (!requestBackgroundUploadAssignment()) {
+                if (gBgSync.entry.state == UPLOAD_COMMITTED) {
+                    setBackgroundState(BG_SYNC_CLEANUP);
+                } else {
+                    markPendingFailure("session_failed");
+                    startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+                }
+                return;
+            }
+            setBackgroundState(BG_SYNC_FILE_OPEN);
+            return;
+
+        case BG_SYNC_FILE_OPEN:
+            gBgSync.file = SD.open(gBgSync.entry.path, FILE_READ);
+            if (!gBgSync.file) {
+                markPendingFailure("file_open_failed");
+                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+                return;
+            }
+            gBgSync.fileSize = gBgSync.entry.sizeBytes;
+            setBackgroundState(BG_SYNC_PUT_CONNECT);
+            return;
+
+        case BG_SYNC_PUT_CONNECT:
+            if (!parseUrl(gBgSync.entry.putUrl, gBgSync.putHost, gBgSync.putPath, gBgSync.putPort)) {
+                markPendingFailure("url_parse_failed");
+                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+                return;
+            }
+            gBgSync.client.setInsecure();
+            if (!gBgSync.client.connect(gBgSync.putHost.c_str(), gBgSync.putPort)) {
+                markPendingFailure("put_connect_failed");
+                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+                return;
+            }
+            setBackgroundState(BG_SYNC_PUT_HEADERS);
+            return;
+
+        case BG_SYNC_PUT_HEADERS:
+            gBgSync.client.print(String("PUT ") + gBgSync.putPath + " HTTP/1.1\r\n");
+            gBgSync.client.print(String("Host: ") + gBgSync.putHost + "\r\n");
+            gBgSync.client.print(String("Content-Length: ") + String((unsigned long)gBgSync.fileSize).c_str() + "\r\n");
+            gBgSync.client.print("Connection: close\r\n\r\n");
+            gBgSync.headersSent = true;
+            setBackgroundState(BG_SYNC_PUT_BODY);
+            return;
+
+        case BG_SYNC_PUT_BODY: {
+            size_t chunkSize = chooseChunkSize();
+            if (chunkSize == 0) {
+                return;
+            }
+
+            if (!gBgSync.file.available()) {
+                setBackgroundState(BG_SYNC_PUT_RESPONSE);
+                return;
+            }
+
+            int readBytes = gBgSync.file.read(gSyncUploadBuffer, chunkSize);
+            if (readBytes <= 0) {
+                markPendingFailure("put_read_failed");
+                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+                return;
+            }
+            if (gBgSync.client.write(gSyncUploadBuffer, (size_t)readBytes) != (size_t)readBytes) {
+                markPendingFailure("put_write_failed");
+                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+                return;
+            }
+            gBgSync.bytesSent += (uint32_t)readBytes;
+            if (!gBgSync.file.available()) {
+                setBackgroundState(BG_SYNC_PUT_RESPONSE);
+            }
+            return;
+        }
+
+        case BG_SYNC_PUT_RESPONSE:
+            if (!finishPutResponse()) {
+                markPendingFailure("put_failed");
+                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+                return;
+            }
+            gBgSync.entry.state = UPLOAD_PUT_OK;
+            gBgSync.entry.putUrl = "";
+            gBgSync.entry.lastError = "";
+            appendManifestEntry(gBgSync.entry);
+            setBackgroundState(BG_SYNC_COMMIT);
+            return;
+
+        case BG_SYNC_COMMIT: {
+            UploadEntry *entries[1] = { &gBgSync.entry };
+            if (!commitUploadBatch(gBgSync.deviceId, "log", entries, 1)) {
+                markPendingFailure("commit_failed");
+                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+                return;
+            }
+            recordsSyncedToday++;
+            setBackgroundState(BG_SYNC_CLEANUP);
+            return;
+        }
+
+        case BG_SYNC_CLEANUP:
+            clearActiveUploadState();
+            WiFi.disconnect(false);
+            gBgSync.entry = UploadEntry();
+            if (gBgSync.stationarySinceMs != 0 &&
+                (millis() - gBgSync.stationarySinceMs) >= (STATIONARY_ENTER_SECONDS * 1000UL) &&
+                selectNextBackgroundFile()) {
+                gBgSync.wifiAttemptStarted = false;
+                gBgSync.wifiIndex = 0;
+                setBackgroundState(BG_SYNC_WIFI_CONNECT);
+                return;
+            }
+            setBackgroundState(BG_SYNC_WAIT_STATIONARY);
+            return;
+
+        case BG_SYNC_BACKOFF:
+            backgroundSyncActive = false;
+            if (millis() >= gBgSync.backoffUntilMs) {
+                gBgSync.backoffUntilMs = 0;
+                gBgSync.entry = UploadEntry();
+                setBackgroundState(BG_SYNC_WAIT_STATIONARY);
+            }
+            return;
+    }
+}
+
+void resetSyncOffset(int year, uint8_t month, uint8_t day) {
+    char dateBuf[16];
+    snprintf(dateBuf, sizeof(dateBuf), "%04d-%02u-%02u", year, (unsigned)month, (unsigned)day);
+    Preferences prefs;
+    prefs.begin(NVS_NAMESPACE, false);
+    prefs.putString(NVS_KEY_SYNC_DATE, String(dateBuf));
+    prefs.putUInt(NVS_KEY_SYNC_OFFSET, 0);
+    prefs.end();
+}
+
+void ensureSyncDate(int year, uint8_t month, uint8_t day) {
+    char dateBuf[16];
+    snprintf(dateBuf, sizeof(dateBuf), "%04d-%02u-%02u", year, (unsigned)month, (unsigned)day);
+    const String desired(dateBuf);
+    Preferences prefs;
+    prefs.begin(NVS_NAMESPACE, false);
+    const String current = prefs.getString(NVS_KEY_SYNC_DATE, "");
+    if (current != desired) {
+        prefs.putString(NVS_KEY_SYNC_DATE, desired);
+        prefs.putUInt(NVS_KEY_SYNC_OFFSET, 0);
+    }
+    prefs.end();
+}
 
 bool backgroundSyncActive = false;
 uint32_t recordsSyncedToday = 0;

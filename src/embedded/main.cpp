@@ -44,10 +44,19 @@ static uint32_t sdWriteMsThisSecond = 0;
 static uint32_t displayMsThisSecond = 0;
 static uint32_t loopMsThisSecond = 0;
 static GPSRecoveryState gpsRecoveryState = {};
+static float bgSyncSpeedMph = 0.0f;
+static bool bgSyncGpsValid = false;
+static unsigned long bgSyncLastLoopElapsedMs = 0;
+static int displaySwitchRawState = HIGH;
+static bool displaySwitchStableHigh = true;
+static unsigned long displaySwitchLastTransitionMs = 0;
 
 // Current date tracking for day rollover
 static int currentYear = 0;
 static uint8_t currentMonth = 0, currentDay = 0, currentHour = 0;
+
+static constexpr uint8_t DISPLAY_SWITCH_PIN = 10;
+static constexpr unsigned long DISPLAY_SWITCH_DEBOUNCE_MS = 50;
 
 static void formatNonUbxHex(const GPSDebugStats &stats, char *out, size_t outLen) {
     if (outLen == 0) return;
@@ -139,6 +148,51 @@ static void resetPerSecondLoopStats() {
     loopMsThisSecond = 0;
 }
 
+static void applyDisplayEnabledState(bool enabled) {
+    displayEnabled = enabled;
+
+    if (displayAvailable) {
+        setDisplayPower(enabled);
+    }
+
+    if (!enabled) {
+        ledOff();
+        return;
+    }
+
+    refreshStatusLed();
+}
+
+static void initDisplaySwitch() {
+    pinMode(DISPLAY_SWITCH_PIN, INPUT_PULLUP);
+    displaySwitchRawState = digitalRead(DISPLAY_SWITCH_PIN);
+    displaySwitchStableHigh = (displaySwitchRawState == HIGH);
+    displaySwitchLastTransitionMs = millis();
+    displayEnabled = displaySwitchStableHigh;
+}
+
+static void pollDisplaySwitch() {
+    const int rawState = digitalRead(DISPLAY_SWITCH_PIN);
+    const unsigned long now = millis();
+
+    if (rawState != displaySwitchRawState) {
+        displaySwitchRawState = rawState;
+        displaySwitchLastTransitionMs = now;
+    }
+
+    bool nextDisplayEnabled = displaySwitchStableHigh;
+    if ((now - displaySwitchLastTransitionMs) >= DISPLAY_SWITCH_DEBOUNCE_MS) {
+        nextDisplayEnabled = (displaySwitchRawState == HIGH);
+    }
+
+    if (nextDisplayEnabled != displaySwitchStableHigh) {
+        displaySwitchStableHigh = nextDisplayEnabled;
+        applyDisplayEnabledState(nextDisplayEnabled);
+    } else {
+        displayEnabled = displaySwitchStableHigh;
+    }
+}
+
 // ── Sync RTC from GPS UTC time ──────────────────────────────────────
 static void syncRTCFromGPS(const GPSRecord &gps) {
     struct tm timeinfo;
@@ -164,6 +218,7 @@ static void syncRTCFromGPS(const GPSRecord &gps) {
 void setup() {
     Serial.begin(115200);
     delay(500);  // Allow USB CDC to enumerate
+    initDisplaySwitch();
     Serial.println("GPS Data Logger v2.1 — Booting...");
 
     // ── Step 0: Initialise I2C bus and optionally OLED (first for boot diagnostics) ───
@@ -175,7 +230,11 @@ void setup() {
     #else
     displayAvailable = initDisplay();
     if (displayAvailable) {
-        displayBootSplash();
+        if (displayEnabled) {
+            displayBootSplash();
+        } else {
+            setDisplayPower(false);
+        }
         Serial.println("OLED OK");
     } else {
         Serial.println("WARNING: OLED not detected, continuing without display");
@@ -221,7 +280,11 @@ void setup() {
         bootError("POWER MONITOR FAIL", 6);
     }
     Serial.println("Power monitor OK");
-    ledSelfTest();
+    if (displayEnabled) {
+        ledSelfTest();
+    } else {
+        ledOff();
+    }
 
     // ── Step 3: Initialise SD card ───────────────────────────────────
     #if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_SD
@@ -437,7 +500,7 @@ void setup() {
 
     updateLoggingLed(false);
     setStatusLedLoggingMode();
-    ledOff();
+    refreshStatusLed();
     Serial.println("=== Main loop starting ===");
 }
 
@@ -446,6 +509,7 @@ void setup() {
 // ══════════════════════════════════════════════════════════════════════
 void loop() {
     unsigned long loopStart = millis();
+    pollDisplaySwitch();
 
     // ── Check for power loss ─────────────────────────────────────────
     if (isPowerLost()) {
@@ -456,6 +520,7 @@ void loop() {
 
     // ── Background sync (one state-machine step per tick) ────────────
     #if ENABLE_BACKGROUND_SYNC
+    updateBackgroundSyncInputs(bgSyncSpeedMph, bgSyncGpsValid, currentLogPath, bgSyncLastLoopElapsedMs);
     syncTick();
     #endif
     if (backgroundSyncActive) {
@@ -633,6 +698,9 @@ void loop() {
     }
 
     unsigned long elapsed = millis() - loopStart;
+    bgSyncSpeedMph = gpsRecord.speed_mph;
+    bgSyncGpsValid = gpsRecord.gps_valid;
+    bgSyncLastLoopElapsedMs = elapsed;
     loopMsThisSecond += elapsed;
     if (elapsed < LOOP_INTERVAL_MS) {
         delay(LOOP_INTERVAL_MS - elapsed);

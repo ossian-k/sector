@@ -47,6 +47,7 @@ static void callMainScreen(bool imuOk, bool gpsOk, float voltage = 5.0f) {
 
 void setUp() {
     TwoWire::resetTestState();
+    displayEnabled = true;
     initDisplay();      // sets displayOk = true via stub begin()
     U8G2::reset();      // clear capture buffer before each test
 }
@@ -138,6 +139,14 @@ void test_init_display_fails_when_oled_does_not_ack() {
     TEST_ASSERT_EQUAL_HEX8(0x3C, TwoWire::lastBeginTransmissionAddr);
 }
 
+void test_display_main_screen_returns_early_when_disabled() {
+    displayEnabled = false;
+
+    callMainScreen(/*imuOk*/true, /*gpsOk*/true);
+
+    TEST_ASSERT_EQUAL(0, U8G2::drawnCount());
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -154,5 +163,6 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_shutdown_screen_shows_badge);
     RUN_TEST(test_shutdown_screen_shows_voltage);
     RUN_TEST(test_init_display_fails_when_oled_does_not_ack);
+    RUN_TEST(test_display_main_screen_returns_early_when_disabled);
     return UNITY_END();
 }

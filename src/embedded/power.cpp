@@ -52,11 +52,12 @@ LedColor colorForMode(LedMode mode) {
 }
 
 void applyLedColor(const LedColor &color) {
+    const LedColor effectiveColor = displayEnabled ? color : LED_COLOR_OFF;
 #if defined(ARDUINO_ARCH_ESP32) && !defined(PIO_UNIT_TESTING) && !defined(UNIT_TEST)
-    statusLed.setPixelColor(0, statusLed.Color(color.r, color.g, color.b));
+    statusLed.setPixelColor(0, statusLed.Color(effectiveColor.r, effectiveColor.g, effectiveColor.b));
     statusLed.show();
 #else
-    digitalWrite(STATUS_LED_PIN, (color.r || color.g || color.b) ? LOW : HIGH);
+    digitalWrite(STATUS_LED_PIN, (effectiveColor.r || effectiveColor.g || effectiveColor.b) ? LOW : HIGH);
 #endif
 }
 
@@ -185,6 +186,11 @@ void setStatusLedSyncMode() {
 }
 
 void serviceStatusLed() {
+    if (!displayEnabled) {
+        ledOff();
+        return;
+    }
+
     if (g_ledMode == LedMode::WaitingForGps) {
         const unsigned long phaseMs = millis() % 1000UL;
         const bool shouldBeLit = phaseMs < 250UL;
@@ -217,4 +223,27 @@ void serviceStatusLed() {
         g_syncPulseLit = true;
         applyLedColor(LED_COLOR_BLUE);
     }
+}
+
+void refreshStatusLed() {
+    if (!displayEnabled) {
+        ledOff();
+        return;
+    }
+
+    if (g_ledMode == LedMode::WaitingForGps || g_ledMode == LedMode::Sync) {
+        serviceStatusLed();
+        return;
+    }
+
+    if (g_ledMode == LedMode::Logging) {
+        if (g_loggingLedLit) {
+            applyLedColor(colorForMode(g_ledMode));
+        } else {
+            ledOff();
+        }
+        return;
+    }
+
+    applyLedColor(colorForMode(g_ledMode));
 }

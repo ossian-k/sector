@@ -33,6 +33,11 @@ int syncMetricsFiles(const String &deviceId, const String &mac);
 void initBackgroundSync(const String &deviceId, const String &mac,
                         const WiFiCredential *networks, size_t count);
 
+// Update per-loop inputs used by the background sync state machine.
+void updateBackgroundSyncInputs(float speedMph, bool gpsValid,
+                                const String &activeLogPath,
+                                unsigned long lastLoopElapsedMs);
+
 // Advance the background sync state machine by one step.
 // Must be called once per main loop iteration. Returns within 80ms.
 void syncTick();

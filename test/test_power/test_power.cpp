@@ -26,6 +26,7 @@ void closeLogFile() {}
 // ── Unity lifecycle ───────────────────────────────────────────────────────────
 
 void setUp() {
+    displayEnabled = true;
     _mock_deep_sleep_called           = false;
     _mock_analog_set_atten_called     = false;
     _mock_adc_value                   = 4095;  // healthy rail (above threshold)
@@ -133,6 +134,16 @@ void test_read_voltage_at_zero_returns_zero() {
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, v);
 }
 
+void test_led_respects_display_enabled_gate() {
+    displayEnabled = false;
+    setStatusLedLoggingMode();
+
+    ledOn();
+
+    TEST_ASSERT_EQUAL(STATUS_LED_PIN, _mock_digital_writes.pin);
+    TEST_ASSERT_EQUAL(HIGH, _mock_digital_writes.value);
+}
+
 // ── Entry point ───────────────────────────────────────────────────────────────
 
 int main(int /*argc*/, char** /*argv*/) {
@@ -149,5 +160,6 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_read_voltage_at_threshold_is_approx_loss_voltage);
     RUN_TEST(test_read_voltage_at_max_adc_returns_max_rail);
     RUN_TEST(test_read_voltage_at_zero_returns_zero);
+    RUN_TEST(test_led_respects_display_enabled_gate);
     return UNITY_END();
 }

@@ -1,38 +1,38 @@
 /**
- * D1 → MotherDuck sync — scheduled handler
+ * D1 -> MotherDuck sync scheduled handler.
  *
- * Runs every 5 minutes via Cloudflare Cron Trigger (see wrangler.toml).
+ * Runs every 5 minutes via Cloudflare Cron Trigger.
  * Reads new rows from D1 since the last synced id and inserts them into
  * MotherDuck via the Postgres wire protocol using node-postgres (pg).
  *
- * Sync is idempotent — ON CONFLICT clauses ensure re-running never
+ * Sync is idempotent. MERGE / ON CONFLICT clauses ensure re-running never
  * duplicates data in MotherDuck.
- *
- * Loop-until-caught-up: if more than one batch is pending (e.g. after a
- * device reconnects following a full day offline and dumps ~216,000 rows),
- * the loop keeps fetching and inserting until D1 returns fewer rows than
- * the batch size, indicating the tail has been reached. The 25-second
- * elapsed time guard stops the loop cleanly before the Worker CPU limit;
- * the next scheduled run resumes from the saved last_synced_id.
  */
 
 import { createMotherDuckClient } from "./motherduck.js";
 
-// D1 fetch batch sizes — sized to stay within D1 query limits.
+// D1 fetch batch sizes sized to stay within query limits.
+const DEVICES_BATCH_SIZE = 500;
 const GPS_LOGS_BATCH_SIZE = 5000;
 const TRIP_METRICS_BATCH_SIZE = 500;
 
-// Multi-row INSERT sub-chunk sizes — keep total params well within
-// pg's 65535 parameter limit. 21 columns × 200 rows = 4200 params.
-const GPS_LOGS_INSERT_CHUNK = 200;
-const TRIP_METRICS_INSERT_CHUNK = 500; // 20 cols × 500 rows = 10000 params
+// Multi-row insert sub-chunk sizes keep total params well within pg limits.
+const DEVICES_INSERT_CHUNK = 500; // 5 cols x 500 rows = 2500 params
+const GPS_LOGS_INSERT_CHUNK = 200; // 23 cols x 200 rows = 4600 params
+const TRIP_METRICS_INSERT_CHUNK = 500; // 20 cols x 500 rows = 10000 params
 
 // Stop starting new batches if elapsed wall-clock time exceeds this.
-// Leaves 5 seconds of headroom before the 30-second Worker CPU limit.
-// The next 5-minute cron run resumes from the saved last_synced_id.
 const CPU_LIMIT_MS = 25_000;
 
 // Column lists must exactly match both the D1 schema and MotherDuck schema.
+const DEVICES_COLUMNS = [
+  "id", "device_id", "mac", "first_seen", "last_seen",
+];
+
+const DEVICES_COLUMN_TYPES = [
+  "INTEGER", "VARCHAR", "VARCHAR", "TIMESTAMP", "TIMESTAMP",
+];
+
 const GPS_LOGS_COLUMNS = [
   "id", "device_id", "record_hash", "seq", "timestamp", "latitude", "longitude", "altitude",
   "speed", "heading", "satellites", "hdop", "max_g_force", "max_lateral_g",
@@ -63,29 +63,56 @@ const TRIP_METRICS_COLUMN_TYPES = [
   "INTEGER", "INTEGER", "INTEGER",
 ];
 
-// ---------------------------------------------------------------------------
-// scheduledSync — entry point called by the scheduled() handler in index.js
-// ---------------------------------------------------------------------------
 export async function scheduledSync(env) {
   const start = Date.now();
   const client = createMotherDuckClient(env);
 
   try {
     await client.connect();
+    await syncDevices(env.DB, client, start);
     await syncGpsLogs(env.DB, client, start);
     await syncTripMetrics(env.DB, client, start);
   } catch (err) {
-    // Log the message only — never log env vars or the connection string.
     console.error("Sync error:", err.message);
   } finally {
-    // Always close the connection, even on error.
     await client.end();
   }
 }
 
-// ---------------------------------------------------------------------------
-// syncGpsLogs
-// ---------------------------------------------------------------------------
+async function syncDevices(db, client, start) {
+  const updateSet = DEVICES_COLUMNS
+    .filter((c) => c !== "id" && c !== "device_id" && c !== "mac")
+    .map((c) => `${c} = source.${c}`)
+    .join(", ");
+
+  if (Date.now() - start >= CPU_LIMIT_MS) {
+    console.warn("devices sync skipped - CPU limit approaching");
+    return;
+  }
+
+  const { results } = await db
+    .prepare(`SELECT * FROM devices ORDER BY id ASC`)
+    .all();
+
+  if (!results || results.length === 0) return;
+
+  for (let i = 0; i < results.length; i += DEVICES_INSERT_CHUNK) {
+    const chunk = results.slice(i, i + DEVICES_INSERT_CHUNK);
+    const sql = buildMerge(
+      "devices",
+      DEVICES_COLUMNS,
+      DEVICES_COLUMN_TYPES,
+      chunk,
+      [
+        "target.id = source.id",
+        "(target.device_id = source.device_id AND target.mac IS NOT DISTINCT FROM source.mac)",
+      ],
+      updateSet
+    );
+    await client.query(sql);
+  }
+}
+
 async function syncGpsLogs(db, client, start) {
   const stateRow = await db
     .prepare(`SELECT last_synced_id FROM sync_state WHERE table_name = 'gps_logs'`)
@@ -93,24 +120,20 @@ async function syncGpsLogs(db, client, start) {
   let lastId = stateRow?.last_synced_id ?? 0;
 
   while (true) {
-    // Check before starting a new batch — never begin work we can't finish.
     if (Date.now() - start >= CPU_LIMIT_MS) {
       console.warn(
-        `gps_logs sync paused at id ${lastId} — CPU limit approaching, next run resumes here`
+        `gps_logs sync paused at id ${lastId} - CPU limit approaching, next run resumes here`
       );
       break;
     }
 
     const { results } = await db
-      .prepare(
-        `SELECT * FROM gps_logs WHERE id > ? ORDER BY id ASC LIMIT ${GPS_LOGS_BATCH_SIZE}`
-      )
+      .prepare(`SELECT * FROM gps_logs WHERE id > ? ORDER BY id ASC LIMIT ${GPS_LOGS_BATCH_SIZE}`)
       .bind(lastId)
       .all();
 
     if (!results || results.length === 0) break;
 
-    // Insert in sub-chunks to stay within pg's parameter limit.
     for (let i = 0; i < results.length; i += GPS_LOGS_INSERT_CHUNK) {
       const chunk = results.slice(i, i + GPS_LOGS_INSERT_CHUNK);
       const sql = buildInsert(
@@ -118,9 +141,6 @@ async function syncGpsLogs(db, client, start) {
         GPS_LOGS_COLUMNS,
         GPS_LOGS_COLUMN_TYPES,
         chunk,
-        // Be tolerant of any replayed D1 rows. A targeted conflict clause on
-        // (device_id, record_hash) does not catch duplicate primary-key ids if
-        // sync_state is replayed or MotherDuck already contains the same row.
         "ON CONFLICT DO NOTHING"
       );
       await client.query(sql);
@@ -128,29 +148,21 @@ async function syncGpsLogs(db, client, start) {
 
     const newLastId = results[results.length - 1].id;
     await db
-      .prepare(
-        `UPDATE sync_state SET last_synced_id = ? WHERE table_name = 'gps_logs'`
-      )
+      .prepare(`UPDATE sync_state SET last_synced_id = ? WHERE table_name = 'gps_logs'`)
       .bind(newLastId)
       .run();
     lastId = newLastId;
 
-    // Fewer rows than the batch limit means we've reached the tail.
     if (results.length < GPS_LOGS_BATCH_SIZE) break;
   }
 }
 
-// ---------------------------------------------------------------------------
-// syncTripMetrics
-// ---------------------------------------------------------------------------
 async function syncTripMetrics(db, client, start) {
   const stateRow = await db
     .prepare(`SELECT last_synced_id FROM sync_state WHERE table_name = 'trip_metrics'`)
     .first();
   let lastId = stateRow?.last_synced_id ?? 0;
 
-  // Pre-build the DO UPDATE SET clause — never rewrite the primary key or
-  // the natural key columns when a match is found.
   const updateSet = TRIP_METRICS_COLUMNS
     .filter((c) => c !== "id" && c !== "device_id" && c !== "date")
     .map((c) => `${c} = source.${c}`)
@@ -159,7 +171,7 @@ async function syncTripMetrics(db, client, start) {
   while (true) {
     if (Date.now() - start >= CPU_LIMIT_MS) {
       console.warn(
-        `trip_metrics sync paused at id ${lastId} — CPU limit approaching, next run resumes here`
+        `trip_metrics sync paused at id ${lastId} - CPU limit approaching, next run resumes here`
       );
       break;
     }
@@ -173,7 +185,6 @@ async function syncTripMetrics(db, client, start) {
 
     if (!results || results.length === 0) break;
 
-    // 500 rows × 20 cols = 10,000 params — fits in a single query.
     const sql = buildMerge(
       "trip_metrics",
       TRIP_METRICS_COLUMNS,
@@ -189,9 +200,7 @@ async function syncTripMetrics(db, client, start) {
 
     const newLastId = results[results.length - 1].id;
     await db
-      .prepare(
-        `UPDATE sync_state SET last_synced_id = ? WHERE table_name = 'trip_metrics'`
-      )
+      .prepare(`UPDATE sync_state SET last_synced_id = ? WHERE table_name = 'trip_metrics'`)
       .bind(newLastId)
       .run();
     lastId = newLastId;
@@ -200,15 +209,6 @@ async function syncTripMetrics(db, client, start) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// buildInsert
-//
-// Builds a multi-row parameterised INSERT VALUES query.
-//   tableName  — target table
-//   columns    — ordered array of column names
-//   rows       — array of D1 result row objects
-//   onConflict — full ON CONFLICT ... clause string
-// ---------------------------------------------------------------------------
 function buildInsert(tableName, columns, columnTypes, rows, onConflict) {
   const valueClauses = rows.map((row) => {
     const values = columns.map((col, index) =>
@@ -216,11 +216,12 @@ function buildInsert(tableName, columns, columnTypes, rows, onConflict) {
     );
     return `(${values.join(", ")})`;
   });
-  const sql =
+
+  return (
     `INSERT INTO ${tableName} (${columns.join(", ")}) ` +
     `VALUES ${valueClauses.join(", ")} ` +
-    onConflict;
-  return sql;
+    onConflict
+  );
 }
 
 function buildMerge(tableName, columns, columnTypes, rows, matchClauses, updateSet) {
@@ -233,15 +234,14 @@ function buildMerge(tableName, columns, columnTypes, rows, matchClauses, updateS
 
   const matchCondition = matchClauses.join(" OR ");
 
-  const sql =
+  return (
     `MERGE INTO ${tableName} AS target ` +
     `USING (VALUES ${valueClauses.join(", ")}) AS source (${columns.join(", ")}) ` +
     `ON ${matchCondition} ` +
     `WHEN MATCHED THEN UPDATE SET ${updateSet} ` +
     `WHEN NOT MATCHED THEN INSERT (${columns.join(", ")}) ` +
-    `VALUES (${columns.map((col) => `source.${col}`).join(", ")})`;
-
-  return sql;
+    `VALUES (${columns.map((col) => `source.${col}`).join(", ")})`
+  );
 }
 
 function renderSqlLiteral(value, columnType) {

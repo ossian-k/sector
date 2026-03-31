@@ -195,6 +195,9 @@ static HardwareSerial Serial(0);
 #ifndef INPUT
 #define INPUT  0x01
 #endif
+#ifndef INPUT_PULLUP
+#define INPUT_PULLUP 0x05
+#endif
 #ifndef OUTPUT
 #define OUTPUT 0x03
 #endif
@@ -215,12 +218,17 @@ static bool _mock_attach_interrupt_called = false;
 
 struct _MockDigitalWriteCall { int pin; int value; };
 static _MockDigitalWriteCall _mock_digital_writes = { -1, -1 };
+static int _mock_digital_read_value = HIGH;
 
 inline void pinMode(int /*pin*/, int /*mode*/) {}
 
 inline void digitalWrite(int pin, int value) {
     _mock_digital_writes.pin   = pin;
     _mock_digital_writes.value = value;
+}
+
+inline int digitalRead(int /*pin*/) {
+    return _mock_digital_read_value;
 }
 
 inline int digitalPinToInterrupt(int pin) { return pin; }

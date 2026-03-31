@@ -9,6 +9,7 @@
 // service incrementally from the main loop.
 static U8G2_SSD1306_128X64_NONAME_1_HW_I2C u8g2(U8G2_R0, /* reset=*/ U8X8_PIN_NONE);
 static bool displayOk = false;
+bool displayEnabled = true;
 
 enum IncrementalScreen {
     SCREEN_NONE,
@@ -101,7 +102,11 @@ static void drawMainScreenFrame(const MainScreenState &state) {
                  !state.gpsOk ? " GPS" : "",
                  !state.imuOk ? " IMU" : "");
     } else if (state.bgSyncActive) {
-        snprintf(row3Buf, sizeof(row3Buf), "SYNCING... %uk rec", (unsigned)(state.recordsSynced / 1000));
+        if (state.recordsSynced >= 1000) {
+            snprintf(row3Buf, sizeof(row3Buf), "SYNCING... %uk rec", (unsigned)(state.recordsSynced / 1000));
+        } else {
+            snprintf(row3Buf, sizeof(row3Buf), "SYNCING...");
+        }
     } else {
         snprintf(row3Buf, sizeof(row3Buf), "SYNC %d done %d left", state.syncedCount, state.pendingCount);
     }
@@ -226,8 +231,22 @@ static void queueFrame(const IncrementalFrameState &frame) {
     hasPendingFrame = true;
 }
 
+static void resetFrameState() {
+    pendingFrame = makeEmptyFrame();
+    activeFrame = makeEmptyFrame();
+    hasPendingFrame = false;
+    renderInProgress = false;
+}
+
 static bool probeDisplayAddress() {
     Wire.beginTransmission(OLED_I2C_ADDR);
+    return Wire.endTransmission() == 0;
+}
+
+static bool sendDisplayCommand(uint8_t command) {
+    Wire.beginTransmission(OLED_I2C_ADDR);
+    Wire.write(0x00);
+    Wire.write(command);
     return Wire.endTransmission() == 0;
 }
 
@@ -246,12 +265,30 @@ bool initDisplay() {
     return true;
 }
 
+bool setDisplayPower(bool enabled) {
+    if (!displayOk) return false;
+
+    resetFrameState();
+
+    if (!enabled) {
+        return sendDisplayCommand(0xAE);
+    }
+
+    u8g2.setI2CAddress(OLED_I2C_ADDR << 1);
+    if (!u8g2.begin()) {
+        displayOk = false;
+        return false;
+    }
+    u8g2.setContrast(128);
+    return sendDisplayCommand(0xAF);
+}
+
 bool isDisplayAvailable() {
     return displayOk;
 }
 
 bool serviceDisplay() {
-    if (!displayOk) return false;
+    if (!displayOk || !displayEnabled) return false;
 
     if (!renderInProgress) {
         if (!hasPendingFrame) {
@@ -271,6 +308,7 @@ bool serviceDisplay() {
 }
 
 void displayBootSplash() {
+    if (!displayEnabled) return;
     renderBlocking(renderBootSplashFrame);
 }
 
@@ -280,7 +318,7 @@ void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
                        bool bgSyncActive, uint32_t recordsSynced,
                        bool imuOk, bool gpsOk,
                        float inputVoltage) {
-    if (!displayOk) return;
+    if (!displayOk || !displayEnabled) return;
 
     MainScreenState state = makeMainScreenState(
         satellites, fixType, elapsedSec,
@@ -302,7 +340,7 @@ void queueDisplayMainScreen(int satellites, int fixType, unsigned long elapsedSe
                             bool bgSyncActive, uint32_t recordsSynced,
                             bool imuOk, bool gpsOk,
                             float inputVoltage) {
-    if (!displayOk) return;
+    if (!displayOk || !displayEnabled) return;
 
     IncrementalFrameState frame = makeEmptyFrame();
     frame.screen = SCREEN_MAIN;
@@ -319,7 +357,7 @@ void queueDisplayMainScreen(int satellites, int fixType, unsigned long elapsedSe
 
 void displayBootSync(const char *wifiStatus, const char *currentFile,
                      int currentFileNum, int totalFiles) {
-    if (!displayOk) return;
+    if (!displayOk || !displayEnabled) return;
     bootSyncWifiStatus = wifiStatus;
     bootSyncCurrentFile = currentFile;
     bootSyncCurrentFileNum = currentFileNum;
@@ -328,20 +366,20 @@ void displayBootSync(const char *wifiStatus, const char *currentFile,
 }
 
 void displayWaitingForFix(int satellites) {
-    if (!displayOk) return;
+    if (!displayOk || !displayEnabled) return;
     waitingFixSatellites = satellites;
     renderBlocking(renderWaitingFixFrame);
 }
 
 void displayNoFix(int satellites) {
-    if (!displayOk) return;
+    if (!displayOk || !displayEnabled) return;
     activeFrame.screen = SCREEN_NO_FIX;
     activeFrame.satellites = satellites;
     renderBlocking(drawActiveIncrementalFrame);
 }
 
 void queueDisplayNoFix(int satellites) {
-    if (!displayOk) return;
+    if (!displayOk || !displayEnabled) return;
     IncrementalFrameState frame = makeEmptyFrame();
     frame.screen = SCREEN_NO_FIX;
     frame.satellites = satellites;
@@ -349,13 +387,13 @@ void queueDisplayNoFix(int satellites) {
 }
 
 void displayError(const char *errorMsg) {
-    if (!displayOk) return;
+    if (!displayOk || !displayEnabled) return;
     errorMessage = errorMsg;
     renderBlocking(renderErrorFrame);
 }
 
 void displayShutdown(float voltage) {
-    if (!displayOk) return;
+    if (!displayOk || !displayEnabled) return;
     shutdownVoltage = voltage;
     renderBlocking(renderShutdownFrame);
 }
