@@ -130,3 +130,15 @@ CREATE TABLE IF NOT EXISTS device_keys (
   aes_key_hex TEXT NOT NULL,
   created_at  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS sync_auth_challenges (
+  device_id   TEXT NOT NULL,
+  challenge   TEXT NOT NULL,
+  issued_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  expires_at  TEXT NOT NULL,
+  used_at     TEXT,
+  PRIMARY KEY (device_id, challenge)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_auth_challenges_expiry
+  ON sync_auth_challenges (expires_at, used_at);

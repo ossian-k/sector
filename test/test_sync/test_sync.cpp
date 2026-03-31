@@ -103,6 +103,17 @@ static void writeMockFile(const char* path, const char* content) {
     file.close();
 }
 
+static int findRequestIndex(const char* url, int occurrence = 0) {
+    int seen = 0;
+    for (int i = 0; i < _mock_http_request_count; i++) {
+        if (_mock_http_request_urls[i] == url) {
+            if (seen == occurrence) return i;
+            seen++;
+        }
+    }
+    return -1;
+}
+
 void setUp() {
     SD.reset();
     _mock_millis_val = 0;
@@ -131,7 +142,17 @@ void setUp() {
     _mock_client_response = "HTTP/1.1 200 OK\r\n\r\n";
     _mock_client_host = String();
     _mock_client_port = 0;
+    _mock_client_set_insecure_called = false;
+    _mock_client_set_ca_cert_called = false;
+    _mock_client_ca_cert_ptr = nullptr;
     _prefs_clear();
+    Preferences prefs;
+    prefs.begin(NVS_NAMESPACE, false);
+    prefs.putString(NVS_KEY_AES_KEY, "00112233445566778899aabbccddeeff");
+    prefs.end();
+    gAuthKeyLoaded = false;
+    gAuthKeyValid = false;
+    srand(1234);
     sdBusy = false;
 }
 
@@ -142,14 +163,32 @@ void test_sync_log_files_runs_session_put_commit_and_records_manifest() {
     setUnsyncedFiles({logPath});
     writeMockFile(logPath, "encrypted-bytes");
 
+    _mock_http_queue_response(200, "{\"challenge\":\"c1\"}");
     _mock_http_queue_response(200, "{\"session_id\":\"s1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-14.logenc\",\"object_key\":\"device-1/log/2026-03-18-14.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-14.logenc\"}]}");
+    _mock_http_queue_response(200, "{\"challenge\":\"c2\"}");
     _mock_http_queue_response(200, "{\"committed\":1}");
 
     int synced = syncLogFiles("device-1", "AA11", nullptr);
 
+    const int sessionRequestIndex = findRequestIndex(SYNC_SESSION_ENDPOINT);
+    const int commitRequestIndex = findRequestIndex(SYNC_COMMIT_ENDPOINT);
+
     TEST_ASSERT_EQUAL(1, synced);
+    TEST_ASSERT_EQUAL(4, _mock_http_request_count);
     TEST_ASSERT_TRUE(_mock_client_written.indexOf("PUT /device-1/log/2026-03-18-14.logenc HTTP/1.1") >= 0);
     TEST_ASSERT_TRUE(_mock_client_written.indexOf("encrypted-bytes") >= 0);
+    TEST_ASSERT_TRUE(sessionRequestIndex >= 0);
+    TEST_ASSERT_TRUE(commitRequestIndex >= 0);
+    TEST_ASSERT_EQUAL_STRING("device-1", _mock_http_get_request_header(sessionRequestIndex, "X-Device-Id").c_str());
+    TEST_ASSERT_EQUAL_STRING(SYNC_AUTH_VERSION, _mock_http_get_request_header(sessionRequestIndex, "X-Auth-Version").c_str());
+    TEST_ASSERT_EQUAL_STRING("c1", _mock_http_get_request_header(sessionRequestIndex, "X-Challenge").c_str());
+    TEST_ASSERT_TRUE(_mock_http_get_request_header(sessionRequestIndex, "X-Body-SHA256").length() > 0);
+    TEST_ASSERT_TRUE(_mock_http_get_request_header(sessionRequestIndex, "X-Signature").length() > 0);
+    TEST_ASSERT_EQUAL_STRING("c2", _mock_http_get_request_header(commitRequestIndex, "X-Challenge").c_str());
+    TEST_ASSERT_NOT_EQUAL(_mock_http_get_request_header(sessionRequestIndex, "X-Signature"),
+                          _mock_http_get_request_header(commitRequestIndex, "X-Signature"));
+    TEST_ASSERT_TRUE(_mock_client_set_ca_cert_called);
+    TEST_ASSERT_FALSE(_mock_client_set_insecure_called);
 
     File manifest = SD.open(getUploadManifestPath(), FILE_READ);
     TEST_ASSERT_TRUE((bool)manifest);
@@ -163,11 +202,13 @@ void test_sync_log_files_marks_already_committed_when_session_returns_no_put() {
     setUnsyncedFiles({logPath});
     writeMockFile(logPath, "ignored");
 
+    _mock_http_queue_response(200, "{\"challenge\":\"c3\"}");
     _mock_http_queue_response(200, "{\"session_id\":\"s2\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\"}]}");
 
     int synced = syncLogFiles("device-1", "AA11", nullptr);
 
     TEST_ASSERT_EQUAL(1, synced);
+    TEST_ASSERT_EQUAL(2, _mock_http_request_count);
     TEST_ASSERT_EQUAL_STRING("", _mock_client_written.c_str());
 
     File manifest = SD.open(getUploadManifestPath(), FILE_READ);
@@ -180,6 +221,7 @@ void test_sync_log_files_records_put_failure() {
     setUnsyncedFiles({logPath});
     writeMockFile(logPath, "encrypted-bytes");
 
+    _mock_http_queue_response(200, "{\"challenge\":\"c4\"}");
     _mock_http_queue_response(200, "{\"session_id\":\"s3\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-16.logenc\",\"object_key\":\"device-1/log/2026-03-18-16.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-16.logenc\"}]}");
     _mock_client_response = "HTTP/1.1 500 FAIL\r\n\r\n";
 
@@ -197,13 +239,31 @@ void test_sync_metrics_files_uses_same_control_plane() {
     setMetricsFiles({metricsPath});
     writeMockFile(metricsPath, "1,2,3");
 
+    _mock_http_queue_response(200, "{\"challenge\":\"m0\"}");
     _mock_http_queue_response(200, "{\"session_id\":\"m1\",\"uploads\":[{\"path\":\"/device-1/metrics/2026-03-18.metrics\",\"object_key\":\"device-1/metrics/2026-03-18.metrics\",\"put_url\":\"https://uploads.example.com/device-1/metrics/2026-03-18.metrics\"}]}");
+    _mock_http_queue_response(200, "{\"challenge\":\"m2\"}");
     _mock_http_queue_response(200, "{\"committed\":1}");
 
     int synced = syncMetricsFiles("device-1", "AA11");
 
     TEST_ASSERT_EQUAL(1, synced);
     TEST_ASSERT_TRUE(_mock_client_written.indexOf("1,2,3") >= 0);
+}
+
+void test_sync_fails_when_aes_key_missing() {
+    const char* logPath = "/device-1/log/2026-03-18-17.logenc";
+    setUnsyncedFiles({logPath});
+    writeMockFile(logPath, "encrypted-bytes");
+
+    Preferences prefs;
+    prefs.begin(NVS_NAMESPACE, false);
+    prefs.remove(NVS_KEY_AES_KEY);
+    prefs.end();
+
+    int synced = syncLogFiles("device-1", "AA11", nullptr);
+
+    TEST_ASSERT_EQUAL(0, synced);
+    TEST_ASSERT_EQUAL(0, _mock_http_request_count);
 }
 
 void test_connect_wifi_prefers_first_configured_network() {
@@ -265,7 +325,9 @@ void test_background_sync_excludes_active_log_and_commits_closed_file() {
     WiFiCredential networks[1] = { { "PhoneHotspot", "secret1" } };
     initBackgroundSync("device-1", "AA11", networks, 1);
 
+    _mock_http_queue_response(200, "{\"challenge\":\"bgc1\"}");
     _mock_http_queue_response(200, "{\"session_id\":\"bg1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
+    _mock_http_queue_response(200, "{\"challenge\":\"bgc2\"}");
     _mock_http_queue_response(200, "{\"committed\":1}");
 
     _mock_millis_val = 1;
@@ -304,6 +366,7 @@ void test_background_sync_aborts_when_motion_resumes() {
     WiFiCredential networks[1] = { { "PhoneHotspot", "secret1" } };
     initBackgroundSync("device-1", "AA11", networks, 1);
 
+    _mock_http_queue_response(200, "{\"challenge\":\"bgc3\"}");
     _mock_http_queue_response(200, "{\"session_id\":\"bg2\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
 
     _mock_millis_val = 1;
@@ -339,6 +402,7 @@ int main(int, char**) {
     RUN_TEST(test_sync_log_files_marks_already_committed_when_session_returns_no_put);
     RUN_TEST(test_sync_log_files_records_put_failure);
     RUN_TEST(test_sync_metrics_files_uses_same_control_plane);
+    RUN_TEST(test_sync_fails_when_aes_key_missing);
     RUN_TEST(test_connect_wifi_prefers_first_configured_network);
     RUN_TEST(test_connect_wifi_returns_false_when_all_attempts_fail);
     RUN_TEST(test_connect_wifi_tries_next_network_when_first_fails);

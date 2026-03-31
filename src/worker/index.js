@@ -17,6 +17,10 @@ import {
   handleSyncCommit,
   handleUploadQueue,
 } from "./upload.js";
+import {
+  issueSyncChallenge,
+  verifySignedSyncRequest,
+} from "./auth.js";
 
 
 export default {
@@ -35,7 +39,8 @@ export default {
       if (request.method !== "POST") {
         return new Response("Method Not Allowed", { status: 405 });
       }
-      if (!checkAuth(request, env)) {
+      const auth = await verifySignedSyncRequest(request, env);
+      if (!auth.ok) {
         return new Response("Unauthorized", { status: 401 });
       }
       return handleSyncSession(request, env);
@@ -45,10 +50,18 @@ export default {
       if (request.method !== "POST") {
         return new Response("Method Not Allowed", { status: 405 });
       }
-      if (!checkAuth(request, env)) {
+      const auth = await verifySignedSyncRequest(request, env);
+      if (!auth.ok) {
         return new Response("Unauthorized", { status: 401 });
       }
       return handleSyncCommit(request, env);
+    }
+
+    if (url.pathname === "/sync/challenge") {
+      if (request.method !== "POST") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      return issueSyncChallenge(request, env);
     }
 
     if (url.pathname === "/sync") {
@@ -78,17 +91,6 @@ export default {
     return new Response("Not Found", { status: 404 });
   },
 };
-
-// ---------------------------------------------------------------------------
-// Auth
-//
-// If env.API_KEY is set, require a matching X-API-Key header on all POST
-// requests. If env.API_KEY is not set, all requests are accepted (dev mode).
-// ---------------------------------------------------------------------------
-function checkAuth(request, env) {
-  if (!env.API_KEY) return true;
-  return request.headers.get("X-API-Key") === env.API_KEY;
-}
 
 // ---------------------------------------------------------------------------
 // decomposeG

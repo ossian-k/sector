@@ -137,7 +137,10 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 // ── Sync endpoint (update with your Cloudflare Worker URL) ──────────
 #define SYNC_SESSION_ENDPOINT "https://sector.example.workers.dev/sync/session"
 #define SYNC_COMMIT_ENDPOINT  "https://sector.example.workers.dev/sync/commit"
-#define SYNC_API_KEY        ""      // Optional Cloudflare Worker API key
+#define SYNC_CHALLENGE_ENDPOINT "https://sector.example.workers.dev/sync/challenge"
+#define SYNC_AUTH_VERSION   "v1"
+#define SYNC_AUTH_CONTEXT   "sector-sync-auth-v1"
+#define SYNC_AUTH_CHALLENGE_TTL_S 300
 
 // ── NVS Namespace ───────────────────────────────────────────────────
 #define NVS_NAMESPACE       "sector"

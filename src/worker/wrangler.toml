@@ -30,7 +30,6 @@ queue = "sector-upload-ingest"
 queue = "sector-upload-ingest"
 
 # Secrets — set via `wrangler secret put` (never add values here):
-#   API_KEY              — optional: protects /sync and /metrics ingest endpoints
 #   R2_ACCOUNT_ID        — Cloudflare account ID used for direct R2 presigned URLs
 #   R2_ACCESS_KEY_ID     — R2 S3 API access key ID
 #   R2_SECRET_ACCESS_KEY — R2 S3 API secret access key

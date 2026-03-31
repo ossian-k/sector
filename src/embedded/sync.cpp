@@ -8,11 +8,254 @@
 #include <SD.h>
 #include <Preferences.h>
 #include <ctype.h>
+#include <stdint.h>
 #ifndef UNIT_TEST
 #include <esp_system.h>
 #endif
 
 namespace {
+
+#ifndef UNIT_TEST
+extern const uint8_t sync_root_ca_start[] asm("_binary_data_cert_cacert_pem_start");
+#else
+static const char sync_root_ca_pem[] = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
+#endif
+
+struct Sha256Context {
+    uint32_t state[8];
+    uint64_t bitLen = 0;
+    uint8_t buffer[64];
+    size_t bufferLen = 0;
+};
+
+static const uint32_t kSha256RoundConstants[64] = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+
+struct SignedRequestContext {
+    String deviceId;
+    String challenge;
+    String bodyHashHex;
+    String signatureHex;
+};
+
+static bool gAuthKeyLoaded = false;
+static bool gAuthKeyValid = false;
+static uint8_t gAuthKey[32] = {};
+
+static uint32_t rotr32(uint32_t value, uint32_t bits) {
+    return (value >> bits) | (value << (32U - bits));
+}
+
+static void sha256Transform(Sha256Context &ctx, const uint8_t *chunk) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)chunk[i * 4] << 24) |
+               ((uint32_t)chunk[i * 4 + 1] << 16) |
+               ((uint32_t)chunk[i * 4 + 2] << 8) |
+               (uint32_t)chunk[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        const uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint32_t a = ctx.state[0];
+    uint32_t b = ctx.state[1];
+    uint32_t c = ctx.state[2];
+    uint32_t d = ctx.state[3];
+    uint32_t e = ctx.state[4];
+    uint32_t f = ctx.state[5];
+    uint32_t g = ctx.state[6];
+    uint32_t h = ctx.state[7];
+
+    for (int i = 0; i < 64; i++) {
+        const uint32_t s1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t temp1 = h + s1 + ch + kSha256RoundConstants[i] + w[i];
+        const uint32_t s0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t temp2 = s0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+
+    ctx.state[0] += a;
+    ctx.state[1] += b;
+    ctx.state[2] += c;
+    ctx.state[3] += d;
+    ctx.state[4] += e;
+    ctx.state[5] += f;
+    ctx.state[6] += g;
+    ctx.state[7] += h;
+}
+
+static void sha256Init(Sha256Context &ctx) {
+    ctx.state[0] = 0x6a09e667U;
+    ctx.state[1] = 0xbb67ae85U;
+    ctx.state[2] = 0x3c6ef372U;
+    ctx.state[3] = 0xa54ff53aU;
+    ctx.state[4] = 0x510e527fU;
+    ctx.state[5] = 0x9b05688cU;
+    ctx.state[6] = 0x1f83d9abU;
+    ctx.state[7] = 0x5be0cd19U;
+    ctx.bitLen = 0;
+    ctx.bufferLen = 0;
+}
+
+static void sha256Update(Sha256Context &ctx, const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        ctx.buffer[ctx.bufferLen++] = data[i];
+        if (ctx.bufferLen == 64) {
+            sha256Transform(ctx, ctx.buffer);
+            ctx.bitLen += 512;
+            ctx.bufferLen = 0;
+        }
+    }
+}
+
+static void sha256Final(Sha256Context &ctx, uint8_t out[32]) {
+    ctx.bitLen += (uint64_t)ctx.bufferLen * 8ULL;
+    ctx.buffer[ctx.bufferLen++] = 0x80;
+    if (ctx.bufferLen > 56) {
+        while (ctx.bufferLen < 64) ctx.buffer[ctx.bufferLen++] = 0x00;
+        sha256Transform(ctx, ctx.buffer);
+        ctx.bufferLen = 0;
+    }
+    while (ctx.bufferLen < 56) ctx.buffer[ctx.bufferLen++] = 0x00;
+    for (int i = 7; i >= 0; i--) {
+        ctx.buffer[ctx.bufferLen++] = (uint8_t)((ctx.bitLen >> (i * 8)) & 0xffU);
+    }
+    sha256Transform(ctx, ctx.buffer);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (uint8_t)((ctx.state[i] >> 24) & 0xffU);
+        out[i * 4 + 1] = (uint8_t)((ctx.state[i] >> 16) & 0xffU);
+        out[i * 4 + 2] = (uint8_t)((ctx.state[i] >> 8) & 0xffU);
+        out[i * 4 + 3] = (uint8_t)(ctx.state[i] & 0xffU);
+    }
+}
+
+static void sha256Bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
+    Sha256Context ctx;
+    sha256Init(ctx);
+    sha256Update(ctx, data, len);
+    sha256Final(ctx, out);
+}
+
+static void hmacSha256(const uint8_t *key, size_t keyLen, const uint8_t *data, size_t dataLen, uint8_t out[32]) {
+    uint8_t keyBlock[64];
+    memset(keyBlock, 0, sizeof(keyBlock));
+    if (keyLen > 64) {
+        sha256Bytes(key, keyLen, keyBlock);
+    } else if (keyLen > 0) {
+        memcpy(keyBlock, key, keyLen);
+    }
+
+    uint8_t innerPad[64];
+    uint8_t outerPad[64];
+    for (int i = 0; i < 64; i++) {
+        innerPad[i] = (uint8_t)(keyBlock[i] ^ 0x36U);
+        outerPad[i] = (uint8_t)(keyBlock[i] ^ 0x5cU);
+    }
+
+    uint8_t innerHash[32];
+    Sha256Context innerCtx;
+    sha256Init(innerCtx);
+    sha256Update(innerCtx, innerPad, sizeof(innerPad));
+    sha256Update(innerCtx, data, dataLen);
+    sha256Final(innerCtx, innerHash);
+
+    Sha256Context outerCtx;
+    sha256Init(outerCtx);
+    sha256Update(outerCtx, outerPad, sizeof(outerPad));
+    sha256Update(outerCtx, innerHash, sizeof(innerHash));
+    sha256Final(outerCtx, out);
+}
+
+static String bytesToHex(const uint8_t *data, size_t len) {
+    static const char *hex = "0123456789abcdef";
+    String out;
+    out.reserve(len * 2);
+    for (size_t i = 0; i < len; i++) {
+        out += hex[(data[i] >> 4) & 0x0f];
+        out += hex[data[i] & 0x0f];
+    }
+    return out;
+}
+
+static bool parseHexBytes(const String &hex, uint8_t *out, size_t outLen) {
+    if ((hex.length() != (outLen * 2)) || out == nullptr) return false;
+    auto hexVal = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+        if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+        return -1;
+    };
+    for (size_t i = 0; i < outLen; i++) {
+        int hi = hexVal(hex[i * 2]);
+        int lo = hexVal(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static void configureSecureClient(WiFiClientSecure &client) {
+#ifndef UNIT_TEST
+    client.setCACert(reinterpret_cast<const char *>(sync_root_ca_start));
+#else
+    client.setCACert(sync_root_ca_pem);
+#endif
+}
+
+static bool loadAuthKey() {
+    if (gAuthKeyLoaded) return gAuthKeyValid;
+
+    gAuthKeyLoaded = true;
+    gAuthKeyValid = false;
+    Preferences prefs;
+    prefs.begin(NVS_NAMESPACE, true);
+    const String aesKeyHex = prefs.getString(NVS_KEY_AES_KEY, "");
+    prefs.end();
+    if (aesKeyHex.length() != 32) {
+        Serial.println("Sync auth init failed: AES key missing or invalid length");
+        return false;
+    }
+
+    uint8_t aesKeyBytes[ENCRYPTION_KEY_LEN];
+    if (!parseHexBytes(aesKeyHex, aesKeyBytes, sizeof(aesKeyBytes))) {
+        Serial.println("Sync auth init failed: AES key hex parse failed");
+        return false;
+    }
+
+    hmacSha256(aesKeyBytes, sizeof(aesKeyBytes),
+               reinterpret_cast<const uint8_t *>(SYNC_AUTH_CONTEXT),
+               strlen(SYNC_AUTH_CONTEXT),
+               gAuthKey);
+    gAuthKeyValid = true;
+    return true;
+}
+
+static String computeSha256Hex(const String &body) {
+    uint8_t digest[32];
+    sha256Bytes(reinterpret_cast<const uint8_t *>(body.c_str()), body.length(), digest);
+    return bytesToHex(digest, sizeof(digest));
+}
 
 enum UploadState {
     UPLOAD_PENDING,
@@ -237,19 +480,78 @@ static void recordFailure(UploadEntry &entry, const String &error) {
 
 static void addJsonHeaders(HTTPClient &http) {
     http.addHeader("Content-Type", "application/json");
-    if (String(SYNC_API_KEY).length() > 0) {
-        http.addHeader("X-API-Key", SYNC_API_KEY);
-    }
 }
 
-static int postJson(const String &url, const String &body, String *responseBody) {
+static bool requestChallenge(const String &deviceId, String &challengeOut) {
+    const String body = String("{\"device_id\":\"") + escapeJson(deviceId) + "\"}";
     WiFiClientSecure client;
-    client.setInsecure();
+    configureSecureClient(client);
+
+    HTTPClient http;
+    http.begin(client, SYNC_CHALLENGE_ENDPOINT);
+    http.setTimeout(SYNC_HTTP_TIMEOUT_MS);
+    addJsonHeaders(http);
+
+    int code = http.POST(reinterpret_cast<uint8_t *>(const_cast<char *>(body.c_str())), body.length());
+    const String response = http.getString();
+    http.end();
+    if (code != 200) {
+        Serial.printf("Sync auth challenge failed for %s: HTTP %d\n", deviceId.c_str(), code);
+        return false;
+    }
+    if (!extractJsonString(response, "challenge", challengeOut)) {
+        Serial.printf("Sync auth challenge parse failed for %s\n", deviceId.c_str());
+        return false;
+    }
+    return true;
+}
+
+static bool buildSignedRequestContext(const String &deviceId, const String &path,
+                                      const String &body, SignedRequestContext &ctxOut) {
+    if (!loadAuthKey()) {
+        return false;
+    }
+
+    ctxOut = SignedRequestContext();
+    ctxOut.deviceId = deviceId;
+    ctxOut.bodyHashHex = computeSha256Hex(body);
+    if (!requestChallenge(deviceId, ctxOut.challenge)) {
+        return false;
+    }
+
+    const String canonical = String(SYNC_AUTH_VERSION) + "\nPOST\n" + path +
+                             "\n" + deviceId + "\n" + ctxOut.challenge +
+                             "\n" + ctxOut.bodyHashHex;
+    uint8_t signature[32];
+    hmacSha256(gAuthKey, sizeof(gAuthKey),
+               reinterpret_cast<const uint8_t *>(canonical.c_str()), canonical.length(),
+               signature);
+    ctxOut.signatureHex = bytesToHex(signature, sizeof(signature));
+    return true;
+}
+
+static int postJson(const String &url, const String &path, const String &deviceId,
+                    const String &body, String *responseBody, bool requireAuth = true) {
+    WiFiClientSecure client;
+    configureSecureClient(client);
 
     HTTPClient http;
     http.begin(client, url);
     http.setTimeout(SYNC_HTTP_TIMEOUT_MS);
     addJsonHeaders(http);
+
+    if (requireAuth) {
+        SignedRequestContext requestContext;
+        if (!buildSignedRequestContext(deviceId, path, body, requestContext)) {
+            if (responseBody != nullptr) *responseBody = "";
+            return -1;
+        }
+        http.addHeader("X-Auth-Version", SYNC_AUTH_VERSION);
+        http.addHeader("X-Device-Id", requestContext.deviceId);
+        http.addHeader("X-Challenge", requestContext.challenge);
+        http.addHeader("X-Body-SHA256", requestContext.bodyHashHex);
+        http.addHeader("X-Signature", requestContext.signatureHex);
+    }
 
     int code = http.POST(reinterpret_cast<uint8_t *>(const_cast<char *>(body.c_str())), body.length());
     if (responseBody != nullptr) {
@@ -272,7 +574,7 @@ static bool requestUploadAssignment(const String &deviceId, const String &mac,
                   ",\"mtime_epoch\":0}]}";
 
     String response;
-    int code = postJson(SYNC_SESSION_ENDPOINT, body, &response);
+    int code = postJson(SYNC_SESSION_ENDPOINT, "/sync/session", deviceId, body, &response);
     if (code != 200) {
         Serial.printf("Sync %s session request failed for %s: HTTP %d\n",
                       entry.type.c_str(), entry.path.c_str(), code);
@@ -337,7 +639,7 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) 
                   filePath.c_str(), getFreeHeapBytes());
 
     WiFiClientSecure client;
-    client.setInsecure();
+    configureSecureClient(client);
     unsigned long connectStartMs = millis();
     if (!client.connect(host.c_str(), port)) {
         Serial.printf("Sync TLS connect failed for %s\n", filePath.c_str());
@@ -433,7 +735,7 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
     body += "]}";
 
     String response;
-    int code = postJson(SYNC_SESSION_ENDPOINT, body, &response);
+    int code = postJson(SYNC_SESSION_ENDPOINT, "/sync/session", deviceId, body, &response);
     if (code != 200) {
         for (int i = 0; i < entryCount; i++) {
             UploadEntry &entry = *entries[i];
@@ -493,7 +795,7 @@ static bool commitUploadBatch(const String &deviceId, const String &type, Upload
     }
     body += "]}";
 
-    int code = postJson(SYNC_COMMIT_ENDPOINT, body, nullptr);
+    int code = postJson(SYNC_COMMIT_ENDPOINT, "/sync/commit", deviceId, body, nullptr);
     if (code != 200) {
         for (int i = 0; i < entryCount; i++) {
             Serial.printf("Sync %s commit failed for %s: HTTP %d\n",
@@ -1029,7 +1331,7 @@ void syncTick() {
                 startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
                 return;
             }
-            gBgSync.client.setInsecure();
+            configureSecureClient(gBgSync.client);
             if (!gBgSync.client.connect(gBgSync.putHost.c_str(), gBgSync.putPort)) {
                 markPendingFailure("put_connect_failed");
                 startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));

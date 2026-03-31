@@ -133,7 +133,6 @@ wrangler queues create sector-upload-ingest
 wrangler d1 migrations apply sector-prod-db
 
 # Set Worker secrets
-wrangler secret put API_KEY
 wrangler secret put R2_ACCOUNT_ID
 wrangler secret put R2_ACCESS_KEY_ID
 wrangler secret put R2_SECRET_ACCESS_KEY
@@ -160,10 +159,11 @@ Current bindings from [`src/worker/wrangler.toml`](src/worker/wrangler.toml):
 
 | Method | Path | Body | Auth |
 |---|---|---|---|
-| POST | `/sync/session` | JSON manifest of closed `.logenc` and `.metrics` files | `X-API-Key` when `API_KEY` is set |
+| POST | `/sync/challenge` | JSON `{device_id}` | none; returns one-time challenge |
+| POST | `/sync/session` | JSON manifest of closed `.logenc` and `.metrics` files | HMAC headers derived from the device AES key |
 | PUT | presigned R2 URL | Raw file bytes | query-string signature |
-| POST | `/sync/commit` | JSON list of uploaded files | `X-API-Key` when `API_KEY` is set |
-| POST | `/metrics` | Single metrics CSV line | `X-API-Key` when `API_KEY` is set |
+| POST | `/sync/commit` | JSON list of uploaded files | HMAC headers derived from the device AES key |
+| POST | `/metrics` | Single metrics CSV line | legacy endpoint; no longer used by firmware |
 | POST | `/query` | SQL string (`text/plain`) | `X-Query-Password` |
 
 Signed upload URLs returned by `/sync/session` currently expire 15 minutes after issuance. The Worker signs them for a specific R2 object key; `/sync/commit` still verifies the uploaded object exists and matches the expected size before queueing ingest. The Worker no longer exposes a proxied `/upload/...` compatibility endpoint.

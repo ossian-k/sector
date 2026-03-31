@@ -8,10 +8,17 @@ static String _mock_client_written = {};
 static String _mock_client_response = "HTTP/1.1 200 OK\r\n\r\n";
 static bool   _mock_client_connected = false;
 static size_t _mock_client_response_pos = 0;
+static bool   _mock_client_set_insecure_called = false;
+static bool   _mock_client_set_ca_cert_called = false;
+static const char* _mock_client_ca_cert_ptr = nullptr;
 
 class WiFiClientSecure {
 public:
-    void setInsecure() {}
+    void setInsecure() { _mock_client_set_insecure_called = true; }
+    void setCACert(const char* cert) {
+        _mock_client_set_ca_cert_called = (cert != nullptr);
+        _mock_client_ca_cert_ptr = cert;
+    }
 
     bool connect(const char* host, uint16_t port) {
         _mock_client_host = host;
