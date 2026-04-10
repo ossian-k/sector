@@ -1,7 +1,7 @@
 # GPS Data Logger — Carrier Board Connection List
 ## For EasyEDA Schematic Entry
 ### v2.1 | March 2026
-### ESP32-C3 Super Mini + BMI160 + SSD1315 OLED + NEO-M8N
+### ESP32-C3 Super Mini + BMI160 + SSD1315 OLED + RushFPV GNSS Pro (M10050)
 
 ---
 
@@ -12,7 +12,7 @@
   Pin pitch: 2.54mm, row spacing: ~15.2mm (verify with your board)
 
 ### Module Connectors
-- J2: 1x4 Female Header — GPS module (NEO-M8N): VCC, GND, TX, RX
+- J2: 1x4 Female Header — GPS module (RushFPV GNSS Pro / M10050): VCC, GND, TX, RX
 - J3: 1x6 Female Header — SD card breakout: VCC, GND, CS, MOSI, MISO, CLK
 - J4: 1x8 Female Header — BMI160 (GY-BMI160): VCC, GND, SCL, SDA, (4x NC)
 - J5: 1x4 Female Header — SSD1315 OLED: VCC, GND, SCL, SDA
@@ -77,7 +77,7 @@ Connect to:
   - J4 pin 5 (XDA) → No connect
   - J4 pin 6 (XCL) → No connect
   - J4 pin 7 (ADO) → No connect (floats to 0x68 default)
-  - J4 pin 8 (INT) → No connect (FIFO polling, not interrupt)
+  - J4 pin 8 (INT) → No connect (main-loop polling, not interrupt)
 
 ### SSD1315 OLED I2C (left side of board)
   - J5 pin 1 (VCC) → 3V3 rail
@@ -100,7 +100,7 @@ Connect to:
 
 Note: The C3 Super Mini has 16 pins total (2 rows of 8).
 Match by GPIO number — verify against YOUR board's silkscreen.
-GPIO 8 = onboard blue LED (active LOW).
+GPIO 8 = WS2812-class RGB status LED data pin.
 GPIO 9 = BOOT button — do not use.
 GPIO 2 = strapping pin — avoid for general use.
 USB serial uses native USB (GPIO 18/19 internal) — not broken out.
@@ -120,9 +120,9 @@ USB serial uses native USB (GPIO 18/19 internal) — not broken out.
 ### Right Header (typical, top to bottom)
 | Pin | Label   | GPIO | Connects To                |
 |-----|---------|------|----------------------------|
-| 1   | GPIO 10 | 10   | (unused — spare)           |
+| 1   | GPIO 10 | 10   | Display switch input       |
 | 2   | GPIO 9  | 9    | (BOOT button — do not use) |
-| 3   | GPIO 8  | 8    | Onboard LED (active LOW)   |
+| 3   | GPIO 8  | 8    | RGB status LED data        |
 | 4   | GPIO 7  | 7    | SD CS                      |
 | 5   | GPIO 6  | 6    | SD MOSI                    |
 | 6   | GPIO 5  | 5    | SD MISO                    |
@@ -186,7 +186,7 @@ For each breakout module:
   - Two mounting holes on right edge
   - Use BOTH standoffs
 
-### NEO-M8N GPS
+### RushFPV GNSS Pro / M10050 GPS
   - Varies by manufacturer
   - If mounting holes exist, add matching standoffs
   - If no holes, use 3M VHB foam tape under antenna end

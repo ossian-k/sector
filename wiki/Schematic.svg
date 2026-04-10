@@ -15,7 +15,7 @@
   </style>
 
   <text x="400" y="22" text-anchor="middle" class="label-b" font-size="14">GPS Data Logger — Carrier Board Schematic v2.1</text>
-  <text x="400" y="38" text-anchor="middle" class="note">ESP32-C3 Super Mini + NEO-M8N + BMI160 + SSD1315 + SD Card | March 2026</text>
+  <text x="400" y="38" text-anchor="middle" class="note">ESP32-C3 Super Mini + M10050 + BMI160 + SSD1315 + SD Card | March 2026</text>
 
   <!-- ══════════════ LEGEND ══════════════ -->
   <rect x="20" y="52" width="760" height="32" fill="none" stroke="#ddd" stroke-width="0.5" rx="4"/>
@@ -72,7 +72,7 @@
 
   <!-- ══════════════ GPS MODULE (left, upper) ══════════════ -->
   <rect x="30" y="220" width="140" height="80" class="comp"/>
-  <text x="100" y="243" text-anchor="middle" class="label-b">NEO-M8N</text>
+  <text x="100" y="243" text-anchor="middle" class="label-b">M10050</text>
   <text x="100" y="256" text-anchor="middle" class="val">GPS 10Hz</text>
 
   <text x="155" y="275" text-anchor="end" class="note">TX</text>

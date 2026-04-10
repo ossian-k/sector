@@ -55,7 +55,6 @@ static unsigned long displaySwitchLastTransitionMs = 0;
 static int currentYear = 0;
 static uint8_t currentMonth = 0, currentDay = 0, currentHour = 0;
 
-static constexpr uint8_t DISPLAY_SWITCH_PIN = 10;
 static constexpr unsigned long DISPLAY_SWITCH_DEBOUNCE_MS = 50;
 
 static void formatNonUbxHex(const GPSDebugStats &stats, char *out, size_t outLen) {

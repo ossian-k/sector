@@ -63,12 +63,12 @@ struct GPSWatchdogResult {
     bool gps_available;
 };
 
-// Initialise GPS on the dedicated GPS UART at 9600 baud
+// Initialise GPS on the dedicated GPS UART at the configured control baud.
 // Returns false if no data received within a brief check
 bool initGPS();
 
 // Configure the selected production GPS profile.
-// Current production profile: 9600 baud, 10Hz, UBX-NAV-PVT only.
+// Current production profile: 115200 baud, 10Hz, UBX-NAV-PVT plus UBX-NAV-DOP.
 bool configureGPS10Hz();
 
 // Read available UBX data from GPS and populate record with the latest solution.

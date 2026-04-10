@@ -9,10 +9,24 @@ static constexpr uint8_t UBX_SYNC_2 = 0x62;
 static constexpr uint8_t UBX_CLASS_ACK = 0x05;
 static constexpr uint8_t UBX_ID_ACK_NAK = 0x00;
 static constexpr uint8_t UBX_ID_ACK_ACK = 0x01;
-static constexpr uint8_t UBX_CLASS_NMEA = 0xF0;
 static constexpr uint8_t UBX_CLASS_NAV = 0x01;
 static constexpr uint8_t UBX_ID_NAV_DOP = 0x04;
 static constexpr uint8_t UBX_ID_NAV_PVT = 0x07;
+static constexpr uint8_t UBX_CLASS_CFG = 0x06;
+static constexpr uint8_t UBX_ID_CFG_VALSET = 0x8A;
+static constexpr uint8_t UBX_VALSET_VERSION = 0x00;
+static constexpr uint8_t UBX_VALSET_LAYER_RAM = 0x01;
+static constexpr uint8_t UBX_VALSET_TRANSACTION_NONE = 0x00;
+static constexpr uint32_t UBX_CFG_KEY_RATE_MEAS = 0x30210001UL;
+static constexpr uint32_t UBX_CFG_KEY_MSGOUT_UBX_NAV_PVT_UART1 = 0x20910007UL;
+static constexpr uint32_t UBX_CFG_KEY_MSGOUT_UBX_NAV_DOP_UART1 = 0x20910039UL;
+static constexpr uint32_t UBX_CFG_KEY_MSGOUT_NMEA_GGA_UART1 = 0x209100BBUL;
+static constexpr uint32_t UBX_CFG_KEY_MSGOUT_NMEA_GLL_UART1 = 0x209100CAUL;
+static constexpr uint32_t UBX_CFG_KEY_MSGOUT_NMEA_GSA_UART1 = 0x209100C0UL;
+static constexpr uint32_t UBX_CFG_KEY_MSGOUT_NMEA_GSV_UART1 = 0x209100C5UL;
+static constexpr uint32_t UBX_CFG_KEY_MSGOUT_NMEA_RMC_UART1 = 0x209100ACUL;
+static constexpr uint32_t UBX_CFG_KEY_MSGOUT_NMEA_VTG_UART1 = 0x209100B1UL;
+static constexpr uint32_t UBX_CFG_KEY_INFMSG_NMEA_UART1 = 0x20920007UL;
 static constexpr uint8_t NAV_PVT_VALID_DATE = 0x01;
 static constexpr uint8_t NAV_PVT_VALID_TIME = 0x02;
 static constexpr uint8_t NAV_PVT_FLAG_GNSSFIXOK = 0x01;
@@ -73,45 +87,15 @@ struct GPSProfileResult {
 };
 
 static const GPSProfile GPS_PRODUCTION_PROFILE = {
-    "prod_9600_10Hz_PVT",
+    "prod_115200_10Hz_PVT_DOP",
     GPS_BAUD,
     100,
     1,
-    0,
+    1,
     false
 };
 
 static bool configureGPSProfile(const GPSProfile &profile);
-
-// UBX-CFG-PRT: switch UART1 to 115200 baud, 8N1, UBX+NMEA input, UBX-only output.
-// Keeping NMEA enabled on output allows boot/runtime ASCII chatter (for example NMEA-TXT)
-// to reappear on the GPS line even though the parser only accepts UBX.
-static const uint8_t UBX_CFG_PRT_115200[] = {
-    0xB5, 0x62,
-    0x06, 0x00,
-    0x14, 0x00,
-    0x01,
-    0x00,
-    0x00, 0x00,
-    0xC0, 0x08, 0x00, 0x00,
-    0x00, 0xC2, 0x01, 0x00,
-    0x07, 0x00,
-    0x01, 0x00,
-    0x00, 0x00,
-    0x00, 0x00,
-    0xB0, 0x7E
-};
-
-// UBX-CFG-RATE command: measRate=100ms (10Hz), navRate=1, timeRef=UTC
-static const uint8_t UBX_CFG_RATE_10HZ[] = {
-    0xB5, 0x62,
-    0x06, 0x08,
-    0x06, 0x00,
-    0x64, 0x00,
-    0x01, 0x00,
-    0x01, 0x00,
-    0x7A, 0x12
-};
 
 static void flushGPSInput() {
     while (GPSSerial.available() > 0) {
@@ -134,6 +118,18 @@ static void appendUbxChecksum(uint8_t *buf, size_t payloadLen) {
 
 static uint16_t readLeU2(const uint8_t *buf, size_t offset) {
     return (uint16_t)buf[offset] | ((uint16_t)buf[offset + 1] << 8);
+}
+
+static void writeLeU2(uint8_t *buf, size_t offset, uint16_t value) {
+    buf[offset] = (uint8_t)(value & 0xFF);
+    buf[offset + 1] = (uint8_t)(value >> 8);
+}
+
+static void writeLeU4(uint8_t *buf, size_t offset, uint32_t value) {
+    buf[offset] = (uint8_t)(value & 0xFF);
+    buf[offset + 1] = (uint8_t)((value >> 8) & 0xFF);
+    buf[offset + 2] = (uint8_t)((value >> 16) & 0xFF);
+    buf[offset + 3] = (uint8_t)((value >> 24) & 0xFF);
 }
 
 static uint32_t readLeU4(const uint8_t *buf, size_t offset) {
@@ -320,29 +316,51 @@ static void sendUbxCommandNoAck(const uint8_t *command, size_t len) {
     GPSSerial.flush();
 }
 
-static bool sendCfgMsgRate(uint8_t msgClass, uint8_t msgId, uint8_t rate) {
-    uint8_t cmd[11] = {
+static bool sendUbxCommandAndWaitForAckWithRetry(const uint8_t *command, size_t len,
+                                                 uint8_t attempts = 3,
+                                                 unsigned long retryDelayMs = 100) {
+    for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
+        if (sendUbxCommandAndWaitForAck(command, len)) {
+            return true;
+        }
+        if (attempt + 1 < attempts) {
+            delay(retryDelayMs);
+            flushGPSInput();
+        }
+    }
+    return false;
+}
+
+static bool sendValsetU1(uint32_t keyId, uint8_t value) {
+    uint8_t cmd[17] = {
         UBX_SYNC_1, UBX_SYNC_2,
-        0x06, 0x01,
-        0x03, 0x00,
-        msgClass, msgId, rate,
+        UBX_CLASS_CFG, UBX_ID_CFG_VALSET,
+        0x09, 0x00,
+        UBX_VALSET_VERSION, UBX_VALSET_LAYER_RAM,
+        UBX_VALSET_TRANSACTION_NONE, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        value,
         0x00, 0x00
     };
-    appendUbxChecksum(cmd, 3);
+    writeLeU4(cmd, 10, keyId);
+    appendUbxChecksum(cmd, 9);
     return sendUbxCommandAndWaitForAck(cmd, sizeof(cmd));
 }
 
-static bool sendCfgRate(uint16_t measRateMs, uint16_t navRate = 1, uint16_t timeRef = 1) {
-    uint8_t cmd[14] = {
+static bool sendValsetU2(uint32_t keyId, uint16_t value) {
+    uint8_t cmd[18] = {
         UBX_SYNC_1, UBX_SYNC_2,
-        0x06, 0x08,
-        0x06, 0x00,
-        (uint8_t)(measRateMs & 0xFF), (uint8_t)(measRateMs >> 8),
-        (uint8_t)(navRate & 0xFF),    (uint8_t)(navRate >> 8),
-        (uint8_t)(timeRef & 0xFF),    (uint8_t)(timeRef >> 8),
+        UBX_CLASS_CFG, UBX_ID_CFG_VALSET,
+        0x0A, 0x00,
+        UBX_VALSET_VERSION, UBX_VALSET_LAYER_RAM,
+        UBX_VALSET_TRANSACTION_NONE, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
         0x00, 0x00
     };
-    appendUbxChecksum(cmd, 6);
+    writeLeU4(cmd, 10, keyId);
+    writeLeU2(cmd, 14, value);
+    appendUbxChecksum(cmd, 10);
     return sendUbxCommandAndWaitForAck(cmd, sizeof(cmd));
 }
 
@@ -372,18 +390,39 @@ static bool sendCfgPrtUart(unsigned long baudRate, uint16_t inProtoMask, uint16_
     return true;
 }
 
-static bool sendCfgMsgRateWithRetry(uint8_t msgClass, uint8_t msgId, uint8_t rate,
-                                    uint8_t attempts = 3, unsigned long retryDelayMs = 75) {
-    for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
-        if (sendCfgMsgRate(msgClass, msgId, rate)) {
-            return true;
-        }
-        if (attempt + 1 < attempts) {
-            delay(retryDelayMs);
-            flushGPSInput();
-        }
-    }
-    return false;
+static bool sendValsetU1WithRetry(uint32_t keyId, uint8_t value,
+                                  uint8_t attempts = 3, unsigned long retryDelayMs = 100) {
+    uint8_t cmd[17] = {
+        UBX_SYNC_1, UBX_SYNC_2,
+        UBX_CLASS_CFG, UBX_ID_CFG_VALSET,
+        0x09, 0x00,
+        UBX_VALSET_VERSION, UBX_VALSET_LAYER_RAM,
+        UBX_VALSET_TRANSACTION_NONE, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        value,
+        0x00, 0x00
+    };
+    writeLeU4(cmd, 10, keyId);
+    appendUbxChecksum(cmd, 9);
+    return sendUbxCommandAndWaitForAckWithRetry(cmd, sizeof(cmd), attempts, retryDelayMs);
+}
+
+static bool sendValsetU2WithRetry(uint32_t keyId, uint16_t value,
+                                  uint8_t attempts = 3, unsigned long retryDelayMs = 100) {
+    uint8_t cmd[18] = {
+        UBX_SYNC_1, UBX_SYNC_2,
+        UBX_CLASS_CFG, UBX_ID_CFG_VALSET,
+        0x0A, 0x00,
+        UBX_VALSET_VERSION, UBX_VALSET_LAYER_RAM,
+        UBX_VALSET_TRANSACTION_NONE, 0x00,
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+        0x00, 0x00
+    };
+    writeLeU4(cmd, 10, keyId);
+    writeLeU2(cmd, 14, value);
+    appendUbxChecksum(cmd, 10);
+    return sendUbxCommandAndWaitForAckWithRetry(cmd, sizeof(cmd), attempts, retryDelayMs);
 }
 
 static bool logConfigStepResult(bool ok, const char *stepName) {
@@ -627,25 +666,27 @@ bool configureGPS10Hz() {
 static bool configureGPSProfile(const GPSProfile &profile) {
     settleAndFlushGPS(200);
 
-    logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x00, 0), "CFG-MSG disable NMEA-GGA");
-    logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x01, 0), "CFG-MSG disable NMEA-GLL");
-    logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x02, 0), "CFG-MSG disable NMEA-GSA");
-    logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x03, 0), "CFG-MSG disable NMEA-GSV");
-    logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x04, 0), "CFG-MSG disable NMEA-RMC");
-    logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x05, 0), "CFG-MSG disable NMEA-VTG");
-    logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NMEA, 0x41, 0), "CFG-MSG disable NMEA-TXT");
+    logOptionalConfigStepResult(sendValsetU1WithRetry(UBX_CFG_KEY_MSGOUT_NMEA_GGA_UART1, 0),
+                                "VALSET disable NMEA-GGA on UART1");
+    logOptionalConfigStepResult(sendValsetU1WithRetry(UBX_CFG_KEY_MSGOUT_NMEA_GLL_UART1, 0),
+                                "VALSET disable NMEA-GLL on UART1");
+    logOptionalConfigStepResult(sendValsetU1WithRetry(UBX_CFG_KEY_MSGOUT_NMEA_GSA_UART1, 0),
+                                "VALSET disable NMEA-GSA on UART1");
+    logOptionalConfigStepResult(sendValsetU1WithRetry(UBX_CFG_KEY_MSGOUT_NMEA_GSV_UART1, 0),
+                                "VALSET disable NMEA-GSV on UART1");
+    logOptionalConfigStepResult(sendValsetU1WithRetry(UBX_CFG_KEY_MSGOUT_NMEA_RMC_UART1, 0),
+                                "VALSET disable NMEA-RMC on UART1");
+    logOptionalConfigStepResult(sendValsetU1WithRetry(UBX_CFG_KEY_MSGOUT_NMEA_VTG_UART1, 0),
+                                "VALSET disable NMEA-VTG on UART1");
+    logOptionalConfigStepResult(sendValsetU1WithRetry(UBX_CFG_KEY_INFMSG_NMEA_UART1, 0),
+                                "VALSET disable NMEA info messages on UART1");
 
-    if (!logConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_PVT, profile.navPvtRate),
-                             "CFG-MSG enable NAV-PVT")) return false;
-    if (!logConfigStepResult(sendCfgRate(profile.measRateMs), "CFG-RATE")) return false;
-
-    if (profile.navDopRate > 0) {
-        logOptionalConfigStepResult(sendCfgMsgRate(UBX_CLASS_NAV, UBX_ID_NAV_DOP, profile.navDopRate),
-                                    "CFG-MSG set NAV-DOP rate");
-    } else {
-        logOptionalConfigStepResult(sendCfgMsgRateWithRetry(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 0),
-                                    "CFG-MSG disable NAV-DOP");
-    }
+    if (!logConfigStepResult(sendValsetU1(UBX_CFG_KEY_MSGOUT_UBX_NAV_PVT_UART1, profile.navPvtRate),
+                             "VALSET enable NAV-PVT on UART1")) return false;
+    if (!logConfigStepResult(sendValsetU2WithRetry(UBX_CFG_KEY_RATE_MEAS, profile.measRateMs),
+                             "VALSET CFG-RATE-MEAS")) return false;
+    if (!logConfigStepResult(sendValsetU1(UBX_CFG_KEY_MSGOUT_UBX_NAV_DOP_UART1, profile.navDopRate),
+                             "VALSET set NAV-DOP rate on UART1")) return false;
 
     if (profile.switchBaud && profile.runtimeBaud != gpsUartBaud) {
         sendCfgPrtUart(profile.runtimeBaud, 0x0007, 0x0001);
@@ -710,10 +751,10 @@ static GPSProfileResult observeGPSProfile(const GPSProfile &profile, unsigned lo
 
 void runGPSCapabilitySweep(unsigned long windowMs) {
     static const GPSProfile profiles[] = {
-        { "9600_1Hz_PVT",            GPS_BAUD,      1000, 1, 0,  false },
-        { "9600_5Hz_PVT_DOP",        GPS_BAUD,      200, 1, 1,  false },
-        { "9600_10Hz_PVT",           GPS_BAUD,      100, 1, 0,  false },
-        { "9600_10Hz_PVT_1Hz_DOP",   GPS_BAUD,      100, 1, 10, false },
+        { "115200_1Hz_PVT",          GPS_BAUD,      1000, 1, 0,  false },
+        { "115200_5Hz_PVT_DOP",      GPS_BAUD,      200, 1, 1,  false },
+        { "115200_10Hz_PVT",         GPS_BAUD,      100, 1, 0,  false },
+        { "115200_10Hz_PVT_DOP",     GPS_BAUD,      100, 1, 1,  false },
     };
 
     Serial.printf("GPS sweep: %u profile(s), %lu ms each\n",

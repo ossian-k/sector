@@ -56,16 +56,16 @@ static void appendAck(uint8_t cls, uint8_t id, bool ack = true) {
 }
 
 static void queueConfigureAcks() {
-    appendAck(0x06, 0x01);  // disable NMEA-GGA
-    appendAck(0x06, 0x01);  // disable NMEA-GLL
-    appendAck(0x06, 0x01);  // disable NMEA-GSA
-    appendAck(0x06, 0x01);  // disable NMEA-GSV
-    appendAck(0x06, 0x01);  // disable NMEA-RMC
-    appendAck(0x06, 0x01);  // disable NMEA-VTG
-    appendAck(0x06, 0x01);  // disable NMEA-TXT
-    appendAck(0x06, 0x01);  // enable NAV-PVT
-    appendAck(0x06, 0x08);  // CFG-RATE
-    appendAck(0x06, 0x01);  // disable NAV-DOP
+    appendAck(0x06, 0x8A);  // disable NMEA-GGA
+    appendAck(0x06, 0x8A);  // disable NMEA-GLL
+    appendAck(0x06, 0x8A);  // disable NMEA-GSA
+    appendAck(0x06, 0x8A);  // disable NMEA-GSV
+    appendAck(0x06, 0x8A);  // disable NMEA-RMC
+    appendAck(0x06, 0x8A);  // disable NMEA-VTG
+    appendAck(0x06, 0x8A);  // disable NMEA info messages
+    appendAck(0x06, 0x8A);  // enable NAV-PVT
+    appendAck(0x06, 0x8A);  // CFG-RATE-MEAS
+    appendAck(0x06, 0x8A);  // enable NAV-DOP
 }
 
 static void appendNavDop(uint32_t iTow, uint16_t hDopX100) {
@@ -261,37 +261,46 @@ void test_configure_gps_profile_ubx_bytes() {
     queueConfigureAcks();
     TEST_ASSERT_TRUE(configureGPS10Hz());
 
-    uint8_t expected[160] = {};
+    uint8_t expected[192] = {};
     int pos = 0;
 
-    auto appendExpectedCfgMsg = [&](uint8_t cls, uint8_t id, uint8_t rate) {
-        uint8_t cfgMsg[11] = { UBX_SYNC_1, UBX_SYNC_2, 0x06, 0x01, 0x03, 0x00, cls, id, rate, 0x00, 0x00 };
-        appendUbxChecksum(cfgMsg, 3);
+    auto appendExpectedValsetU1 = [&](uint32_t keyId, uint8_t value) {
+        uint8_t cfgMsg[17] = {
+            UBX_SYNC_1, UBX_SYNC_2, 0x06, 0x8A, 0x09, 0x00,
+            0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            value, 0x00, 0x00
+        };
+        writeLeU4(cfgMsg, 10, keyId);
+        appendUbxChecksum(cfgMsg, 9);
         memcpy(expected + pos, cfgMsg, sizeof(cfgMsg));
         pos += (int)sizeof(cfgMsg);
     };
 
-    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x00, 0);
-    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x01, 0);
-    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x02, 0);
-    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x03, 0);
-    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x04, 0);
-    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x05, 0);
-    appendExpectedCfgMsg(UBX_CLASS_NMEA, 0x41, 0);
-    appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_PVT, 1);
-    uint8_t cfgRate[14] = {
-        UBX_SYNC_1, UBX_SYNC_2,
-        0x06, 0x08,
-        0x06, 0x00,
-        0x64, 0x00,
-        0x01, 0x00,
-        0x01, 0x00,
-        0x00, 0x00
+    auto appendExpectedValsetU2 = [&](uint32_t keyId, uint16_t value) {
+        uint8_t cfgMsg[18] = {
+            UBX_SYNC_1, UBX_SYNC_2, 0x06, 0x8A, 0x0A, 0x00,
+            0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00
+        };
+        writeLeU4(cfgMsg, 10, keyId);
+        writeLeU2(cfgMsg, 14, value);
+        appendUbxChecksum(cfgMsg, 10);
+        memcpy(expected + pos, cfgMsg, sizeof(cfgMsg));
+        pos += (int)sizeof(cfgMsg);
     };
-    appendUbxChecksum(cfgRate, 6);
-    memcpy(expected + pos, cfgRate, sizeof(cfgRate));
-    pos += (int)sizeof(cfgRate);
-    appendExpectedCfgMsg(UBX_CLASS_NAV, UBX_ID_NAV_DOP, 0);
+
+    appendExpectedValsetU1(UBX_CFG_KEY_MSGOUT_NMEA_GGA_UART1, 0);
+    appendExpectedValsetU1(UBX_CFG_KEY_MSGOUT_NMEA_GLL_UART1, 0);
+    appendExpectedValsetU1(UBX_CFG_KEY_MSGOUT_NMEA_GSA_UART1, 0);
+    appendExpectedValsetU1(UBX_CFG_KEY_MSGOUT_NMEA_GSV_UART1, 0);
+    appendExpectedValsetU1(UBX_CFG_KEY_MSGOUT_NMEA_RMC_UART1, 0);
+    appendExpectedValsetU1(UBX_CFG_KEY_MSGOUT_NMEA_VTG_UART1, 0);
+    appendExpectedValsetU1(UBX_CFG_KEY_INFMSG_NMEA_UART1, 0);
+    appendExpectedValsetU1(UBX_CFG_KEY_MSGOUT_UBX_NAV_PVT_UART1, 1);
+    appendExpectedValsetU2(UBX_CFG_KEY_RATE_MEAS, 100);
+    appendExpectedValsetU1(UBX_CFG_KEY_MSGOUT_UBX_NAV_DOP_UART1, 1);
 
     TEST_ASSERT_EQUAL(pos, _mock_serial_tx_len);
     for (int i = 0; i < pos; i++) {
@@ -305,19 +314,24 @@ void test_configure_gps_10hz_keeps_uart_at_default_baud() {
     TEST_ASSERT_EQUAL(0, (int)_mock_serial_last_baud);
 }
 
-void test_configure_gps_10hz_tolerates_missing_nav_dop_disable_ack() {
-    appendAck(0x06, 0x01);         // disable NMEA-GGA
-    appendAck(0x06, 0x01);         // disable NMEA-GLL
-    appendAck(0x06, 0x01);         // disable NMEA-GSA
-    appendAck(0x06, 0x01);         // disable NMEA-GSV
-    appendAck(0x06, 0x01);         // disable NMEA-RMC
-    appendAck(0x06, 0x01);         // disable NMEA-VTG
-    appendAck(0x06, 0x01);         // disable NMEA-TXT
-    appendAck(0x06, 0x01);         // enable NAV-PVT
-    appendAck(0x06, 0x08);         // CFG-RATE
-    appendAck(0x06, 0x01, false);  // NAV-DOP disable rejected
-
+void test_configure_gps_10hz_enables_nav_dop_output() {
+    queueConfigureAcks();
     TEST_ASSERT_TRUE(configureGPS10Hz());
+
+    uint8_t expectedNavDopEnable[] = {
+        UBX_SYNC_1, UBX_SYNC_2, 0x06, 0x8A, 0x09, 0x00,
+        0x00, 0x01, 0x00, 0x00,
+        0x39, 0x00, 0x91, 0x20,
+        0x01,
+        0x00, 0x00
+    };
+    appendUbxChecksum(expectedNavDopEnable, 9);
+
+    const int tailOffset = _mock_serial_tx_len - (int)sizeof(expectedNavDopEnable);
+    TEST_ASSERT_GREATER_OR_EQUAL_INT(0, tailOffset);
+    for (int i = 0; i < (int)sizeof(expectedNavDopEnable); ++i) {
+        TEST_ASSERT_EQUAL_HEX8(expectedNavDopEnable[i], _mock_serial_tx_buf[tailOffset + i]);
+    }
 }
 
 void test_configure_gps_10hz_returns_false_on_missing_ack() {
@@ -559,7 +573,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_time_zero_fill_when_invalid);
     RUN_TEST(test_configure_gps_profile_ubx_bytes);
     RUN_TEST(test_configure_gps_10hz_keeps_uart_at_default_baud);
-    RUN_TEST(test_configure_gps_10hz_tolerates_missing_nav_dop_disable_ack);
+    RUN_TEST(test_configure_gps_10hz_enables_nav_dop_output);
     RUN_TEST(test_configure_gps_10hz_returns_false_on_missing_ack);
     RUN_TEST(test_timestamp_ms_from_millis);
     RUN_TEST(test_hdop_populated_when_matching_nav_dop_seen);

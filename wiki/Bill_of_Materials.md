@@ -7,8 +7,8 @@
 
 | Component | Qty | Notes |
 |-----------|-----|-------|
-| ESP32-C3 Super Mini Plus | 1 | External antenna variant (U.FL connector) |
-| u-blox NEO-M8N GPS module | 1 | With integrated patch antenna |
+| ESP32-C3 Super Mini | 1 | Standard board used by current firmware/pin map |
+| RushFPV GNSS Pro (u-blox M10050) | 1 | 115200 baud default, integrated antenna |
 | GY-BMI160 breakout board | 1 | 8-pin, I2C |
 | SSD1315 0.96" OLED 128x64 | 1 | 4-pin I2C variant (VCC, GND, SCL, SDA) |
 | Micro SD card breakout | 1 | 6-pin SPI variant (VCC, GND, CS, MOSI, MISO, CLK) |
@@ -98,7 +98,7 @@ About £3-5 each on Amazon.**
 |------|-----|-------|
 | USB-C cable | 5 | For car power — one per unit |
 | Car USB adapter | 5 | 5V USB car charger (or use existing) |
-| 2.4GHz WiFi antenna + U.FL pigtail | 5 | May come with ESP32-C3 Plus variant |
+| 2.4GHz WiFi antenna + U.FL pigtail | Optional | Not required for the standard Super Mini build |
 
 ---
 
@@ -120,8 +120,8 @@ About £3-5 each on Amazon.**
 
 | Category | Approx Cost |
 |----------|-------------|
-| ESP32-C3 Super Mini Plus | £2-3 |
-| NEO-M8N GPS module | £15-25 |
+| ESP32-C3 Super Mini | £2-3 |
+| RushFPV GNSS Pro (u-blox M10050) | £15-25 |
 | GY-BMI160 | £2-3 |
 | SSD1315 OLED | £2-3 |
 | SD card breakout module | £1-2 |
@@ -155,8 +155,8 @@ Order modules first, work on firmware while waiting.**
 
 ## ORDER CHECKLIST (for 5 units)
 
-[ ] 5x ESP32-C3 Super Mini Plus (with antenna)
-[ ] 5x NEO-M8N GPS module (integrated antenna)
+[ ] 5x ESP32-C3 Super Mini
+[ ] 5x RushFPV GNSS Pro (u-blox M10050)
 [ ] 5x GY-BMI160 breakout board
 [ ] 5x SSD1315 0.96" OLED (4-pin I2C)
 [ ] 5x Micro SD card breakout (6-pin SPI)

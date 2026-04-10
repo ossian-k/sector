@@ -23,7 +23,7 @@ A 0.96″ OLED display shows live telemetry (speed, satellites, G-force, trip di
 | Component             | Part                                      | Connection             | Approx. Cost |
 |-----------------------|-------------------------------------------|------------------------|--------------|
 | Microcontroller       | ESP32-C3 Super Mini                       | —                      | £2–3         |
-| GPS Module            | u-blox NEO-M8N (integrated patch antenna) | UART                   | £15–25       |
+| GPS Module            | RushFPV GNSS Pro (u-blox M10050)          | UART                   | £15–25       |
 | SD Card Module        | Micro SD breakout (SPI) + 8GB card        | SPI                    | £2–4         |
 | IMU                   | BMI160 (GY-BMI160 breakout)               | I2C                    | £2–3         |
 | OLED Display          | 0.96″ SSD1315 128×64 I2C                  | I2C (shared bus)       | £2–3         |
@@ -34,14 +34,14 @@ A 0.96″ OLED display shows live telemetry (speed, satellites, G-force, trip di
 | Resistor R2           | 10kΩ                                      | Voltage divider bottom | <£1          |
 | Power Source          | Car USB adapter (5V)                      | USB-C                  | £2–5         |
 
-> **IMPORTANT:** The ESP32-C3 Super Mini uses the native USB Serial/JTAG interface — no CH340 or CP2102 chip. Both hardware UARTs are free for application use. The onboard blue LED is on GPIO 8 (active LOW).
+> **IMPORTANT:** The ESP32-C3 Super Mini uses the native USB Serial/JTAG interface — no CH340 or CP2102 chip. The current firmware keeps GPS on a dedicated hardware UART and uses GPIO 8 as a WS2812-class single-pixel RGB status LED data pin.
 
 ### 2.2 Pin Assignments
 
 | Signal        | ESP32-C3 Pin | Notes                            |
 |---------------|--------------|----------------------------------|
-| GPS RX        | GPIO 20      | UART0 RX — connect to NEO-M8N TX |
-| GPS TX        | GPIO 21      | UART0 TX — connect to NEO-M8N RX |
+| GPS RX        | GPIO 20      | UART0 RX — connect to M10050 TX |
+| GPS TX        | GPIO 21      | UART0 TX — connect to M10050 RX |
 | SD CS         | GPIO 7       | SPI Chip Select                  |
 | SD CLK        | GPIO 4       | SPI CLK                          |
 | SD MOSI       | GPIO 6       | SPI MOSI                         |
@@ -51,15 +51,15 @@ A 0.96″ OLED display shows live telemetry (speed, satellites, G-force, trip di
 | OLED SDA      | GPIO 0       | I2C SDA — addr 0x3C (shared bus) |
 | OLED SCL      | GPIO 1       | I2C SCL (shared bus)             |
 | Power Monitor | GPIO 3       | ADC input                        |
-| Status LED    | GPIO 8       | Onboard blue LED (active LOW)    |
+| Status LED    | GPIO 8       | WS2812-class RGB status LED data |
 
 > **I2C bus sharing:** The BMI160 (address 0x68) and SSD1315 OLED (address 0x3C) share GPIO 0/1. No conflict — different addresses on the same bus.
 >
-> **Spare GPIOs:** GPIO 2 and GPIO 10 are unused and available for future expansion.
+> **Spare GPIOs:** GPIO 2 is currently unused. GPIO 10 is now used as the display enable switch input in firmware, so it is not spare.
 
 ### 2.3 Power Circuit
 
-Power is supplied via the ESP32-C3 Super Mini's USB-C port from a car USB adapter. A dual-layer power loss protection approach is used. Layer 1 is a 0.68F supercapacitor on the 5V rail providing seconds of hold-up energy. Layer 2 is file-close-after-every-write, limiting worst-case data loss to a single record.
+Power is supplied via the ESP32-C3 Super Mini's USB-C port from a car USB adapter. A dual-layer power loss protection approach is used. Layer 1 is a 0.68F supercapacitor on the 5V rail providing seconds of hold-up energy. Layer 2 is explicit shutdown handling: the firmware detects falling input voltage, closes the current log file, saves metrics, briefly shows a shutdown screen, then enters deep sleep.
 
 **Supercapacitor hold-up circuit:**
 
@@ -82,7 +82,7 @@ The supercapacitor and 100µF electrolytic are soldered between the board's 5V a
 | Component        | Current Draw | Condition                       |
 |------------------|--------------|---------------------------------|
 | ESP32-C3         | ~50mA        | Active, WiFi off                |
-| u-blox NEO-M8N   | ~25mA        | Actively tracking               |
+| RushFPV GNSS Pro | ~25mA        | Actively tracking               |
 | BMI160           | ~1mA         | Active 50Hz sampling            |
 | SSD1315 OLED     | ~15mA        | Display active, typical content |
 | SD Card          | ~100mA       | During write spike              |
@@ -144,21 +144,21 @@ Available hold-up from trigger:                   ~2490ms worst case
 Margin:                                           ~2354ms
 ```
 
-> **Note:** With 10Hz logging, `isPowerLost()` is called every 100ms. The .log file is already closed (close-after-every-write pattern), so no `file.close()` is needed in the shutdown path.
+> **Note:** With 10Hz logging, `isPowerLost()` is called every 100ms. The active `.logenc` file is normally kept open and flushed at least once per second during runtime, so the shutdown path explicitly closes it before deep sleep.
 
 ### 2.4 GPS Module Notes
 
-The u-blox NEO-M8N provides multi-constellation support (GPS, GLONASS, Galileo, BeiDou) with -167dBm tracking sensitivity and typical 2.0m CEP accuracy. The integrated patch antenna is sufficient for dashboard or windscreen mounting.
+The RushFPV GNSS Pro based on the u-blox M10050 provides multi-constellation support with a high-speed UBX control path suitable for 10 Hz logging. The integrated antenna is sufficient for dashboard or windscreen mounting.
 
-The NEO-M8N outputs 3.3V logic directly compatible with ESP32-C3 GPIO. No level shifting required. Default baud rate 9600. On boot, the firmware configures the receiver over UBX at 9600 baud, disables the legacy NMEA sentence stream, enables `UBX-NAV-PVT` and `UBX-NAV-DOP`, sets the navigation update rate to 10Hz (100ms measurement period), and only then switches the receiver UART to 115200 baud for runtime operation. The pre-baud-switch configuration commands are ACK-checked before logging continues. At 10Hz with concurrent GPS+GLONASS, the M8N maintains full multi-constellation tracking.
+The M10050 outputs 3.3V logic directly compatible with ESP32-C3 GPIO. No level shifting required. The current production firmware configures the receiver at `115200` baud using the M10 `UBX-CFG-VALSET` interface, sets `CFG-RATE-MEAS` to `100 ms` for `10 Hz`, disables the legacy NMEA sentence stream on UART1, and enables both `UBX-NAV-PVT` and `UBX-NAV-DOP` so `hdop` is available in normal operation.
 
-On boot, firmware waits up to 5 minutes for a valid fix with minimum 4 satellites. After timeout, logging begins with `gps_valid=0` in each record until a fix is subsequently acquired. During normal operation, each fresh `UBX-NAV-PVT` solution produces a new GPS sample, while IMU-only rows continue to be logged if the accelerometer is available but GPS is stale or absent.
+On boot, firmware waits up to 5 minutes for a valid fix with minimum 3 satellites. After timeout, logging begins with `gps_valid=0` in each record until a fix is subsequently acquired. During normal operation, each fresh `UBX-NAV-PVT` solution produces a new GPS sample, while IMU-backed rows continue to be logged if the accelerometer is available but GPS is stale or absent.
 
 ### 2.5 IMU Notes
 
-The BMI160 replaces the MPU6050 from earlier revisions. Key advantages: built-in 1024-byte FIFO buffer, lower power consumption (950µA vs 3.9mA), and smaller footprint.
+The BMI160 replaces the MPU6050 from earlier revisions. Key advantages: lower power consumption, a smaller footprint, and a better long-term upgrade path than the earlier MPU6050-based design.
 
-Configured to ±4G full scale range at 50Hz. The BMI160's internal FIFO accumulates samples automatically. The main loop reads the FIFO every 100ms (10Hz), extracting ~5 samples per read. Per-second summaries (max G, max lateral G, RMS vibration, average G) are computed from all ~50 samples accumulated over the preceding 10 loop iterations, then reset.
+Configured to ±4G full scale range at 50Hz. The current firmware does not use true BMI160 FIFO mode; instead it performs repeated direct burst reads each 100ms loop iteration to collect approximately five samples per tick. Per-second summaries (max G, max lateral G, RMS vibration, average G, peak jerk) are computed from the accumulated samples and then reset.
 
 ### 2.6 OLED Display Notes
 
@@ -206,12 +206,12 @@ Shown during boot step 10 while waiting for satellite acquisition.
 ```
 ┌────────────────────────────┐
 │ WAITING FOR FIX            │
-│ 3 SAT...  need 4           │  Live count ticking up
+│ 3 SAT...  need 3           │  Live count ticking up
 └────────────────────────────┘
 ```
 
 - Satellite count updates live as satellites are found.
-- Transitions to main screen when fix is acquired (min 4 satellites).
+- Transitions to main screen when fix is acquired (min 3 satellites).
 - After 5-minute timeout, transitions to State 4.
 
 **State 4 — No fix (logging with gps_valid=0)**
@@ -272,11 +272,11 @@ project/
 └── src/
     ├── main.cpp            — Setup, main loop, boot sequence
     ├── config.h            — All constants and pin definitions
-    ├── gps.cpp / .h        — UBX GPS configuration and NAV-PVT/NAV-DOP parsing
+    ├── gps.cpp / .h        — UBX GPS configuration and NAV-PVT parsing
     ├── storage.cpp / .h    — SD card, file management
     ├── sync.cpp / .h       — WiFi connection, chunked batch upload
     ├── power.cpp / .h      — ADC power monitor, supercapacitor shutdown, LED signals
-    ├── accel.cpp / .h      — BMI160 FIFO polling, per-second summaries
+    ├── accel.cpp / .h      — BMI160 direct burst reads, per-second summaries
     ├── metrics.cpp / .h    — Derived metrics, performance events
     └── display.cpp / .h    — SSD1315 OLED rendering
 ```
@@ -285,8 +285,8 @@ project/
 
 | Constant             | Value   | Purpose                          |
 |----------------------|---------|----------------------------------|
-| `GPS_BAUD`           | 9600    | NEO-M8N default baud rate        |
-| `GPS_NAV_RATE_HZ`    | 10      | NEO-M8N navigation update rate   |
+| `GPS_BAUD`           | 115200  | M10050 control-path baud rate    |
+| `GPS_NAV_RATE_HZ`    | 10      | M10050 navigation update rate    |
 | `GPS_RX_PIN`         | 20      | UART0 RX                         |
 | `GPS_TX_PIN`         | 21      | UART0 TX                         |
 | `SD_CS_PIN`          | 7       | SD card chip select              |
@@ -302,18 +302,19 @@ project/
 | `POWER_DIVIDER_RATIO`| 0.5     | Derived: R2 / (R1 + R2)         |
 | `POWER_ADC_VREF`     | 3.1     | ADC reference voltage at 11dB (V) |
 | `POWER_ADC_MAX`      | 4095    | 12-bit ADC full scale            |
-| `LED_PIN`            | 8       | Onboard blue LED (active LOW)    |
+| `STATUS_LED_PIN`     | 8       | WS2812-class RGB status LED data |
 | `GPS_FIX_TIMEOUT_MS` | 300000  | 5 minute GPS fix timeout         |
-| `UPLOAD_BATCH_SIZE`  | 500     | Records per HTTP batch           |
-| `MIN_SATELLITES`     | 4       | Minimum satellites for valid fix |
+| `SYNC_UPLOAD_BUFFER_SIZE` | 8192 | Static upload buffer size (bytes) |
+| `MIN_SATELLITES`     | 3       | Minimum satellites for valid fix |
 | `ACCEL_FULL_SCALE_G` | 4       | BMI160 ±4G range                 |
 | `BMI160_I2C_ADDR`    | 0x68    | BMI160 I2C address               |
 | `OLED_I2C_ADDR`      | 0x3C    | SSD1315 I2C address              |
 | `OLED_WIDTH`         | 128     | Display width pixels             |
 | `OLED_HEIGHT`        | 64      | Display height pixels            |
-| `BACKGROUND_SYNC_INTERVAL_S` | 60 | Seconds between hotspot scan attempts during main loop |
-| `BACKGROUND_SYNC_CONNECT_TIMEOUT_MS` | 12000 | WiFi connection timeout for background sync |
-| `BACKGROUND_SYNC_BATCH_SIZE` | 500 | Records per background sync batch |
+| `ENABLE_BACKGROUND_SYNC` | 0 | Opportunistic stationary-only background sync is compiled out in production |
+| `BACKGROUND_SYNC_INTERVAL_S` | 60 | Idle scan interval used only if background sync is re-enabled |
+| `BACKGROUND_SYNC_CONNECT_TIMEOUT_MS` | 12000 | Background sync WiFi timeout if that feature is re-enabled |
+| `BACKGROUND_SYNC_BATCH_SIZE` | 500 | Legacy batch-size constant retained for older code paths/tests |
 | `NVS_KEY_SYNC_DATE`  | `"sync_date"` | NVS key storing the date of the current sync progress |
 | `NVS_KEY_SYNC_OFFSET` | `"sync_offset"` | NVS key storing byte offset into today's log file |
 
@@ -372,21 +373,20 @@ Per-car environments live in `platformio.local.ini`, which is gitignored to keep
 | Step | Action                                                                                                                                          | On Failure                            |
 |------|-------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------|
 | 1    | Check NVS for device_id, SSID, password. Enter serial provisioning if missing.                                                                  | Block until configured                |
-| 2    | Initialise power monitor — attach FALLING interrupt on GPIO 3                                                                                   | Halt — 6 flash pattern                |
-| 3    | Initialise SD card — `SD.begin()`                                                                                                               | Halt — 1 flash pattern                |
-| 4    | Create `/logs` directory if missing                                                                                                             | Halt — 2 flash pattern                |
-| 5    | Initialise BMI160 over I2C, configure ±4G range, enable FIFO at 50Hz                                                                           | Halt — 5 flash pattern                |
+| 2    | Initialise power monitor and RGB status LED driver                                                                                              | Halt — 6 flash pattern                |
+| 3    | Initialise SD card — `SD.begin()`                                                                                                               | Warn and continue with logging disabled |
+| 4    | Create `/<device-id>/log` and `/<device-id>/metrics` directories if missing                                                                     | Halt — 2 flash pattern                |
+| 5    | Initialise BMI160 over I2C and configure ±4G range                                                                                              | Warn and continue without accelerometer |
 | 6    | Initialise SSD1315 OLED, show boot splash                                                                                                       | Log warning, continue without display |
 | 7    | Attempt WiFi connection to configured hotspot (10s timeout)                                                                                     | Skip sync, continue                   |
-| 8    | If connected: batch sync all unsynced `.log` files and `.metrics` files, then call `WiFi.disconnect()` (radio remains active for background sync) | Log failure, continue                 |
-| 9    | Initialise background sync state machine with device credentials (always — regardless of whether boot sync succeeded)                           | —                                     |
-| 10   | Initialise NEO-M8N on UART0 at 9600 baud                                                                                                       | Halt — 3 flash pattern                |
-| 11   | Wait up to 5 minutes for valid fix (min 4 satellites)                                                                                          | Continue — log with `gps_valid=0`     |
+| 8    | If connected: batch sync all unsynced closed `.logenc` and `.metrics` files, then call `WiFi.disconnect()`                                    | Log failure, continue                 |
+| 9    | Initialise the M10050 on the dedicated GPS UART at 115200 baud                                                                                 | Warn and continue if IMU is available |
+| 10   | Configure the current production GPS profile (`115200 10Hz UBX-NAV-PVT + UBX-NAV-DOP`)                                                         | Warn and continue with receiver defaults |
+| 11   | Wait up to 5 minutes for valid fix (min 3 satellites)                                                                                          | Continue — log with `gps_valid=0`     |
 | 12   | If fix acquired: sync ESP32-C3 RTC from GPS UTC time                                                                                           | —                                     |
-| 13   | Configure NEO-M8N to 10Hz navigation rate via UBX command                                                                                      | —                                     |
-| 14   | Begin 10Hz main logging loop                                                                                                                   | —                                     |
+| 13   | Begin 10Hz main logging loop                                                                                                                   | —                                     |
 
-> **Note:** The BMI160's FIFO begins accumulating samples as soon as it is initialised in step 5. No separate timer setup is needed — the sensor runs autonomously at 50Hz.
+> **Note:** The firmware currently samples the BMI160 with repeated direct reads during the main loop rather than true FIFO mode.
 
 ### 3.5 Main Loop (10Hz)
 
@@ -394,40 +394,40 @@ Per-car environments live in `platformio.local.ini`, which is gitignored to keep
 loopCounter = 0
 
 loop():
-  if (isPowerLost()) → saveMetrics() → executeShutdown()
-
-  syncTick()        — advance background sync state machine one step (non-blocking)
+  if (isPowerLost()) → executeShutdown()
 
   readGPS()         → GPSRecord
-  if (isNewDay())   → saveMetrics() → resetDailyMetrics() → updateLogPath()
+  if (isNewHourOrDay()) → maybe saveMetrics() → resetDailyMetrics() → rotateLogPath()
 
-  readBMI160FIFO()  → accumulate into AccelBuffer (~5 samples per read)
-  updateMetrics(gps, accel)
+  readBMI160DirectBurst() → accumulate ~5 samples this tick
+  computeAccelSummary()
+  resetAccelBuffer()
 
-  file = SD.open(logPath, FILE_APPEND)
-  writeRecord(file, gps, accel)   — always write regardless of gps_valid
-  file.close()                    — close after every write
+  if (gps.fresh_update):
+    updateMetrics(gps, accelSummary)
+
+  openLogFile(logPath)
+  writeRecord(logPath, gps, accelSummary)
+  flush open file at least once per second
 
   loopCounter++
 
   if (loopCounter >= 10):         — once per second
-    computeAccelSummary(AccelBuffer)      — max G, RMS, etc. from ~50 samples
     updateDisplay(gps, accel, metrics, readVoltage())  — refresh OLED (incl. live voltage)
-    resetAccelBuffer()
     loopCounter = 0
 
   delay(100)
 ```
 
-> **Note:** GPS records are written at 10Hz (every 100ms). The BMI160 FIFO is read each iteration (~5 samples), accumulated across 10 iterations, then summarised once per second. The OLED updates once per second to avoid wasting I2C bandwidth. `syncTick()` executes one non-blocking state-machine step per tick — it never delays the loop. The supercapacitor provides ~2.1 seconds of worst-case hold-up from the 4.1V trigger point, so even with `isPowerLost()` polled every 100ms, there is ample margin.
+> **Note:** GPS records are written on fresh GPS updates, or on IMU-backed ticks when GPS is stale but the accelerometer is still available. The BMI160 is sampled each iteration with repeated direct reads, the OLED updates once per second, and the supercapacitor still provides ample shutdown margin after the 4.2V trigger point.
 
 ### 3.6 Power Loss Handling
 
 Two complementary layers:
 
-- **Layer 1 — File close after every write:** SD file opened in append mode, one record written, immediately closed. Worst-case loss is a single in-progress record. No file handle is left open between loop iterations.
+- **Layer 1 — Explicit shutdown close and periodic flush:** The active `.logenc` file is kept open during runtime for lower overhead, but the firmware flushes it at least once per second and explicitly closes it in the shutdown path before deep sleep.
 
-- **Layer 2 — Supercapacitor hold-up with ADC polling:** The 0.68F supercapacitor on the 5V rail provides ~2–4 seconds of hold-up energy after USB power is removed. `isPowerLost()` is called once per main loop iteration (100ms). It reads `analogRead(GPIO 3)` and returns `true` when the raw value falls below `POWER_LOSS_THRESHOLD` (~2774), corresponding to the 5V rail dropping below 4.2V. When detected, the main loop calls `displayShutdown(readVoltage())` to show the shutdown screen (State 6), then calls `saveMetrics()` and enters deep sleep. `readVoltage()` converts the raw ADC reading to the actual rail voltage (`V_rail = raw / 4095 × 3.1V / 0.5`) and is also called once per second to show the live voltage on the main screen (State 1, Row 4).
+- **Layer 2 — Supercapacitor hold-up with ADC polling:** The 0.68F supercapacitor on the 5V rail provides ~2–4 seconds of hold-up energy after USB power is removed. `isPowerLost()` is called once per main loop iteration (100ms). It reads `analogRead(GPIO 3)` and returns `true` when the raw value falls below `POWER_LOSS_THRESHOLD` (~2774), corresponding to the 5V rail dropping below 4.2V. When detected, the shutdown path closes the open log file, writes the `.metrics` snapshot, shows the shutdown screen, briefly holds the display, and then enters deep sleep. `readVoltage()` converts the raw ADC reading to the actual rail voltage (`V_rail = raw / 4095 × 3.1V / 0.5`) and is also called once per second to show the live voltage on the main screen (State 1, Row 4).
 
 ADC polling gives a precise, software-defined trigger voltage (4.1V), unlike a digital interrupt whose trigger point is unpredictable within the VIL–VIH window.
 
@@ -455,7 +455,7 @@ gps_valid, avg_x, avg_y, avg_z
 
 `seq` is a per-device monotonically increasing record sequence number assigned on the ESP32 at write time. Cloud ingest uses `(device_id, seq)` as the uniqueness key, so retries and replayed uploads do not depend on timestamp uniqueness.
 
-> **Note:** All speed values throughout the system are stored and transmitted in mph. The NEO-M8N outputs speed in knots; the firmware converts to mph (multiply by 1.15078) immediately on read.
+> **Note:** All speed values throughout the system are stored and transmitted in mph. The M10050 outputs speed in knots; the firmware converts to mph (multiply by 1.15078) immediately on read.
 
 Records with `gps_valid=0` are excluded from route, distance, and speed calculations but retained for G-force and vibration analysis.
 
@@ -487,9 +487,9 @@ stationary_seconds
 
 ### 4.4 Axis Orientation Convention
 
-The BMI160 axes are logged in device frame (raw, uncorrected for mounting orientation). Physical mounting convention is: USB-C cable faces the rear of the vehicle, with the forward direction marked by an arrow on the enclosure. With this mounting, avg_x is approximately longitudinal (forward positive) and avg_y is approximately lateral.
+The BMI160 axes are logged after firmware-side axis remapping into the vehicle frame. Physical mounting convention is: USB-C cable faces the rear of the vehicle, with the forward direction marked by an arrow on the enclosure. With the current default remap, `avg_x` is treated as longitudinal (forward positive) and `avg_y` as lateral.
 
-Coordinate frame decomposition is performed server-side using GPS heading (course over ground) at each record. This approach means that even if a device is incorrectly mounted or moves during a trip, the raw axis data is preserved and can be reprocessed offline. The transform is only applied to records where speed_mph > 5 and gps_valid = true.
+Server-side decomposition now uses those already-remapped vehicle-frame axes directly; it does not apply an additional GPS-heading rotation in the current Worker implementation. Raw averaged axes are still preserved, so alternate decomposition strategies can be re-run offline later if needed.
 
 The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the Cloudflare queue consumer during async ingest and stored in D1 / MotherDuck alongside the raw axis values.
 
@@ -559,19 +559,19 @@ Boot → Attempt hotspot (10s timeout)
      → Continue boot
 ```
 
-### 5.2 Chunked Upload
+### 5.2 Legacy Chunked Upload
 
-Records stream directly from SD card to WiFi socket in 500-record batches using chunked HTTP transfer encoding. Full payload is never held in memory — peak RAM usage under 1KB. A 200ms delay between batches keeps each Cloudflare Worker invocation within the 10ms free tier CPU limit. `yield()` is called every 100 records to maintain WiFi connection and prevent watchdog resets.
+This section is historical. The current production firmware no longer uploads row batches from the main log file. Instead it uploads whole closed files via presigned R2 `PUT` URLs, with the Worker and queue consumer handling ingest asynchronously after commit.
 
 ### 5.3 Sync Safety Rules
 
 - Files only renamed to `.synced` after confirmed HTTP 200
 - No files are ever deleted from the SD card — storage capacity is not a concern at 8GB
-- D1 `INSERT OR IGNORE` on `(device_id, seq)` prevents duplicates on retry
+- D1 ingest currently deduplicates uploaded rows by `(device_id, record_hash)` while preserving the per-device `seq` column for ordering and analysis
 
 ### 5.4 Background Sync
 
-While the main loop is running, a non-blocking state machine (`syncTick()`) advances one step per 100ms loop iteration. This allows the device to upload newly-written records to the cloud in near-real-time whenever the phone hotspot is in range, without interrupting logging.
+This section describes a retained but currently disabled design. `ENABLE_BACKGROUND_SYNC` is `0` in production builds because live HTTP upload on ESP32-C3 still blocks the 10Hz loop too aggressively.
 
 **State machine:**
 
@@ -599,7 +599,7 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 
 **Sync progress persistence:** The current sync date and byte offset are saved to NVS (`sync_date`, `sync_offset`) after each confirmed batch. On reboot the state machine resumes from the last confirmed offset. The offset resets to zero on day rollover.
 
-**Duplicate safety:** The server-side upsert on `UNIQUE(device_id, seq)` (§5.3) means that even if a batch is re-uploaded after a crash, no duplicate rows are inserted. Timestamp collisions no longer cause dropped rows.
+**Duplicate safety:** If this path is re-enabled, duplicate prevention still comes from server-side idempotent ingest, but the current production D1 schema deduplicates by `(device_id, record_hash)` rather than a direct unique constraint on `seq`.
 
 ---
 
@@ -868,9 +868,9 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 |--------------------------------------|-------------------------------------------------------------------------------------------------------------|
 | GPS cold start (30s–3min)            | Wait up to 5 min for fix. Slow LED flash during wait. Log `gps_valid=0` after timeout.                      |
 | No RTC before GPS fix                | RTC synced from GPS UTC on first valid fix. Pre-fix records may have incorrect date.                        |
-| SD card missing on boot              | Explicit `SD.begin()` check. Halt with 1-flash error pattern.                                               |
-| /logs missing on first boot          | `SD.mkdir('/logs')` called in `initStorage()`. Halt with 2-flash if mkdir fails.                            |
-| Duplicate records on sync retry      | D1 `INSERT OR IGNORE` on `UNIQUE(device_id, seq)`.                                                          |
+| SD card missing on boot              | Explicit `SD.begin()` check. Firmware now warns and continues with logging disabled rather than halting.    |
+| Per-device storage dirs missing      | `/<device-id>/log` and `/<device-id>/metrics` are created during storage init. Halt if directory creation fails. |
+| Duplicate records on sync retry      | D1 ingest is idempotent via `record_hash`; retries preserve row order through the per-device `seq` column. |
 | Stale GPS parser state at 10Hz loop  | Firmware logs only on fresh GPS updates; repeated UTC timestamps no longer generate duplicate/stale rows.   |
 | Cloudflare Worker ingest pressure    | Raw files land in R2 first. Decrypt and parse happen asynchronously in the queue consumer, but large objects can still exceed Worker CPU limits and may require chunked ingest. |
 | ESP32-C3 RAM during upload           | File bytes are streamed from SD to the signed PUT URL. No full request body is built in RAM.                |
@@ -878,26 +878,28 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 0–60 accuracy ±0.05s at 10Hz         | Sufficient precision for competitive comparison between friends.                                            |
 | Aborted acceleration run             | Speed drop >10mph during measurement resets run timer.                                                      |
 | gps_valid=0 in calculations          | All Haversine and speed calculations filter to `gps_valid=1` only.                                          |
-| Single-core I2C contention           | BMI160 uses FIFO polling (not ISR), OLED updates in main loop. No contention.                               |
+| Single-core I2C contention           | BMI160 uses direct burst reads in the main loop, OLED updates are rate-limited, and both share the same I2C bus. |
 | Supercap backfeed on power loss      | Harmless — ~92mA for a few seconds into dead car USB adapter.                                               |
 | Supercap charge time on first boot   | Charges to full in ~1s via USB 500mA. Brief vulnerability on very first power-on.                           |
 | GPIO 3 ADC input                     | No internal pullup needed — external voltage divider provides bias.                                         |
 | Voltage divider noise                | 100nF ceramic capacitor across R2 filters USB switching noise above 0.32ms.                                 |
-| saveMetrics() corruption on shutdown | Metrics derived from raw `.log` file — corruption of `.metrics` file is non-critical.                       |
+| saveMetrics() corruption on shutdown | `.metrics` is a derived convenience file; the authoritative telemetry remains in the encrypted hourly `.logenc` files. |
 | Device provisioning not set          | Firmware blocks at serial prompt until `device_id`, SSID, and password are entered.                         |
 | OLED failure on boot                 | Non-critical. Firmware continues without display. Data logging unaffected.                                  |
-| BMI160 FIFO overflow                 | 1024-byte FIFO holds ~73 samples at 14 bytes each. At 50Hz, 100ms = ~5 samples. Read every 100ms. No risk. |
+| BMI160 FIFO overflow                 | Not applicable to the current implementation; the firmware is not using true FIFO mode in production.       |
 
 ---
 
 ## 9. LED Status Codes
 
-> **Note:** GPIO 8 onboard LED is active LOW. Patterns use inverted logic in firmware.
+> **Note:** GPIO 8 now drives a WS2812-class RGB status LED in the current firmware. Colors indicate mode, and some states pulse or blink rather than using the older single-channel active-low patterns.
 
 | Pattern                        | Meaning                                             |
 |--------------------------------|-----------------------------------------------------|
-| Slow flash — 500ms on/off      | Waiting for GPS fix                                 |
-| Solid on                       | GPS fix acquired — logging active                   |
+| Amber pulse                    | Waiting for GPS fix                                 |
+| Green activity pulse           | Logging active                                      |
+| Blue pulse                     | Boot sync / background sync activity                |
+| White steady                   | Shutdown in progress                                |
 | 1 flash + 1s pause, repeat     | ERROR — SD card not detected                        |
 | 2 flashes + 1s pause, repeat   | ERROR — Failed to create /logs directory            |
 | 3 flashes + 1s pause, repeat   | ERROR — GPS module not responding                   |
@@ -905,7 +907,7 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 5 flashes + 1s pause, repeat   | ERROR — BMI160 not detected                         |
 | 6 flashes + 1s pause, repeat   | ERROR — Power monitor initialisation failed         |
 | 7 flashes + 1s pause, repeat   | ERROR — AES key missing from NVS                    |
-| Rapid flash then off           | Clean shutdown complete — safe to remove power      |
+| LED off after shutdown         | Deep sleep entered                                  |
 
 ---
 
@@ -940,7 +942,7 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 1.4     | March 2026 | Standardised units to mph/miles. Supercapacitor power design. Removed shutdown button. Device provisioning. File deletion removed.                                                                                                                                                                                                                                                                   |
 | 2.0     | March 2026 | Major hardware revision: ESP32-C3 Super Mini, BMI160, SSD1315 OLED. FIFO polling replaces timer ISR. Pin remapping for C3.                                                                                                                                                                                                                                                                           |
 | 2.1     | March 2026 | GPS logging rate increased from 1Hz to 10Hz. NEO-M8N configured for 10Hz nav rate via UBX command. Main loop runs at 100ms. OLED updates once per second (every 10th iteration). BMI160 FIFO read every 100ms (~5 samples). Per-second accel summaries accumulated across 10 iterations. Storage budget updated (4.6 MB/hr). Performance metric accuracy improved to ±0.05s. Shutdown response improved to 100ms worst case. |
-| 2.2     | March 2026 | Added avg_x, avg_y, avg_z raw IMU axis columns to CSV log format and AccelSummary struct. Server-side coordinate frame decomposition (longitudinal_g, lateral_g, braking_g) added to Cloudflare Worker using GPS heading. New Supabase columns for raw and decomposed G values. Storage budget updated (5.6 MB/hr, ~1.3 GB/10 days). Axis orientation convention documented. |
+| 2.2     | March 2026 | Added avg_x, avg_y, avg_z raw IMU axis columns to CSV log format and AccelSummary struct. Early server-side coordinate-frame decomposition work was added for longitudinal/lateral/braking G. Storage budget updated (5.6 MB/hr, ~1.3 GB/10 days). Axis orientation convention documented. |
 | 2.3     | March 2026 | Added NVS pre-provisioning via PlatformIO. One environment per car (o, an, m, r, am). Serial provisioning retained as fallback. |
 | 2.4     | March 2026 | Moved per-car PlatformIO environments to gitignored platformio.local.ini to keep device names out of version control. |
 | 2.5     | March 2026 | Added background sync state machine (§5.4). Device syncs today's log file continuously during the main loop via a non-blocking `syncTick()` call. Sync progress (byte offset) persisted to NVS; resumes after reboot. WiFi radio kept active after boot sync instead of calling `WiFi.mode(WIFI_OFF)`. Boot sequence updated to 14 steps (new step 9: initialise background sync). Main loop pseudocode updated. Display Row 3 updated to show live sync status. Added `BACKGROUND_SYNC_*` constants and NVS sync-progress keys to §3.2. Provisioning examples use generic car names (car1, car2, …) rather than personal identifiers. |
@@ -949,8 +951,9 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 2.8     | March 2026 | Added D1 → MotherDuck sync via scheduled Cloudflare Worker running every 5 minutes using Postgres wire protocol. Loop-until-caught-up logic handles boot sync catch-up scenario where a full day of data arrives at once. 25-second CPU guard ensures clean exit within Worker limits. `sync_state` table tracks per-table sync offset for resumable, idempotent sync across invocations. MotherDuck schema migration added. `wrangler.toml` updated with cron trigger and `nodejs_compat` flag. |
 | 2.9     | March 2026 | Added HDOP (horizontal dilution of precision) logging. `hdop` field added to `GPSRecord`, CSV log format (field 8, after `satellites`), D1/MotherDuck `gps_logs` table, and the `/sync` Worker endpoint (15→16 fields). Value is `-1` when the GPS module does not report a valid HDOP. D1 migration `002_add_hdop.sql` added. |
 | 3.0     | March 2026 | Added `/query` endpoint to Cloudflare Worker. Accepts arbitrary read-only SQL against MotherDuck via POST with `X-Query-Password` authentication. Read-only guard rejects write keywords. CORS enabled for Cloudflare Pages origin. Grafana removed from stack — MotherDuck is now the sole analytical layer. Custom web app (Cloudflare Pages) replaces Grafana as the dashboard and visualisation layer. `QUERY_PASSWORD` added as Worker secret. Read-only enforcement uses `SET motherduck_readonly = true` at session level via the shared `MOTHERDUCK_CONNECTION_STRING` — no separate read-only token required (not available on MotherDuck free tier). |
-| 3.1     | March 2026 | GPS configuration hardened with UBX ACK checks and explicit NMEA message-rate configuration at 115200 baud. Main loop now writes records only when a fresh GPS update is observed. Added per-device `seq` to every GPS log row, changing cloud dedupe from `UNIQUE(device_id, timestamp)` to `UNIQUE(device_id, seq)`. CSV log format updated from 16 to 17 fields. |
-| 3.2     | March 2026 | Firmware GPS path migrated from TinyGPSPlus/NMEA parsing to native u-blox UBX binary parsing. `UBX-NAV-PVT` now provides time, position, speed, heading, fix status, and satellites; `UBX-NAV-DOP` provides `hdop`. Receiver configuration is now performed at 9600 baud with the baud switch to 115200 last. README and specification updated to reflect the new GPS architecture. |
+| 3.1     | March 2026 | GPS configuration hardened with UBX ACK checks and explicit NMEA message-rate configuration. Main loop now writes records only when a fresh GPS update is observed. Added per-device `seq` to every GPS log row, and cloud ingest moved away from timestamp-only dedupe. CSV log format updated from 16 to 17 fields. |
+| 3.2     | March 2026 | Firmware GPS path migrated from TinyGPSPlus/NMEA parsing to native u-blox UBX binary parsing. `UBX-NAV-PVT` now provides time, position, speed, heading, fix status, and satellites; `UBX-NAV-DOP` provides `hdop` in diagnostic/alternate profiles. Earlier compatibility work used a 9600 control path on the previous module family. |
 | 3.3     | March 2026 | Sync architecture changed from row-batch `/sync` uploads to file-based `session -> signed PUT -> commit`. Logs now rotate hourly as encrypted `.logenc` files, raw uploads land in Cloudflare R2, upload state is tracked in D1 `upload_objects`, AES keys are stored in D1 `device_keys`, and a queue consumer performs server-side decrypt and parse before the existing D1 -> MotherDuck scheduled sync. MotherDuck connection config changed from a single connection string secret to `MOTHERDUCK_DATABASE` plus `MOTHERDUCK_TOKEN`. |
 | 3.4     | March 2026 | Upload path updated from Worker-proxied `PUT /upload/...` to direct presigned R2 uploads. Firmware now batches `/sync/session` and `/sync/commit` requests, emits run-level sync timing summaries, and uses a static upload buffer. Field measurements showed ESP32-C3 upload throughput remains roughly `160-190 KiB/s` despite these changes, indicating the dominant bottleneck is the device TLS upload path rather than Worker or D1 control-plane overhead. |
 | 3.5     | March 2026 | Sync control-plane authentication changed from optional shared API key headers to per-device challenge-response HMAC auth derived from each device's provisioned AES key. New Worker endpoint `POST /sync/challenge` added. D1 `sync_auth_challenges` table tracks one-time challenges with expiry and single-use semantics. `/sync/session` now returns a short-lived `commit_token` so `/sync/commit` no longer needs a second challenge round trip. Firmware sync TLS hardening replaced `setInsecure()` with CA-validated HTTPS using an embedded root CA PEM. The direct presigned R2 `PUT` upload path is unchanged. |
+| 3.6     | March 2026 | Wiki corrected to match the current code: GPIO 8 is documented as an RGB status LED data pin, GPIO 10 as the display switch input, SD logging as open-with-periodic-flush plus explicit shutdown close, IMU sampling as direct burst reads rather than FIFO mode, and production sync as boot-time closed-file upload with background sync disabled by default. |

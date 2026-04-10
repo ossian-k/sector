@@ -4,7 +4,7 @@ A vehicle data logger built on the ESP32-C3 Super Mini. It records GPS position 
 
 ## Features
 
-- 10 Hz GPS logging via u-blox NEO-M8N
+- 10 Hz GPS logging via RushFPV GNSS Pro (u-blox M10050)
 - 50 Hz IMU sampling via BMI160 with per-second summaries
 - Daily performance metrics: 0-60, 0-100, quarter-mile, top speed, distance, speed-band timing
 - AES-128-GCM encrypted hourly log files named `YYYY-MM-DD-HH.logenc`
@@ -20,7 +20,7 @@ A vehicle data logger built on the ESP32-C3 Super Mini. It records GPS position 
 | Component | Part |
 |---|---|
 | MCU | ESP32-C3 Super Mini |
-| GPS | u-blox NEO-M8N |
+| GPS | RushFPV GNSS Pro (u-blox M10050) |
 | IMU | Bosch BMI160 |
 | Display | 128x64 I2C OLED (SSD1306/SSD1315 class) |
 | Storage | MicroSD via SPI |

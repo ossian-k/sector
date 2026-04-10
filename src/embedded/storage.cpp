@@ -136,26 +136,38 @@ static bool pathExists(const String &path) {
 
 bool initSD() {
     sdMounted = false;
+
+    // Put the SPI bus into a clean idle state before the SD library probes CMD0.
+    pinMode(SD_CS_PIN, OUTPUT);
+    digitalWrite(SD_CS_PIN, HIGH);
+    pinMode(SD_CLK_PIN, OUTPUT);
+    digitalWrite(SD_CLK_PIN, LOW);
+    pinMode(SD_MOSI_PIN, OUTPUT);
+    digitalWrite(SD_MOSI_PIN, HIGH);
+    pinMode(SD_MISO_PIN, INPUT_PULLUP);
+
     spiSD.begin(SD_CLK_PIN, SD_MISO_PIN, SD_MOSI_PIN, SD_CS_PIN);
 
 #ifndef UNIT_TEST
-    delay(100);
+    delay(SD_INIT_DELAY_MS);
 #endif
 
-    for (int attempt = 1; attempt <= 3; attempt++) {
-        if (SD.begin(SD_CS_PIN, spiSD)) {
+    static const uint32_t kSdRetryHz[] = { 400000, 1000000, 4000000 };
+    for (size_t i = 0; i < (sizeof(kSdRetryHz) / sizeof(kSdRetryHz[0])); i++) {
+        const uint32_t frequencyHz = kSdRetryHz[i];
+        SD.end();
+
+        if (SD.begin(SD_CS_PIN, spiSD, frequencyHz)) {
             sdMounted = true;
 #ifndef UNIT_TEST
-            if (attempt > 1) {
-                Serial.printf("SD init succeeded on attempt %d\n", attempt);
-            }
+            Serial.printf("SD init succeeded at %lu Hz\n", (unsigned long)frequencyHz);
 #endif
             return true;
         }
 
 #ifndef UNIT_TEST
-        Serial.printf("SD init failed on attempt %d\n", attempt);
-        delay(100);
+        Serial.printf("SD init failed at %lu Hz\n", (unsigned long)frequencyHz);
+        delay(SD_RETRY_DELAY_MS);
 #endif
     }
 
