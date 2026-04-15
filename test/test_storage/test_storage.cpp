@@ -132,10 +132,10 @@ void test_write_record_binary_format() {
     accel.lateral_g = 0.04f;
     accel.vertical_g = 0.01f;
     accel.yaw_rate_dps = 0.3f;
-    accel.fused_heading_deg = 92.0f;
-    accel.roll_deg = 1.5f;
-    accel.pitch_deg = -0.5f;
-    accel.orientation_confidence = 0.9f;
+    accel.mount_yaw_offset_deg = 12.0f;
+    accel.mount_roll_offset_deg = 1.5f;
+    accel.mount_pitch_offset_deg = -0.5f;
+    accel.mount_status_bits = 0x0B;
     accel.valid = true;
 
     writeRecord("/test.logenc", gps, accel);
@@ -166,8 +166,8 @@ void test_write_record_binary_format() {
     int16_t max_g = (int16_t)((uint16_t)b[31] | ((uint16_t)b[32] << 8));
     TEST_ASSERT_EQUAL(1500, max_g);
 
-    // orientation_confidence: 0.9 × 255 = 229 (truncated)
-    TEST_ASSERT_EQUAL((uint8_t)(0.9f * 255.0f), b[65]);
+    // mount_status_bits
+    TEST_ASSERT_EQUAL_HEX8(0x0B, b[65]);
 }
 
 void test_write_record_preserves_missing_hdop_sentinel() {

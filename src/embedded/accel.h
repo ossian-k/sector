@@ -27,10 +27,10 @@ struct AccelSummary {
     float lateral_g;        // Orientation-corrected lateral acceleration, G
     float vertical_g;       // Orientation-corrected vertical acceleration after gravity removal, G
     float yaw_rate_dps;     // Corrected yaw rate, deg/s
-    float fused_heading_deg;// Fused heading estimate, deg
-    float roll_deg;         // Estimated vehicle roll, deg
-    float pitch_deg;        // Estimated vehicle pitch, deg
-    float orientation_confidence; // 0..1 confidence that orientation has converged
+    float mount_yaw_offset_deg;   // Debug yaw component of the persisted/session mount estimate, deg
+    float mount_roll_offset_deg;  // Debug roll component of the persisted/session mount estimate, deg
+    float mount_pitch_offset_deg; // Debug pitch component of the persisted/session mount estimate, deg
+    uint8_t mount_status_bits;    // Session verification + runtime calibration phase bits
     bool valid;             // Summary has been computed
     float peak_jerk;        // Peak rate of change of G magnitude between consecutive samples, G/s
 };

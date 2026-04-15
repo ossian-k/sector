@@ -49,8 +49,8 @@ void closeLogFile();
 // Decrypted CSV columns: seq,timestamp,latitude,longitude,altitude_m,
 // speed_mph,heading_deg,satellites,hdop,max_g,max_lateral_g,rms_vibration,
 // avg_g,gps_valid,avg_x,avg_y,avg_z,gyro_x,gyro_y,gyro_z,longitudinal_g,
-// lateral_g,vertical_g,yaw_rate_dps,fused_heading_deg,roll_deg,pitch_deg,
-// orientation_confidence
+// lateral_g,vertical_g,yaw_rate_dps,mount_yaw_offset_deg,mount_roll_offset_deg,
+// mount_pitch_offset_deg,mount_status_bits
 bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel);
 
 // Get SD card free space in GB

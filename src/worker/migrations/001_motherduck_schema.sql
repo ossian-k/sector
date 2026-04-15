@@ -48,10 +48,10 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   lateral_g       FLOAT,             -- orientation-corrected lateral acceleration (G)
   vertical_g      FLOAT,             -- orientation-corrected vertical acceleration (G)
   yaw_rate_dps    FLOAT,             -- corrected yaw rate (deg/s)
-  fused_heading_deg FLOAT,           -- fused GPS/gyro heading estimate (deg)
-  roll_deg        FLOAT,             -- estimated vehicle roll (deg)
-  pitch_deg       FLOAT,             -- estimated vehicle pitch (deg)
-  orientation_confidence FLOAT,      -- 0..1 confidence the orientation has converged
+  mount_yaw_offset_deg FLOAT,        -- debug yaw component of the session mount estimate (deg)
+  mount_roll_offset_deg FLOAT,       -- debug roll component of the session mount estimate (deg)
+  mount_pitch_offset_deg FLOAT,      -- debug pitch component of the session mount estimate (deg)
+  mount_status_bits INTEGER,         -- session verification + calibration phase flags
   UNIQUE (device_id, seq, timestamp)
 );
 

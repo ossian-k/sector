@@ -58,10 +58,10 @@ static AccelSummary makeSummary(bool valid = true) {
     s.lateral_g = 0.04f;
     s.vertical_g = 0.01f;
     s.yaw_rate_dps = 0.3f;
-    s.fused_heading_deg = 92.0f;
-    s.roll_deg = 1.5f;
-    s.pitch_deg = -0.5f;
-    s.orientation_confidence = 0.9f;
+    s.mount_yaw_offset_deg = 12.0f;
+    s.mount_roll_offset_deg = 1.5f;
+    s.mount_pitch_offset_deg = -0.5f;
+    s.mount_status_bits = 0x0B;
     s.valid = valid;
     s.peak_jerk = 0.0f;
     return s;
@@ -70,6 +70,7 @@ static AccelSummary makeSummary(bool valid = true) {
 void setUp() {
     resetAccelBuffer();
     resetAccelCalibrationState();
+    _prefs_clear();
     File::reset();
     lastLoggedEpochMs = -1;
     nextRecordSequence = 1;
@@ -236,7 +237,7 @@ void test_axis_remapping_sign_flip() {
     TEST_ASSERT_FLOAT_WITHIN(0.001f, -1.5f, s.avg_x);
 }
 
-void test_stationary_orientation_zeroes_corrected_outputs() {
+void test_stationary_windows_verify_gravity_and_report_mount() {
     AccelSample tiltedStop[5] = {
         { -0.217f, 0.036f, 0.995f, 0.0f, 0.0f, 0.0f },
         { -0.217f, 0.036f, 0.995f, 0.0f, 0.0f, 0.0f },
@@ -251,9 +252,8 @@ void test_stationary_orientation_zeroes_corrected_outputs() {
         s = computeAccelSummary(true, 0.0f, 0.0f);
     }
 
-    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.0f, s.longitudinal_g);
-    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.0f, s.lateral_g);
-    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.0f, s.vertical_g);
+    TEST_ASSERT_TRUE((s.mount_status_bits & 0x01) != 0);
+    TEST_ASSERT_TRUE(fabsf(s.mount_pitch_offset_deg) > 5.0f);
 }
 
 void test_stationary_calibration_learns_gyro_bias() {
@@ -285,13 +285,17 @@ void test_gps_yaw_correction_requires_minimum_speed() {
         { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f },
     };
 
+    gravityVerifiedThisSession = true;
     loadSamples(flat, 5);
     AccelSummary lowSpeed = computeAccelSummary(true, 10.0f, 90.0f);
-    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, lowSpeed.fused_heading_deg);
+    TEST_ASSERT_TRUE((lowSpeed.mount_status_bits & 0x02) == 0);
 
-    loadSamples(flat, 5);
-    AccelSummary highSpeed = computeAccelSummary(true, 30.0f, 90.0f);
-    TEST_ASSERT_TRUE(highSpeed.fused_heading_deg > 5.0f);
+    AccelSummary highSpeed = {};
+    for (int i = 0; i < CALIBRATION_WINDOW_SUMMARIES; i++) {
+        loadSamples(flat, 5);
+        highSpeed = computeAccelSummary(true, 30.0f, 90.0f);
+    }
+    TEST_ASSERT_TRUE((highSpeed.mount_status_bits & 0x02) != 0);
 }
 
 void test_corrected_max_lateral_uses_gravity_compensated_values() {
@@ -308,6 +312,37 @@ void test_corrected_max_lateral_uses_gravity_compensated_values() {
     TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.32f, s.max_lateral_g);
 }
 
+void test_persisted_calibration_round_trips() {
+    orientationQ = quaternionFromEuler(0.1f, -0.2f, 0.3f);
+    gyroBiasX = 0.6f;
+    gyroBiasY = -0.2f;
+    gyroBiasZ = 0.9f;
+    savePersistedCalibration();
+
+    resetAccelCalibrationState();
+    loadPersistedCalibration();
+
+    TEST_ASSERT_TRUE(persistedCalibrationLoaded);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.6f, gyroBiasX);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, -0.2f, gyroBiasY);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.9f, gyroBiasZ);
+}
+
+void test_dynamic_freeze_sets_status_bit() {
+    AccelSample turning[5] = {
+        { 0.0f, 0.20f, 1.0f, 0.0f, 0.0f, 9.0f },
+        { 0.0f, 0.20f, 1.0f, 0.0f, 0.0f, 9.0f },
+        { 0.0f, 0.20f, 1.0f, 0.0f, 0.0f, 9.0f },
+        { 0.0f, 0.20f, 1.0f, 0.0f, 0.0f, 9.0f },
+        { 0.0f, 0.20f, 1.0f, 0.0f, 0.0f, 9.0f },
+    };
+
+    loadSamples(turning, 5);
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
+
+    TEST_ASSERT_TRUE((s.mount_status_bits & 0x04) != 0);
+}
+
 int main(int /*argc*/, char** /*argv*/) {
     UNITY_BEGIN();
     RUN_TEST(test_compute_summary_raw_axes);
@@ -322,9 +357,11 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_scale_factor_symmetry);
     RUN_TEST(test_axis_remapping_permutation);
     RUN_TEST(test_axis_remapping_sign_flip);
-    RUN_TEST(test_stationary_orientation_zeroes_corrected_outputs);
+    RUN_TEST(test_stationary_windows_verify_gravity_and_report_mount);
     RUN_TEST(test_stationary_calibration_learns_gyro_bias);
     RUN_TEST(test_gps_yaw_correction_requires_minimum_speed);
     RUN_TEST(test_corrected_max_lateral_uses_gravity_compensated_values);
+    RUN_TEST(test_persisted_calibration_round_trips);
+    RUN_TEST(test_dynamic_freeze_sets_status_bit);
     return UNITY_END();
 }

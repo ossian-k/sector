@@ -1,6 +1,7 @@
 #include "accel.h"
 #include "config.h"
 #include <DFRobot_BMI160.h>
+#include <Preferences.h>
 #include <Wire.h>
 #include <math.h>
 
@@ -13,6 +14,13 @@ struct Quaternion {
     float z;
 };
 
+enum CalibrationPhase : uint8_t {
+    CAL_PHASE_IDLE = 0,
+    CAL_PHASE_STATIONARY_VERIFY = 1,
+    CAL_PHASE_YAW_VERIFY = 2,
+    CAL_PHASE_DYNAMIC_FREEZE = 3,
+};
+
 // Accumulation buffer for per-window summaries.
 static AccelSample sampleBuffer[ACCEL_SAMPLES_PER_SEC + 20];
 static int sampleCount = 0;
@@ -23,31 +31,63 @@ static float accelBiasY = 0.0f;
 static float gyroBiasX = 0.0f;
 static float gyroBiasY = 0.0f;
 static float gyroBiasZ = 0.0f;
-static bool stationaryCalibrationValid = false;
-static bool yawAlignmentValid = false;
+static Quaternion orientationQ = {1.0f, 0.0f, 0.0f, 0.0f};
+static bool persistedCalibrationLoaded = false;
+
+static bool gravityVerifiedThisSession = false;
+static bool yawVerifiedThisSession = false;
+static bool dynamicFreezeActive = false;
+static CalibrationPhase calibrationPhase = CAL_PHASE_IDLE;
 
 static int stationarySummaryCount = 0;
 static float stationarySumAvgAccelX = 0.0f;
 static float stationarySumAvgAccelY = 0.0f;
+static float stationarySumAvgAccelZ = 0.0f;
 static float stationarySumAvgGyroX = 0.0f;
 static float stationarySumAvgGyroY = 0.0f;
 static float stationarySumAvgGyroZ = 0.0f;
 
-static Quaternion orientationQ = {1.0f, 0.0f, 0.0f, 0.0f};
+static int yawSummaryCount = 0;
+static float yawHeadingSinSum = 0.0f;
+static float yawHeadingCosSum = 0.0f;
+
+static int calmSummaryCount = 0;
 
 static constexpr float CALIBRATION_MAX_RMS_VIBRATION_G = 0.05f;
 static constexpr int CALIBRATION_WINDOW_SUMMARIES = 30;  // 3s at 10Hz summaries
 static constexpr float CALIBRATION_ALPHA = 0.05f;
-static constexpr float ACCEL_CORRECTION_ALPHA = 0.05f;
 static constexpr float GPS_YAW_CORRECTION_ALPHA = 0.10f;
 static constexpr float MAX_ACCEL_TRUST_DEVIATION_G = 0.15f;
+static constexpr float MAX_STATIONARY_GYRO_DPS = 2.0f;
+static constexpr float MAX_GRAVITY_NUDGE_GYRO_DPS = 5.0f;
 static constexpr float YAW_ALIGNMENT_MAX_RATE_DPS = 5.0f;
 static constexpr float YAW_ALIGNMENT_MAX_LATERAL_G = 0.08f;
+static constexpr float YAW_ALIGNMENT_MAX_LONGITUDINAL_G = 0.15f;
+static constexpr float DYNAMIC_FREEZE_ENTER_LATERAL_G = 0.12f;
+static constexpr float DYNAMIC_FREEZE_ENTER_LONGITUDINAL_G = 0.18f;
+static constexpr float DYNAMIC_FREEZE_ENTER_YAW_DPS = 8.0f;
+static constexpr float DYNAMIC_FREEZE_EXIT_LATERAL_G = 0.08f;
+static constexpr float DYNAMIC_FREEZE_EXIT_LONGITUDINAL_G = 0.15f;
+static constexpr float DYNAMIC_FREEZE_EXIT_YAW_DPS = 5.0f;
+static constexpr int DYNAMIC_FREEZE_EXIT_SUMMARIES = 20;  // 2s at 10Hz summaries
+static constexpr float MAX_MOUNT_TILT_RAD = 0.78539816339f;  // 45 degrees
+static constexpr float GRAVITY_RESIDUAL_REINIT_G = 0.15f;
+static constexpr float YAW_RESIDUAL_REINIT_DEG = 15.0f;
 static constexpr float DEG_TO_RAD_F = 0.01745329251994329577f;
 static constexpr float RAD_TO_DEG_F = 57.295779513082320876f;
 static constexpr float DEFAULT_SAMPLE_DT_S = 1.0f / ACCEL_SAMPLE_RATE_HZ;
 static constexpr uint8_t REG_GYRO_RANGE_ADDR = 0x43;
 static constexpr uint8_t REG_GYRO_RANGE_2000_DPS = 0x00;
+static constexpr uint32_t CALIBRATION_STORAGE_VERSION = 1;
+static constexpr const char *IMU_CAL_NAMESPACE = "imu_cal";
+static constexpr const char *KEY_Q_W = "imu_q_w";
+static constexpr const char *KEY_Q_X = "imu_q_x";
+static constexpr const char *KEY_Q_Y = "imu_q_y";
+static constexpr const char *KEY_Q_Z = "imu_q_z";
+static constexpr const char *KEY_BIAS_GX = "imu_bias_gx";
+static constexpr const char *KEY_BIAS_GY = "imu_bias_gy";
+static constexpr const char *KEY_BIAS_GZ = "imu_bias_gz";
+static constexpr const char *KEY_CAL_VERSION = "imu_cal_version";
 
 // BMI160 scale factors.
 static const float ACCEL_SCALE = (float)ACCEL_FULL_SCALE_G / 32768.0f;
@@ -131,6 +171,130 @@ static void integrateQuaternion(Quaternion &q, float gxRad, float gyRad, float g
     normalizeQuaternion(q);
 }
 
+static String floatToStoredString(float value) {
+    char buf[24];
+    snprintf(buf, sizeof(buf), "%.6f", value);
+    return String(buf);
+}
+
+static float storedStringToFloat(const String &value, float def = 0.0f) {
+    if (value.length() == 0) return def;
+    return (float)atof(value.c_str());
+}
+
+static void clearCalibrationWindowState() {
+    stationarySummaryCount = 0;
+    stationarySumAvgAccelX = 0.0f;
+    stationarySumAvgAccelY = 0.0f;
+    stationarySumAvgAccelZ = 0.0f;
+    stationarySumAvgGyroX = 0.0f;
+    stationarySumAvgGyroY = 0.0f;
+    stationarySumAvgGyroZ = 0.0f;
+    yawSummaryCount = 0;
+    yawHeadingSinSum = 0.0f;
+    yawHeadingCosSum = 0.0f;
+    calmSummaryCount = 0;
+}
+
+static void savePersistedCalibration() {
+    Preferences prefs;
+    if (!prefs.begin(IMU_CAL_NAMESPACE, false)) {
+        return;
+    }
+    prefs.putString(KEY_Q_W, floatToStoredString(orientationQ.w));
+    prefs.putString(KEY_Q_X, floatToStoredString(orientationQ.x));
+    prefs.putString(KEY_Q_Y, floatToStoredString(orientationQ.y));
+    prefs.putString(KEY_Q_Z, floatToStoredString(orientationQ.z));
+    prefs.putString(KEY_BIAS_GX, floatToStoredString(gyroBiasX));
+    prefs.putString(KEY_BIAS_GY, floatToStoredString(gyroBiasY));
+    prefs.putString(KEY_BIAS_GZ, floatToStoredString(gyroBiasZ));
+    prefs.putUInt(KEY_CAL_VERSION, CALIBRATION_STORAGE_VERSION);
+    prefs.end();
+    persistedCalibrationLoaded = true;
+}
+
+static void loadPersistedCalibration() {
+    Preferences prefs;
+    if (!prefs.begin(IMU_CAL_NAMESPACE, true)) {
+        return;
+    }
+
+    const bool versionOk = prefs.getUInt(KEY_CAL_VERSION, 0) == CALIBRATION_STORAGE_VERSION;
+    const bool hasQuaternion =
+        prefs.isKey(KEY_Q_W) && prefs.isKey(KEY_Q_X) && prefs.isKey(KEY_Q_Y) && prefs.isKey(KEY_Q_Z);
+    if (!versionOk || !hasQuaternion) {
+        prefs.end();
+        return;
+    }
+
+    Quaternion loadedQ = {
+        storedStringToFloat(prefs.getString(KEY_Q_W, "")),
+        storedStringToFloat(prefs.getString(KEY_Q_X, "")),
+        storedStringToFloat(prefs.getString(KEY_Q_Y, "")),
+        storedStringToFloat(prefs.getString(KEY_Q_Z, "")),
+    };
+    const float qNorm = sqrtf(loadedQ.w * loadedQ.w + loadedQ.x * loadedQ.x +
+                              loadedQ.y * loadedQ.y + loadedQ.z * loadedQ.z);
+    if (qNorm < 0.5f || qNorm > 1.5f) {
+        prefs.end();
+        return;
+    }
+
+    normalizeQuaternion(loadedQ);
+    orientationQ = loadedQ;
+    gyroBiasX = storedStringToFloat(prefs.getString(KEY_BIAS_GX, ""));
+    gyroBiasY = storedStringToFloat(prefs.getString(KEY_BIAS_GY, ""));
+    gyroBiasZ = storedStringToFloat(prefs.getString(KEY_BIAS_GZ, ""));
+    persistedCalibrationLoaded = true;
+    prefs.end();
+}
+
+static uint8_t buildMountStatusBits(bool freezeThisWindow) {
+    uint8_t bits = 0;
+    if (gravityVerifiedThisSession) bits |= 0x01;
+    if (yawVerifiedThisSession) bits |= 0x02;
+    if (freezeThisWindow) bits |= 0x04;
+    if (!(gravityVerifiedThisSession && yawVerifiedThisSession)) bits |= 0x08;
+    bits |= ((uint8_t)calibrationPhase & 0x03) << 4;
+    return bits;
+}
+
+static bool isImuStationary(const AccelSummary &summary) {
+    return fabsf(summary.avg_g_force - 1.0f) <= MAX_ACCEL_TRUST_DEVIATION_G &&
+           summary.rms_vibration <= CALIBRATION_MAX_RMS_VIBRATION_G &&
+           fabsf(summary.gyro_x) <= MAX_STATIONARY_GYRO_DPS &&
+           fabsf(summary.gyro_y) <= MAX_STATIONARY_GYRO_DPS &&
+           fabsf(summary.gyro_z) <= MAX_STATIONARY_GYRO_DPS;
+}
+
+static bool isYawCalibrationEligible(const AccelSummary &summary, bool gpsValid, float speedMph) {
+    return gravityVerifiedThisSession &&
+           gpsValid &&
+           speedMph >= ORIENTATION_MIN_GPS_SPEED_MPH &&
+           fabsf(summary.yaw_rate_dps) <= YAW_ALIGNMENT_MAX_RATE_DPS &&
+           fabsf(summary.lateral_g) <= YAW_ALIGNMENT_MAX_LATERAL_G &&
+           fabsf(summary.longitudinal_g) <= YAW_ALIGNMENT_MAX_LONGITUDINAL_G;
+}
+
+static bool isDynamicFreezeTrigger(const AccelSummary &summary) {
+    return fabsf(summary.lateral_g) > DYNAMIC_FREEZE_ENTER_LATERAL_G ||
+           fabsf(summary.longitudinal_g) > DYNAMIC_FREEZE_ENTER_LONGITUDINAL_G ||
+           fabsf(summary.yaw_rate_dps) > DYNAMIC_FREEZE_ENTER_YAW_DPS;
+}
+
+static bool isDynamicFreezeCalm(const AccelSummary &summary) {
+    return fabsf(summary.lateral_g) < DYNAMIC_FREEZE_EXIT_LATERAL_G &&
+           fabsf(summary.longitudinal_g) < DYNAMIC_FREEZE_EXIT_LONGITUDINAL_G &&
+           fabsf(summary.yaw_rate_dps) < DYNAMIC_FREEZE_EXIT_YAW_DPS;
+}
+
+static float averageHeadingDeg(float sumSin, float sumCos) {
+    if (sumSin == 0.0f && sumCos == 0.0f) {
+        return 0.0f;
+    }
+    return wrapAngleDeg(atan2f(sumSin, sumCos) * RAD_TO_DEG_F);
+}
+
 // Direct I2C burst read of BMI160 gyro+accel registers (0x0C-0x17).
 static bool readBMI160Direct(int16_t *data) {
     Wire.beginTransmission(BMI160_I2C_ADDR);
@@ -182,7 +346,12 @@ bool initAccel() {
     Wire.beginTransmission(BMI160_I2C_ADDR);
     Wire.write(REG_GYRO_RANGE_ADDR);
     Wire.write(REG_GYRO_RANGE_2000_DPS);
-    return Wire.endTransmission() == 0;
+    if (Wire.endTransmission() != 0) {
+        return false;
+    }
+
+    loadPersistedCalibration();
+    return true;
 }
 
 void readAccelFIFO() {
@@ -286,50 +455,6 @@ AccelSummary computeAccelSummary(bool gpsValid, float speedMph, float gpsHeading
     summary.gyro_z = sumGz / sampleCount;
     summary.peak_jerk = maxJerk;
 
-    const bool stationaryEligible =
-        gpsValid &&
-        speedMph <= STATIONARY_SPEED_MPH &&
-        summary.rms_vibration <= CALIBRATION_MAX_RMS_VIBRATION_G;
-
-    if (stationaryEligible) {
-        stationarySummaryCount++;
-        stationarySumAvgAccelX += summary.avg_x;
-        stationarySumAvgAccelY += summary.avg_y;
-        stationarySumAvgGyroX += summary.gyro_x;
-        stationarySumAvgGyroY += summary.gyro_y;
-        stationarySumAvgGyroZ += summary.gyro_z;
-
-        if (stationarySummaryCount >= CALIBRATION_WINDOW_SUMMARIES) {
-            const float windowAccelX = stationarySumAvgAccelX / stationarySummaryCount;
-            const float windowAccelY = stationarySumAvgAccelY / stationarySummaryCount;
-            const float windowGyroX = stationarySumAvgGyroX / stationarySummaryCount;
-            const float windowGyroY = stationarySumAvgGyroY / stationarySummaryCount;
-            const float windowGyroZ = stationarySumAvgGyroZ / stationarySummaryCount;
-
-            if (!stationaryCalibrationValid) {
-                accelBiasX = windowAccelX;
-                accelBiasY = windowAccelY;
-                gyroBiasX = windowGyroX;
-                gyroBiasY = windowGyroY;
-                gyroBiasZ = windowGyroZ;
-                stationaryCalibrationValid = true;
-            } else {
-                accelBiasX += CALIBRATION_ALPHA * (windowAccelX - accelBiasX);
-                accelBiasY += CALIBRATION_ALPHA * (windowAccelY - accelBiasY);
-                gyroBiasX += CALIBRATION_ALPHA * (windowGyroX - gyroBiasX);
-                gyroBiasY += CALIBRATION_ALPHA * (windowGyroY - gyroBiasY);
-                gyroBiasZ += CALIBRATION_ALPHA * (windowGyroZ - gyroBiasZ);
-            }
-        }
-    } else {
-        stationarySummaryCount = 0;
-        stationarySumAvgAccelX = 0.0f;
-        stationarySumAvgAccelY = 0.0f;
-        stationarySumAvgGyroX = 0.0f;
-        stationarySumAvgGyroY = 0.0f;
-        stationarySumAvgGyroZ = 0.0f;
-    }
-
     Quaternion q = orientationQ;
     float sumLongG = 0.0f;
     float sumLatG = 0.0f;
@@ -361,15 +486,21 @@ AccelSummary computeAccelSummary(bool gpsValid, float speedMph, float gpsHeading
                             correctedGy * DEG_TO_RAD_F,
                             correctedGz * DEG_TO_RAD_F,
                             dtSec);
-
         eulerFromQuaternion(q, lastRollRad, lastPitchRad, lastYawRad);
 
         const float accelMag = sqrtf(rawAx * rawAx + rawAy * rawAy + rawAz * rawAz);
-        if (fabsf(accelMag - 1.0f) <= MAX_ACCEL_TRUST_DEVIATION_G) {
+        const bool canApplyGravityNudge =
+            gravityVerifiedThisSession &&
+            !dynamicFreezeActive &&
+            fabsf(accelMag - 1.0f) <= MAX_ACCEL_TRUST_DEVIATION_G &&
+            fabsf(correctedGx) <= MAX_GRAVITY_NUDGE_GYRO_DPS &&
+            fabsf(correctedGy) <= MAX_GRAVITY_NUDGE_GYRO_DPS &&
+            fabsf(correctedGz) <= MAX_GRAVITY_NUDGE_GYRO_DPS;
+        if (canApplyGravityNudge) {
             const float accelRollRad = atan2f(rawAy, rawAz);
             const float accelPitchRad = atan2f(-rawAx, sqrtf(rawAy * rawAy + rawAz * rawAz));
-            lastRollRad += ACCEL_CORRECTION_ALPHA * (accelRollRad - lastRollRad);
-            lastPitchRad += ACCEL_CORRECTION_ALPHA * (accelPitchRad - lastPitchRad);
+            lastRollRad += CALIBRATION_ALPHA * (accelRollRad - lastRollRad);
+            lastPitchRad += CALIBRATION_ALPHA * (accelPitchRad - lastPitchRad);
             q = quaternionFromEuler(lastRollRad, lastPitchRad, lastYawRad);
         }
 
@@ -390,35 +521,169 @@ AccelSummary computeAccelSummary(bool gpsValid, float speedMph, float gpsHeading
         if (absLatG > maxLatG) maxLatG = absLatG;
     }
 
-    float fusedHeadingDeg = wrapAngleDeg(lastYawRad * RAD_TO_DEG_F);
     summary.longitudinal_g = sumLongG / sampleCount;
     summary.lateral_g = sumLatG / sampleCount;
     summary.vertical_g = sumVertG / sampleCount;
     summary.yaw_rate_dps = sumYawRate / sampleCount;
     summary.max_lateral_g = maxLatG;
 
-    const bool canYawAlign =
-        gpsValid &&
-        speedMph >= ORIENTATION_MIN_GPS_SPEED_MPH &&
-        fabsf(summary.yaw_rate_dps) <= YAW_ALIGNMENT_MAX_RATE_DPS &&
-        fabsf(summary.lateral_g) <= YAW_ALIGNMENT_MAX_LATERAL_G;
+    const bool stationaryEligible = isImuStationary(summary);
+    const bool dynamicTriggered = !stationaryEligible && isDynamicFreezeTrigger(summary);
+    const bool freezeThisWindow = dynamicFreezeActive || dynamicTriggered;
 
-    if (canYawAlign) {
-        fusedHeadingDeg = blendAngleDeg(fusedHeadingDeg, gpsHeadingDeg, GPS_YAW_CORRECTION_ALPHA);
-        yawAlignmentValid = true;
-        q = quaternionFromEuler(lastRollRad, lastPitchRad, fusedHeadingDeg * DEG_TO_RAD_F);
+    if (dynamicTriggered) {
+        dynamicFreezeActive = true;
+        calmSummaryCount = 0;
+    } else if (dynamicFreezeActive && isDynamicFreezeCalm(summary)) {
+        calmSummaryCount++;
+        if (calmSummaryCount >= DYNAMIC_FREEZE_EXIT_SUMMARIES) {
+            dynamicFreezeActive = false;
+            calmSummaryCount = 0;
+        }
+    } else if (dynamicFreezeActive) {
+        calmSummaryCount = 0;
+    }
+
+    const bool yawEligible = !freezeThisWindow && isYawCalibrationEligible(summary, gpsValid, speedMph);
+
+    calibrationPhase = CAL_PHASE_IDLE;
+    if (freezeThisWindow) {
+        calibrationPhase = CAL_PHASE_DYNAMIC_FREEZE;
+        stationarySummaryCount = 0;
+        stationarySumAvgAccelX = 0.0f;
+        stationarySumAvgAccelY = 0.0f;
+        stationarySumAvgAccelZ = 0.0f;
+        stationarySumAvgGyroX = 0.0f;
+        stationarySumAvgGyroY = 0.0f;
+        stationarySumAvgGyroZ = 0.0f;
+        yawSummaryCount = 0;
+        yawHeadingSinSum = 0.0f;
+        yawHeadingCosSum = 0.0f;
+    } else if (yawEligible) {
+        calibrationPhase = CAL_PHASE_YAW_VERIFY;
+        stationarySummaryCount = 0;
+        stationarySumAvgAccelX = 0.0f;
+        stationarySumAvgAccelY = 0.0f;
+        stationarySumAvgAccelZ = 0.0f;
+        stationarySumAvgGyroX = 0.0f;
+        stationarySumAvgGyroY = 0.0f;
+        stationarySumAvgGyroZ = 0.0f;
+        yawSummaryCount++;
+        yawHeadingSinSum += sinf(gpsHeadingDeg * DEG_TO_RAD_F);
+        yawHeadingCosSum += cosf(gpsHeadingDeg * DEG_TO_RAD_F);
+
+        if (yawSummaryCount >= CALIBRATION_WINDOW_SUMMARIES) {
+            float currentRollRad = 0.0f;
+            float currentPitchRad = 0.0f;
+            float currentYawRad = 0.0f;
+            eulerFromQuaternion(q, currentRollRad, currentPitchRad, currentYawRad);
+
+            const float averageGpsHeadingDeg = averageHeadingDeg(yawHeadingSinSum, yawHeadingCosSum);
+            const float currentYawDeg = wrapAngleDeg(currentYawRad * RAD_TO_DEG_F);
+            const float yawResidual = fabsf(wrapDeltaDeg(averageGpsHeadingDeg - currentYawDeg));
+            const float targetYawDeg =
+                (yawResidual >= YAW_RESIDUAL_REINIT_DEG)
+                    ? averageGpsHeadingDeg
+                    : blendAngleDeg(currentYawDeg, averageGpsHeadingDeg, GPS_YAW_CORRECTION_ALPHA);
+
+            q = quaternionFromEuler(currentRollRad, currentPitchRad, targetYawDeg * DEG_TO_RAD_F);
+            orientationQ = q;
+            yawVerifiedThisSession = true;
+            savePersistedCalibration();
+            eulerFromQuaternion(orientationQ, lastRollRad, lastPitchRad, lastYawRad);
+
+            yawSummaryCount = 0;
+            yawHeadingSinSum = 0.0f;
+            yawHeadingCosSum = 0.0f;
+        }
+    } else {
+        yawSummaryCount = 0;
+        yawHeadingSinSum = 0.0f;
+        yawHeadingCosSum = 0.0f;
+
+        if (stationaryEligible) {
+            calibrationPhase = CAL_PHASE_STATIONARY_VERIFY;
+            stationarySummaryCount++;
+            stationarySumAvgAccelX += summary.avg_x;
+            stationarySumAvgAccelY += summary.avg_y;
+            stationarySumAvgAccelZ += summary.avg_z;
+            stationarySumAvgGyroX += summary.gyro_x;
+            stationarySumAvgGyroY += summary.gyro_y;
+            stationarySumAvgGyroZ += summary.gyro_z;
+
+            if (stationarySummaryCount >= CALIBRATION_WINDOW_SUMMARIES) {
+                const float windowAccelX = stationarySumAvgAccelX / stationarySummaryCount;
+                const float windowAccelY = stationarySumAvgAccelY / stationarySummaryCount;
+                const float windowAccelZ = stationarySumAvgAccelZ / stationarySummaryCount;
+                const float windowGyroX = stationarySumAvgGyroX / stationarySummaryCount;
+                const float windowGyroY = stationarySumAvgGyroY / stationarySummaryCount;
+                const float windowGyroZ = stationarySumAvgGyroZ / stationarySummaryCount;
+                const float accelRollRad = atan2f(windowAccelY, windowAccelZ);
+                const float accelPitchRad = atan2f(-windowAccelX, sqrtf(windowAccelY * windowAccelY + windowAccelZ * windowAccelZ));
+
+                if (fabsf(accelRollRad) <= MAX_MOUNT_TILT_RAD && fabsf(accelPitchRad) <= MAX_MOUNT_TILT_RAD) {
+                    float currentRollRad = 0.0f;
+                    float currentPitchRad = 0.0f;
+                    float currentYawRad = 0.0f;
+                    eulerFromQuaternion(q, currentRollRad, currentPitchRad, currentYawRad);
+
+                    const float expectedGravityLong = -sinf(currentPitchRad);
+                    const float expectedGravityLat = sinf(currentRollRad) * cosf(currentPitchRad);
+                    const float expectedGravityVert = cosf(currentRollRad) * cosf(currentPitchRad);
+                    const float gravityResidual = sqrtf(
+                        (windowAccelX - expectedGravityLong) * (windowAccelX - expectedGravityLong) +
+                        (windowAccelY - expectedGravityLat) * (windowAccelY - expectedGravityLat) +
+                        (windowAccelZ - expectedGravityVert) * (windowAccelZ - expectedGravityVert));
+
+                    if (!persistedCalibrationLoaded || gravityResidual >= GRAVITY_RESIDUAL_REINIT_G) {
+                        q = quaternionFromEuler(accelRollRad, accelPitchRad, currentYawRad);
+                    } else if (gravityVerifiedThisSession) {
+                        currentRollRad += CALIBRATION_ALPHA * (accelRollRad - currentRollRad);
+                        currentPitchRad += CALIBRATION_ALPHA * (accelPitchRad - currentPitchRad);
+                        q = quaternionFromEuler(currentRollRad, currentPitchRad, currentYawRad);
+                    }
+
+                    if (!persistedCalibrationLoaded) {
+                        gyroBiasX = windowGyroX;
+                        gyroBiasY = windowGyroY;
+                        gyroBiasZ = windowGyroZ;
+                    } else {
+                        gyroBiasX += CALIBRATION_ALPHA * (windowGyroX - gyroBiasX);
+                        gyroBiasY += CALIBRATION_ALPHA * (windowGyroY - gyroBiasY);
+                        gyroBiasZ += CALIBRATION_ALPHA * (windowGyroZ - gyroBiasZ);
+                    }
+
+                    gravityVerifiedThisSession = true;
+                    orientationQ = q;
+                    savePersistedCalibration();
+                    eulerFromQuaternion(orientationQ, lastRollRad, lastPitchRad, lastYawRad);
+                }
+
+                stationarySummaryCount = 0;
+                stationarySumAvgAccelX = 0.0f;
+                stationarySumAvgAccelY = 0.0f;
+                stationarySumAvgAccelZ = 0.0f;
+                stationarySumAvgGyroX = 0.0f;
+                stationarySumAvgGyroY = 0.0f;
+                stationarySumAvgGyroZ = 0.0f;
+            }
+        } else {
+            stationarySummaryCount = 0;
+            stationarySumAvgAccelX = 0.0f;
+            stationarySumAvgAccelY = 0.0f;
+            stationarySumAvgAccelZ = 0.0f;
+            stationarySumAvgGyroX = 0.0f;
+            stationarySumAvgGyroY = 0.0f;
+            stationarySumAvgGyroZ = 0.0f;
+        }
     }
 
     orientationQ = q;
-    summary.fused_heading_deg = fusedHeadingDeg;
-    summary.roll_deg = lastRollRad * RAD_TO_DEG_F;
-    summary.pitch_deg = lastPitchRad * RAD_TO_DEG_F;
-    summary.orientation_confidence =
-        (stationaryCalibrationValid ? 0.5f : 0.2f) +
-        (yawAlignmentValid ? 0.5f : (gpsValid && speedMph >= ORIENTATION_MIN_GPS_SPEED_MPH ? 0.2f : 0.0f));
-    if (summary.orientation_confidence > 1.0f) {
-        summary.orientation_confidence = 1.0f;
-    }
+    eulerFromQuaternion(orientationQ, lastRollRad, lastPitchRad, lastYawRad);
+    summary.mount_yaw_offset_deg = wrapDeltaDeg(wrapAngleDeg(lastYawRad * RAD_TO_DEG_F));
+    summary.mount_roll_offset_deg = lastRollRad * RAD_TO_DEG_F;
+    summary.mount_pitch_offset_deg = lastPitchRad * RAD_TO_DEG_F;
+    summary.mount_status_bits = buildMountStatusBits(freezeThisWindow);
     summary.valid = true;
     return summary;
 }
@@ -433,15 +698,13 @@ void resetAccelCalibrationState() {
     gyroBiasX = 0.0f;
     gyroBiasY = 0.0f;
     gyroBiasZ = 0.0f;
-    stationaryCalibrationValid = false;
-    yawAlignmentValid = false;
-    stationarySummaryCount = 0;
-    stationarySumAvgAccelX = 0.0f;
-    stationarySumAvgAccelY = 0.0f;
-    stationarySumAvgGyroX = 0.0f;
-    stationarySumAvgGyroY = 0.0f;
-    stationarySumAvgGyroZ = 0.0f;
     orientationQ = {1.0f, 0.0f, 0.0f, 0.0f};
+    persistedCalibrationLoaded = false;
+    gravityVerifiedThisSession = false;
+    yawVerifiedThisSession = false;
+    dynamicFreezeActive = false;
+    calibrationPhase = CAL_PHASE_IDLE;
+    clearCalibrationWindowState();
     latestSample = {};
 }
 

@@ -38,7 +38,8 @@ const GPS_LOGS_COLUMNS = [
   "speed", "heading", "satellites", "hdop", "max_g_force", "max_lateral_g",
   "rms_vibration", "avg_g_force", "gps_valid", "avg_x", "avg_y", "avg_z",
   "gyro_x", "gyro_y", "gyro_z", "longitudinal_g", "lateral_g", "vertical_g",
-  "yaw_rate_dps", "fused_heading_deg", "roll_deg", "pitch_deg", "orientation_confidence",
+  "yaw_rate_dps", "mount_yaw_offset_deg", "mount_roll_offset_deg",
+  "mount_pitch_offset_deg", "mount_status_bits",
 ];
 
 const GPS_LOGS_COLUMN_TYPES = [
@@ -46,7 +47,7 @@ const GPS_LOGS_COLUMN_TYPES = [
   "FLOAT", "FLOAT", "INTEGER", "FLOAT", "FLOAT", "FLOAT",
   "FLOAT", "FLOAT", "BOOLEAN", "FLOAT", "FLOAT", "FLOAT",
   "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT",
-  "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT",
+  "FLOAT", "FLOAT", "FLOAT", "FLOAT", "INTEGER",
 ];
 
 const TRIP_METRICS_COLUMNS = [

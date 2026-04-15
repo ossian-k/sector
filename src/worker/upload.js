@@ -144,10 +144,10 @@ function parseBinaryRecord(buf) {
     lateral_g:              v.getInt16(53,  true) / 1000,
     vertical_g:             v.getInt16(55,  true) / 1000,
     yaw_rate_dps:           v.getInt16(57,  true) / 10,
-    fused_heading_deg:      v.getUint16(59, true) / 10,
-    roll_deg:               v.getInt16(61,  true) / 100,
-    pitch_deg:              v.getInt16(63,  true) / 100,
-    orientation_confidence: v.getUint8(65)        / 255,
+    mount_yaw_offset_deg:   v.getInt16(59,  true) / 10,
+    mount_roll_offset_deg:  v.getInt16(61,  true) / 100,
+    mount_pitch_offset_deg: v.getInt16(63,  true) / 100,
+    mount_status_bits:      v.getUint8(65),
   };
 }
 
@@ -164,7 +164,8 @@ async function ingestBinaryRecords(db, deviceId, mac, records) {
        (device_id, seq, timestamp, latitude, longitude, altitude, speed, heading,
         satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
         gps_valid, avg_x, avg_y, avg_z, gyro_x, gyro_y, gyro_z, longitudinal_g, lateral_g,
-        vertical_g, yaw_rate_dps, fused_heading_deg, roll_deg, pitch_deg, orientation_confidence)
+        vertical_g, yaw_rate_dps, mount_yaw_offset_deg, mount_roll_offset_deg,
+        mount_pitch_offset_deg, mount_status_bits)
      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
   );
 
@@ -178,8 +179,8 @@ async function ingestBinaryRecords(db, deviceId, mac, records) {
           r.speed, r.heading, r.satellites, r.hdop, r.max_g_force, r.max_lateral_g,
           r.rms_vibration, r.avg_g_force, r.gps_valid, r.avg_x, r.avg_y, r.avg_z,
           r.gyro_x, r.gyro_y, r.gyro_z, r.longitudinal_g, r.lateral_g,
-          r.vertical_g, r.yaw_rate_dps, r.fused_heading_deg, r.roll_deg,
-          r.pitch_deg, r.orientation_confidence
+          r.vertical_g, r.yaw_rate_dps, r.mount_yaw_offset_deg, r.mount_roll_offset_deg,
+          r.mount_pitch_offset_deg, r.mount_status_bits
         )
       )
     );

@@ -47,10 +47,10 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   lateral_g       REAL,               
   vertical_g      REAL,
   yaw_rate_dps    REAL,
-  fused_heading_deg REAL,
-  roll_deg        REAL,
-  pitch_deg       REAL,
-  orientation_confidence REAL,
+  mount_yaw_offset_deg REAL,
+  mount_roll_offset_deg REAL,
+  mount_pitch_offset_deg REAL,
+  mount_status_bits INTEGER,
   UNIQUE (device_id, seq, timestamp)
 );
 

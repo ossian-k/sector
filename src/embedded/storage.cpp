@@ -216,17 +216,17 @@ static int binaryRecordToCsv(const uint8_t *pt, char *outBuf, size_t outBufLen) 
     int16_t  latG     = readI16(pt, 53);
     int16_t  vertG    = readI16(pt, 55);
     int16_t  yaw      = readI16(pt, 57);
-    uint16_t fusedHdg = readU16(pt, 59);
-    int16_t  roll     = readI16(pt, 61);
-    int16_t  pitch    = readI16(pt, 63);
-    uint8_t  conf     = readU8 (pt, 65);
+    int16_t  mountYaw   = readI16(pt, 59);
+    int16_t  mountRoll  = readI16(pt, 61);
+    int16_t  mountPitch = readI16(pt, 63);
+    uint8_t  mountBits  = readU8 (pt, 65);
 
     char timestamp[32];
     formatEpochMsIso8601(epochMs, timestamp, sizeof(timestamp));
 
     int n = snprintf(outBuf, outBufLen,
         "%lu,%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.1f,%.3f,%.3f,%.4f,%.3f,%d,"
-        "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f",
+        "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%u",
         (unsigned long)seq, timestamp,
         (double)lat7 / 1e7, (double)lon7 / 1e7,
         (float)alt, spd10 / 10.0f, hdg10 / 10.0f,
@@ -237,9 +237,9 @@ static int binaryRecordToCsv(const uint8_t *pt, char *outBuf, size_t outBufLen) 
         ax / 1000.0f, ay / 1000.0f, az / 1000.0f,
         gx / 10.0f, gy / 10.0f, gz / 10.0f,
         longG / 1000.0f, latG / 1000.0f, vertG / 1000.0f,
-        yaw / 10.0f, fusedHdg / 10.0f,
-        roll / 100.0f, pitch / 100.0f,
-        conf / 255.0f);
+        yaw / 10.0f, mountYaw / 10.0f,
+        mountRoll / 100.0f, mountPitch / 100.0f,
+        (unsigned int)mountBits);
     return (n > 0 && n < (int)outBufLen) ? n : -1;
 }
 
@@ -483,10 +483,6 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     // Build 66-byte packed binary record
     uint8_t pt[RECORD_BYTES];
 
-    float fusedHdg = accel.valid ? accel.fused_heading_deg : 0.0f;
-    fusedHdg = fusedHdg - floorf(fusedHdg / 360.0f) * 360.0f;  // fmodf into [0,360)
-    if (fusedHdg < 0.0f) fusedHdg += 360.0f;
-
     writeU8 (pt,  0, RECORD_VERSION);
     writeU32(pt,  1, seq);
     writeI64(pt,  5, epochMs);
@@ -512,10 +508,10 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     writeI16(pt, 53, (int16_t)((accel.valid ? accel.lateral_g      : 0.0f) * 1000.0f));
     writeI16(pt, 55, (int16_t)((accel.valid ? accel.vertical_g     : 0.0f) * 1000.0f));
     writeI16(pt, 57, (int16_t)((accel.valid ? accel.yaw_rate_dps   : 0.0f) * 10.0f));
-    writeU16(pt, 59, (uint16_t)(fusedHdg * 10.0f));
-    writeI16(pt, 61, (int16_t)((accel.valid ? accel.roll_deg       : 0.0f) * 100.0f));
-    writeI16(pt, 63, (int16_t)((accel.valid ? accel.pitch_deg      : 0.0f) * 100.0f));
-    writeU8 (pt, 65, (uint8_t)((accel.valid ? accel.orientation_confidence : 0.0f) * 255.0f));
+    writeI16(pt, 59, (int16_t)((accel.valid ? accel.mount_yaw_offset_deg   : 0.0f) * 10.0f));
+    writeI16(pt, 61, (int16_t)((accel.valid ? accel.mount_roll_offset_deg  : 0.0f) * 100.0f));
+    writeI16(pt, 63, (int16_t)((accel.valid ? accel.mount_pitch_offset_deg : 0.0f) * 100.0f));
+    writeU8 (pt, 65, accel.valid ? accel.mount_status_bits : 0);
 
 #ifdef UNIT_TEST
     // Native test build: write raw binary (no encryption)

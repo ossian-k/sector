@@ -37,10 +37,10 @@ Binary record layout (66 bytes, all little-endian):
   53  int16   lateral_g        (× 1000)
   55  int16   vertical_g       (× 1000)
   57  int16   yaw_rate_dps     (× 10)
-  59  uint16  fused_heading_deg (× 10)
-  61  int16   roll_deg         (× 100)
-  63  int16   pitch_deg        (× 100)
-  65  uint8   orientation_confidence (× 255)
+  59  int16   mount_yaw_offset_deg   (× 10)
+  61  int16   mount_roll_offset_deg  (× 100)
+  63  int16   mount_pitch_offset_deg (× 100)
+  65  uint8   mount_status_bits
 
 Usage:
     python tools/decrypt_log.py \
@@ -61,7 +61,8 @@ CSV_HEADER = (
     "seq,timestamp,latitude,longitude,altitude_m,speed_mph,heading_deg,"
     "satellites,hdop,max_g,max_lateral_g,rms_vibration,avg_g,gps_valid,"
     "avg_x,avg_y,avg_z,gyro_x,gyro_y,gyro_z,longitudinal_g,lateral_g,"
-    "vertical_g,yaw_rate_dps,fused_heading_deg,roll_deg,pitch_deg,orientation_confidence"
+    "vertical_g,yaw_rate_dps,mount_yaw_offset_deg,mount_roll_offset_deg,"
+    "mount_pitch_offset_deg,mount_status_bits"
 )
 
 IV_LEN      = 16
@@ -70,8 +71,8 @@ RECORD_BYTES = 66
 
 # struct format: B=version I=seq q=ts_ms ii=lat/lon hHH=alt/speed/hdg BhB=sats/hdop/valid
 #                hhH=max_g/max_lat_g/rms_vib h=avg_g hhhh=x/y/z hhh=gyro
-#                hhhh=long_g/lat_g/vert_g/yaw H=fused_hdg hh=roll/pitch B=conf
-RECORD_FMT = "<BIqiihHHBhBhhHhhhhhhhhhhhHhhB"
+#                hhhhhhhhhhhhh=long/lat/vert/yaw + mount yaw/roll/pitch B=status
+RECORD_FMT = "<BIqiihHHBhBhhHhhhhhhhhhhhhhhB"
 assert struct.calcsize(RECORD_FMT) == RECORD_BYTES, \
     f"RECORD_FMT size mismatch: {struct.calcsize(RECORD_FMT)} != {RECORD_BYTES}"
 
@@ -80,7 +81,7 @@ def decode_record(data: bytes) -> str:
     f = struct.unpack_from(RECORD_FMT, data)
     (version, seq, ts_ms, lat7, lon7, alt, spd10, hdg10, sats, hdop10, valid,
      max_g, max_lat_g, rms_vib, avg_g, ax, ay, az,
-     gx, gy, gz, long_g, lat_g, vert_g, yaw, fused_hdg, roll, pitch, conf) = f
+     gx, gy, gz, long_g, lat_g, vert_g, yaw, mount_yaw, mount_roll, mount_pitch, mount_bits) = f
     if version != 0x01:
         raise ValueError(f"Unsupported record version: {version}")
 
@@ -96,8 +97,8 @@ def decode_record(data: bytes) -> str:
         f"{ax / 1000:.4f},{ay / 1000:.4f},{az / 1000:.4f},"
         f"{gx / 10:.4f},{gy / 10:.4f},{gz / 10:.4f},"
         f"{long_g / 1000:.4f},{lat_g / 1000:.4f},{vert_g / 1000:.4f},"
-        f"{yaw / 10:.4f},{fused_hdg / 10:.4f},"
-        f"{roll / 100:.4f},{pitch / 100:.4f},{conf / 255:.4f}"
+        f"{yaw / 10:.4f},{mount_yaw / 10:.4f},"
+        f"{mount_roll / 100:.4f},{mount_pitch / 100:.4f},{mount_bits}"
     )
 
 
