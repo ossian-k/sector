@@ -6,7 +6,7 @@
 
 -- —— Parameters ————————————————————————————————————————————————
 
-SET VARIABLE lat_g_threshold        = 0.2;
+SET VARIABLE lat_g_threshold        = 0.15;
 SET VARIABLE heading_rate_confirm   = 3.0;
 SET VARIABLE heading_rate_hairpin   = 15.0;
 SET VARIABLE heading_smoothing_rows = 2;
@@ -16,7 +16,7 @@ SET VARIABLE exit_settling          = 2;
 SET VARIABLE min_duration_records   = 5;
 SET VARIABLE min_total_rotation_deg = 15.0;
 SET VARIABLE max_gap_sec            = 1.5;
-SET VARIABLE min_sample_density_hz  = 2.0;
+SET VARIABLE min_sample_density_hz  = 5.0;
 SET VARIABLE match_radius_m         = 50;
 SET VARIABLE apex_match_radius_m    = 40;
 SET VARIABLE max_sequence_delta     = 2;

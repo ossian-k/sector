@@ -784,7 +784,7 @@ The Worker exposes a `POST /query` endpoint that proxies arbitrary read-only SQL
 
 **Authentication:** Every request must include the header `X-Query-Password` matching the `QUERY_PASSWORD` Worker secret. Requests without a valid password return 401.
 
-**Read-only enforcement:** Two layers. First, a word-boundary regex rejects SQL containing write keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`, `REPLACE`, `ATTACH`, `DETACH`, `COPY`, `VACUUM`, `PRAGMA`) before the query is sent. Second, the connection string is generated from `MOTHERDUCK_DATABASE` and `MOTHERDUCK_TOKEN`. After connecting, the Worker immediately executes `SET motherduck_readonly = true` to enforce read-only mode at the MotherDuck session level, independent of the keyword guard.
+**Read-only enforcement:** A word-boundary regex rejects SQL containing write keywords (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `CREATE`, `ALTER`, `TRUNCATE`, `REPLACE`, `ATTACH`, `DETACH`, `COPY`, `VACUUM`, `PRAGMA`) before the query is sent. The connection string is generated from `MOTHERDUCK_DATABASE` and `MOTHERDUCK_TOKEN`. Earlier versions also executed `SET motherduck_readonly = true` after connecting, but MotherDuck no longer allows that session setting on this path, so the Worker now relies on the SQL keyword guard only.
 
 **CORS:** All responses include `Access-Control-Allow-Origin: *` to permit requests from the Cloudflare Pages web app.
 

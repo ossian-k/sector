@@ -4,35 +4,35 @@
 
 [env:car1]
 extends = env:base
-extra_scripts = flash_nvs.py
+extra_scripts = post:tools/flash_nvs.py
 build_flags =
     ${env:base.build_flags}
     -DDEVICE_ENV=\"car1\"
 
 [env:car2]
 extends = env:base
-extra_scripts = flash_nvs.py
+extra_scripts = post:tools/flash_nvs.py
 build_flags =
     ${env:base.build_flags}
     -DDEVICE_ENV=\"car2\"
 
 [env:car3]
 extends = env:base
-extra_scripts = flash_nvs.py
+extra_scripts = post:tools/flash_nvs.py
 build_flags =
     ${env:base.build_flags}
     -DDEVICE_ENV=\"car3\"
 
 [env:car4]
 extends = env:base
-extra_scripts = flash_nvs.py
+extra_scripts = post:tools/flash_nvs.py
 build_flags =
     ${env:base.build_flags}
     -DDEVICE_ENV=\"car4\"
 
 [env:car5]
 extends = env:base
-extra_scripts = flash_nvs.py
+extra_scripts = post:tools/flash_nvs.py
 build_flags =
     ${env:base.build_flags}
     -DDEVICE_ENV=\"car5\"

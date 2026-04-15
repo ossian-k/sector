@@ -3,6 +3,9 @@ main = "index.js"
 compatibility_date = "2024-09-23"
 compatibility_flags = ["nodejs_compat"]  # required for pg (node-postgres)
 
+[limits]
+cpu_ms = 300_000
+
 [vars]
 R2_BUCKET_NAME = "sector-raw-uploads"
 
@@ -28,6 +31,8 @@ queue = "sector-upload-ingest"
 
 [[queues.consumers]]
 queue = "sector-upload-ingest"
+max_batch_size = 1
+max_batch_timeout = 1
 
 # Secrets — set via `wrangler secret put` (never add values here):
 #   R2_ACCOUNT_ID        — Cloudflare account ID used for direct R2 presigned URLs

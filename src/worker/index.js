@@ -220,13 +220,13 @@ async function handleMetrics(request, db) {
 // Auth: Requires X-Query-Password header matching env.QUERY_PASSWORD secret.
 //       Always enforced — no unauthenticated access is permitted.
 //
-// Read-only enforcement: Two layers —
-//   1. Write keyword guard: rejects SQL containing INSERT, UPDATE, DELETE,
-//      DROP, CREATE, ALTER, TRUNCATE, REPLACE, ATTACH, DETACH, COPY, VACUUM,
-//      or PRAGMA as whole words before the query is sent.
-//   2. Session-level: immediately after connect(), the handler executes
-//      SET motherduck_readonly = true, enforcing read-only mode at the
-//      MotherDuck session level independent of the keyword guard.
+// Read-only enforcement: The handler rejects SQL containing INSERT, UPDATE,
+// DELETE, DROP, CREATE, ALTER, TRUNCATE, REPLACE, ATTACH, DETACH, COPY,
+// VACUUM, or PRAGMA as whole words before the query is sent.
+//
+// Note: MotherDuck previously allowed `SET motherduck_readonly = true`, but
+// that session setting is no longer accepted for this connection path.
+// The keyword guard is therefore the only read-only enforcement layer here.
 //   Uses the shared MOTHERDUCK_CONNECTION_STRING (same as the sync handler).
 //
 // CORS: All responses include Access-Control-Allow-Origin: * so the endpoint
@@ -286,8 +286,6 @@ async function handleQuery(request, env) {
 
   try {
     await client.connect();
-    // Enforce read-only mode at the session level as a second layer of defence.
-    await client.query("SET motherduck_readonly = true");
     const result = await client.query(sql);
     return new Response(JSON.stringify(result.rows), {
       status: 200,
