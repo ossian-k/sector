@@ -5,6 +5,7 @@
 .vscode/ipch
 .claude
 .platformio-home
+tools/**/__pycache__/
 
 # Per-car PlatformIO environments — contains device names
 platformio.local.ini
