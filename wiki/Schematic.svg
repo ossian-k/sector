@@ -101,13 +101,13 @@
   <circle cx="170" cy="392" r="2" fill="#0F6E56"/>
   <circle cx="170" cy="409" r="2" fill="#0F6E56"/>
 
-  <!-- BMI SDA → GPIO 0 (shared) -->
-  <path d="M170,392 L210,392 L210,257 L278,257" class="wire-i2c"/>
-  <text x="195" y="320" class="val">SDA→GPIO 0</text>
+  <!-- BMI SDA → GPIO 6 (shared) -->
+  <path d="M170,392 L520,392 L520,327 L462,327" class="wire-i2c"/>
+  <text x="385" y="385" class="val">SDA→GPIO 6</text>
 
-  <!-- BMI SCL → GPIO 1 (shared) -->
-  <path d="M170,409 L200,409 L200,277 L278,277" class="wire-i2c"/>
-  <text x="185" y="345" class="val">SCL→GPIO 1</text>
+  <!-- BMI SCL → GPIO 7 (shared) -->
+  <path d="M170,409 L530,409 L530,302 L462,302" class="wire-i2c"/>
+  <text x="385" y="404" class="val">SCL→GPIO 7</text>
 
   <!-- BMI power -->
   <text x="100" y="338" text-anchor="middle" class="note">VCC→3V3 · GND→GND</text>
@@ -150,21 +150,21 @@
   <circle cx="580" cy="347" r="2" fill="#2255aa"/>
   <circle cx="580" cy="367" r="2" fill="#2255aa"/>
 
-  <!-- SD CS → GPIO 7 (under MCU) -->
-  <path d="M580,307 L540,307 L540,302 L462,302" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
-  <text x="548" y="298" class="val">GPIO 7</text>
+  <!-- SD CS → GPIO 0 (under MCU) -->
+  <path d="M580,307 L250,307 L250,257 L278,257" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="290" y="252" class="val">GPIO 0</text>
 
-  <!-- SD CLK → GPIO 4 (under MCU) -->
-  <path d="M580,327 L530,327 L530,327 L462,327" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
-  <text x="538" y="322" class="val">GPIO 4</text>
+  <!-- SD CLK → GPIO 3 (under MCU) -->
+  <path d="M580,327 L250,327 L250,302 L278,302" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="290" y="297" class="val">GPIO 3</text>
 
-  <!-- SD MISO → GPIO 5 (under MCU) -->
-  <path d="M580,347 L540,347 L540,347 L462,347" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
-  <text x="548" y="342" class="val">GPIO 5</text>
+  <!-- SD MISO → GPIO 4 (under MCU) -->
+  <path d="M580,347 L250,347 L250,327 L278,327" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="290" y="322" class="val">GPIO 4</text>
 
-  <!-- SD MOSI → GPIO 6 (under MCU) -->
-  <path d="M580,367 L530,367 L530,357 L462,357" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
-  <text x="538" y="358" class="val">GPIO 6</text>
+  <!-- SD MOSI → GPIO 1 (under MCU) -->
+  <path d="M580,367 L250,367 L250,277 L278,277" stroke="#2255aa" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="290" y="272" class="val">GPIO 1</text>
 
   <!-- SD power -->
   <text x="650" y="248" text-anchor="middle" class="note">VCC→3V3 · GND→GND</text>
@@ -243,9 +243,9 @@
   <circle cx="575" cy="840" r="3" fill="#444"/>
   <text x="575" y="852" text-anchor="middle" class="note">across R2</text>
 
-  <!-- VDIV → GPIO 3 -->
-  <path d="M485,730 L485,710 L620,710 L620,545 L278,545 L278,302" stroke="#639922" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
-  <text x="626" y="635" class="val">→ GPIO 3</text>
+  <!-- VDIV → GPIO 5 -->
+  <path d="M485,730 L485,710 L620,710 L620,347 L462,347" stroke="#639922" stroke-width="1.5" stroke-dasharray="4,3" fill="none"/>
+  <text x="626" y="635" class="val">→ GPIO 5</text>
 
   <!-- Layout hints -->
   <text x="100" y="540" text-anchor="middle" class="note">← LEFT SIDE</text>

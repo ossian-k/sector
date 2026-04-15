@@ -5,12 +5,34 @@
 #include <time.h>
 
 #ifndef UNIT_TEST
-#include "mbedtls/gcm.h"
+#include "mbedtls/aes.h"
+#include "mbedtls/md.h"
 #include "esp_random.h"
-static mbedtls_gcm_context gcmCtx;
-static uint8_t nonceSalt[GCM_NONCE_SALT_LEN];
-static uint32_t nonceCounter = 0;
+
+static const size_t AES_IV_LEN = 16;
+
+// Key bytes stored at initEncryption time, used to init CTR/HMAC per file
+static uint8_t aesKeyBytes[ENCRYPTION_KEY_LEN];
+
+// Write-path AES-CTR + HMAC state (per open file, reset on openLogFile)
+static mbedtls_aes_context     aesCtrCtx;
+static uint8_t                 ctrNonceCounter[AES_IV_LEN];
+static uint8_t                 ctrStreamBlock[AES_IV_LEN];
+static size_t                  ctrOffset = 0;
+static mbedtls_md_context_t    hmacCtx;
+
+// Read-path AES-CTR state (for readAndDecryptRecord, reset on first call per file)
+static mbedtls_aes_context     aesCtrReadCtx;
+static uint8_t                 ctrReadCounter[AES_IV_LEN];
+static uint8_t                 ctrReadStreamBlock[AES_IV_LEN];
+static size_t                  ctrReadOffset    = 0;
+static int32_t                 ctrReadTotal     = -1;  // -1 = uninitialized
+static int32_t                 ctrReadCurrent   = 0;
 #endif
+
+// On-disk binary record size and version byte
+static const size_t  RECORD_BYTES   = 66;
+static const uint8_t RECORD_VERSION = 0x01;
 
 static SPIClass spiSD(FSPI);
 static int64_t lastLoggedEpochMs = -1;
@@ -44,9 +66,6 @@ static bool buildRecordEpochMs(const GPSRecord &gps, int64_t &epochMsOut) {
     }
 
     // No GPS time — use monotonic dead-reckoning from the last logged timestamp.
-    // getLocalTime() gives only second resolution and millis() % 1000 is not
-    // aligned to the RTC second boundary, causing uneven gaps. Dead-reckoning
-    // produces clean 100ms-spaced timestamps for IMU-only records.
     if (lastLoggedEpochMs >= 0) {
         epochMsOut = lastLoggedEpochMs + LOOP_INTERVAL_MS;
         return true;
@@ -134,6 +153,98 @@ static bool pathExists(const String &path) {
     return SD.exists(path.c_str());
 }
 
+// ── Binary packing helpers ────────────────────────────────────────────────────
+
+static inline void writeU8 (uint8_t *b, int off, uint8_t  v) { b[off] = v; }
+static inline void writeU16(uint8_t *b, int off, uint16_t v) {
+    b[off] = (uint8_t)(v & 0xFF); b[off+1] = (uint8_t)((v >> 8) & 0xFF);
+}
+static inline void writeI16(uint8_t *b, int off, int16_t  v) { writeU16(b, off, (uint16_t)v); }
+static inline void writeU32(uint8_t *b, int off, uint32_t v) {
+    for (int i = 0; i < 4; i++) b[off+i] = (uint8_t)((v >> (8*i)) & 0xFF);
+}
+static inline void writeI32(uint8_t *b, int off, int32_t  v) { writeU32(b, off, (uint32_t)v); }
+static inline void writeI64(uint8_t *b, int off, int64_t  v) {
+    for (int i = 0; i < 8; i++) b[off+i] = (uint8_t)(((uint64_t)v >> (8*i)) & 0xFF);
+}
+
+// ── Binary parsing helpers (for readAndDecryptRecord) ────────────────────────
+
+static inline uint8_t  readU8 (const uint8_t *b, int off) { return b[off]; }
+static inline uint16_t readU16(const uint8_t *b, int off) {
+    return (uint16_t)b[off] | ((uint16_t)b[off+1] << 8);
+}
+static inline int16_t  readI16(const uint8_t *b, int off) { return (int16_t)readU16(b, off); }
+static inline uint32_t readU32(const uint8_t *b, int off) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) v |= (uint32_t)b[off+i] << (8*i);
+    return v;
+}
+static inline int32_t  readI32(const uint8_t *b, int off) { return (int32_t)readU32(b, off); }
+static inline int64_t  readI64(const uint8_t *b, int off) {
+    int64_t v = 0;
+    for (int i = 0; i < 8; i++) v |= (int64_t)((uint64_t)b[off+i] << (8*i));
+    return v;
+}
+
+static int binaryRecordToCsv(const uint8_t *pt, char *outBuf, size_t outBufLen) {
+    const uint8_t version  = readU8(pt, 0);
+    if (version != RECORD_VERSION) {
+        return -1;
+    }
+    uint32_t seq      = readU32(pt, 1);
+    int64_t  epochMs  = readI64(pt, 5);
+    int32_t  lat7     = readI32(pt, 13);
+    int32_t  lon7     = readI32(pt, 17);
+    int16_t  alt      = readI16(pt, 21);
+    uint16_t spd10    = readU16(pt, 23);
+    uint16_t hdg10    = readU16(pt, 25);
+    uint8_t  sats     = readU8 (pt, 27);
+    int16_t  hdop10   = readI16(pt, 28);
+    uint8_t  valid    = readU8 (pt, 30);
+    int16_t  maxG     = readI16(pt, 31);
+    int16_t  maxLatG  = readI16(pt, 33);
+    uint16_t rmsVib   = readU16(pt, 35);
+    int16_t  avgG     = readI16(pt, 37);
+    int16_t  ax       = readI16(pt, 39);
+    int16_t  ay       = readI16(pt, 41);
+    int16_t  az       = readI16(pt, 43);
+    int16_t  gx       = readI16(pt, 45);
+    int16_t  gy       = readI16(pt, 47);
+    int16_t  gz       = readI16(pt, 49);
+    int16_t  longG    = readI16(pt, 51);
+    int16_t  latG     = readI16(pt, 53);
+    int16_t  vertG    = readI16(pt, 55);
+    int16_t  yaw      = readI16(pt, 57);
+    uint16_t fusedHdg = readU16(pt, 59);
+    int16_t  roll     = readI16(pt, 61);
+    int16_t  pitch    = readI16(pt, 63);
+    uint8_t  conf     = readU8 (pt, 65);
+
+    char timestamp[32];
+    formatEpochMsIso8601(epochMs, timestamp, sizeof(timestamp));
+
+    int n = snprintf(outBuf, outBufLen,
+        "%lu,%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.1f,%.3f,%.3f,%.4f,%.3f,%d,"
+        "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f",
+        (unsigned long)seq, timestamp,
+        (double)lat7 / 1e7, (double)lon7 / 1e7,
+        (float)alt, spd10 / 10.0f, hdg10 / 10.0f,
+        (int)sats, hdop10 / 10.0f,
+        maxG / 1000.0f, maxLatG / 1000.0f,
+        rmsVib / 10000.0f, avgG / 1000.0f,
+        (int)valid,
+        ax / 1000.0f, ay / 1000.0f, az / 1000.0f,
+        gx / 10.0f, gy / 10.0f, gz / 10.0f,
+        longG / 1000.0f, latG / 1000.0f, vertG / 1000.0f,
+        yaw / 10.0f, fusedHdg / 10.0f,
+        roll / 100.0f, pitch / 100.0f,
+        conf / 255.0f);
+    return (n > 0 && n < (int)outBufLen) ? n : -1;
+}
+
+// ── SD init ───────────────────────────────────────────────────────────────────
+
 bool initSD() {
     sdMounted = false;
 
@@ -152,7 +263,7 @@ bool initSD() {
     delay(SD_INIT_DELAY_MS);
 #endif
 
-    static const uint32_t kSdRetryHz[] = { 400000, 1000000, 4000000 };
+    static const uint32_t kSdRetryHz[] = { 4000000, 1000000, 400000 };
     for (size_t i = 0; i < (sizeof(kSdRetryHz) / sizeof(kSdRetryHz[0])); i++) {
         const uint32_t frequencyHz = kSdRetryHz[i];
         SD.end();
@@ -224,11 +335,12 @@ String getUploadManifestPath() {
     return getStorageRootDir() + "/upload_manifest.jsonl";
 }
 
+// ── Encryption init ───────────────────────────────────────────────────────────
+
 #ifndef UNIT_TEST
 bool initEncryption(const String &aesKeyHex) {
     if (aesKeyHex.length() != 32) return false;
 
-    uint8_t keyBytes[ENCRYPTION_KEY_LEN];
     for (int i = 0; i < ENCRYPTION_KEY_LEN; i++) {
         char hi = aesKeyHex[i * 2];
         char lo = aesKeyHex[i * 2 + 1];
@@ -241,29 +353,32 @@ bool initEncryption(const String &aesKeyHex) {
         int hv = hexVal(hi);
         int lv = hexVal(lo);
         if (hv < 0 || lv < 0) return false;
-        keyBytes[i] = (uint8_t)((hv << 4) | lv);
+        aesKeyBytes[i] = (uint8_t)((hv << 4) | lv);
     }
 
-    mbedtls_gcm_init(&gcmCtx);
-    int ret = mbedtls_gcm_setkey(&gcmCtx, MBEDTLS_CIPHER_ID_AES,
-                                  keyBytes, ENCRYPTION_KEY_LEN * 8);
-    if (ret != 0) return false;
+    // Set up HMAC-SHA256 context (re-started per file in openLogFile)
+    mbedtls_md_init(&hmacCtx);
+    if (mbedtls_md_setup(&hmacCtx,
+                         mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) != 0) {
+        return false;
+    }
 
-    esp_fill_random(nonceSalt, GCM_NONCE_SALT_LEN);
-    nonceCounter = 0;
+    // Set up read-path AES context
+    mbedtls_aes_init(&aesCtrReadCtx);
+    ctrReadTotal = -1;
+
     return true;
 }
 
-static void buildNonce(uint8_t nonce[GCM_NONCE_LEN]) {
-    time_t now = time(nullptr);
-    nonce[0] = (now >> 24) & 0xFF;
-    nonce[1] = (now >> 16) & 0xFF;
-    nonce[2] = (now >>  8) & 0xFF;
-    nonce[3] = (now      ) & 0xFF;
-    memcpy(&nonce[4], nonceSalt, GCM_NONCE_SALT_LEN);
-    // XOR last byte with counter low byte to disambiguate within same second
-    nonce[11] ^= (nonceCounter & 0xFF);
-    nonceCounter++;
+// Finalize HMAC and close the current log file. Called from closeLogFile()
+// and from openLogFile() when switching to a new path.
+static void finalizeAndCloseLogFile() {
+    if (!logFile) return;
+    uint8_t hmac[32];
+    mbedtls_md_hmac_finish(&hmacCtx, hmac);
+    logFile.write(hmac, 32);
+    logFile.flush();
+    logFile.close();
 }
 #else
 bool initEncryption(const String &aesKeyHex) {
@@ -271,6 +386,8 @@ bool initEncryption(const String &aesKeyHex) {
     return true;
 }
 #endif
+
+// ── Log file management ───────────────────────────────────────────────────────
 
 bool openLogFile(const String &logPath) {
 #ifdef UNIT_TEST
@@ -280,17 +397,40 @@ bool openLogFile(const String &logPath) {
         return true;
     }
     if (logFile) {
-        logFile.flush();
-        logFile.close();
+        finalizeAndCloseLogFile();
     }
     logFile = SD.open(logPath, FILE_APPEND);
-    if (logFile) {
-        openLogPath = logPath;
-        lastLogFlushMs = millis();
-    } else {
+    if (!logFile) {
         openLogPath = "";
+        return false;
     }
-    return (bool)logFile;
+    openLogPath = logPath;
+    lastLogFlushMs = millis();
+
+    if (logFile.size() == 0) {
+        // New file: generate random IV, write it, initialize CTR and HMAC
+        uint8_t iv[AES_IV_LEN];
+        esp_fill_random(iv, AES_IV_LEN);
+        logFile.write(iv, AES_IV_LEN);
+
+        mbedtls_aes_init(&aesCtrCtx);
+        mbedtls_aes_setkey_enc(&aesCtrCtx, aesKeyBytes, ENCRYPTION_KEY_LEN * 8);
+        memcpy(ctrNonceCounter, iv, AES_IV_LEN);
+        memset(ctrStreamBlock, 0, AES_IV_LEN);
+        ctrOffset = 0;
+
+        mbedtls_md_hmac_starts(&hmacCtx, aesKeyBytes, ENCRYPTION_KEY_LEN);
+        mbedtls_md_hmac_update(&hmacCtx, iv, AES_IV_LEN);
+    } else {
+        // Non-empty file opened unexpectedly — per-boot-session filenames
+        // should prevent this, but refuse to append to avoid CTR reuse.
+        Serial.printf("openLogFile: non-empty file %s — refusing to append\n",
+                      logPath.c_str());
+        logFile.close();
+        openLogPath = "";
+        return false;
+    }
+    return true;
 #endif
 }
 
@@ -306,13 +446,14 @@ void flushLogFile() {
 void closeLogFile() {
 #ifndef UNIT_TEST
     if (logFile) {
-        logFile.flush();
-        logFile.close();
+        finalizeAndCloseLogFile();
     }
     openLogPath = "";
     lastLogFlushMs = 0;
 #endif
 }
+
+// ── writeRecord ───────────────────────────────────────────────────────────────
 
 bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel) {
     if (!sdMounted) return false;
@@ -324,81 +465,69 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     if (!logFile) return false;
 #endif
 
-    char timestamp[32];
     int64_t epochMs = 0;
     if (buildRecordEpochMs(gps, epochMs)) {
         if (lastLoggedEpochMs >= 0 && epochMs <= lastLoggedEpochMs) {
             epochMs = lastLoggedEpochMs + LOOP_INTERVAL_MS;
         }
         lastLoggedEpochMs = epochMs;
-        formatEpochMsIso8601(epochMs, timestamp, sizeof(timestamp));
     } else {
-        return false;
-    }
-
-    uint32_t seq = nextRecordSequence++;
-
-    char plaintext[256];
-    int ptLen = snprintf(plaintext, sizeof(plaintext),
-                "%lu,%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.1f,%.3f,%.3f,%.4f,%.3f,%d,%.4f,%.4f,%.4f",
-                (unsigned long)seq, timestamp,
-                gps.latitude, gps.longitude,
-                gps.altitude_m, gps.speed_mph, gps.heading_deg,
-                gps.satellites, gps.hdop,
-                accel.valid ? accel.max_g_force : 0.0f,
-                accel.valid ? accel.max_lateral_g : 0.0f,
-                accel.valid ? accel.rms_vibration : 0.0f,
-                accel.valid ? accel.avg_g_force : 0.0f,
-                gps.gps_valid ? 1 : 0,
-                accel.valid ? accel.avg_x : 0.0f,
-                accel.valid ? accel.avg_y : 0.0f,
-                accel.valid ? accel.avg_z : 0.0f);
-    if (ptLen < 0 || ptLen >= (int)sizeof(plaintext)) {
 #ifdef UNIT_TEST
         file.close();
 #endif
         return false;
     }
 
+    uint32_t seq = nextRecordSequence++;
+
+    // Build 66-byte packed binary record
+    uint8_t pt[RECORD_BYTES];
+
+    float fusedHdg = accel.valid ? accel.fused_heading_deg : 0.0f;
+    fusedHdg = fusedHdg - floorf(fusedHdg / 360.0f) * 360.0f;  // fmodf into [0,360)
+    if (fusedHdg < 0.0f) fusedHdg += 360.0f;
+
+    writeU8 (pt,  0, RECORD_VERSION);
+    writeU32(pt,  1, seq);
+    writeI64(pt,  5, epochMs);
+    writeI32(pt, 13, (int32_t)(gps.latitude  * 1e7));
+    writeI32(pt, 17, (int32_t)(gps.longitude * 1e7));
+    writeI16(pt, 21, (int16_t)gps.altitude_m);
+    writeU16(pt, 23, (uint16_t)(gps.speed_mph   * 10.0f));
+    writeU16(pt, 25, (uint16_t)(gps.heading_deg * 10.0f));
+    writeU8 (pt, 27, (uint8_t)gps.satellites);
+    writeI16(pt, 28, (int16_t)(gps.hdop * 10.0f));
+    writeU8 (pt, 30, gps.gps_valid ? 1 : 0);
+    writeI16(pt, 31, (int16_t)((accel.valid ? accel.max_g_force    : 0.0f) * 1000.0f));
+    writeI16(pt, 33, (int16_t)((accel.valid ? accel.max_lateral_g  : 0.0f) * 1000.0f));
+    writeU16(pt, 35, (uint16_t)((accel.valid ? accel.rms_vibration : 0.0f) * 10000.0f));
+    writeI16(pt, 37, (int16_t)((accel.valid ? accel.avg_g_force    : 0.0f) * 1000.0f));
+    writeI16(pt, 39, (int16_t)((accel.valid ? accel.avg_x          : 0.0f) * 1000.0f));
+    writeI16(pt, 41, (int16_t)((accel.valid ? accel.avg_y          : 0.0f) * 1000.0f));
+    writeI16(pt, 43, (int16_t)((accel.valid ? accel.avg_z          : 0.0f) * 1000.0f));
+    writeI16(pt, 45, (int16_t)((accel.valid ? accel.gyro_x         : 0.0f) * 10.0f));
+    writeI16(pt, 47, (int16_t)((accel.valid ? accel.gyro_y         : 0.0f) * 10.0f));
+    writeI16(pt, 49, (int16_t)((accel.valid ? accel.gyro_z         : 0.0f) * 10.0f));
+    writeI16(pt, 51, (int16_t)((accel.valid ? accel.longitudinal_g : 0.0f) * 1000.0f));
+    writeI16(pt, 53, (int16_t)((accel.valid ? accel.lateral_g      : 0.0f) * 1000.0f));
+    writeI16(pt, 55, (int16_t)((accel.valid ? accel.vertical_g     : 0.0f) * 1000.0f));
+    writeI16(pt, 57, (int16_t)((accel.valid ? accel.yaw_rate_dps   : 0.0f) * 10.0f));
+    writeU16(pt, 59, (uint16_t)(fusedHdg * 10.0f));
+    writeI16(pt, 61, (int16_t)((accel.valid ? accel.roll_deg       : 0.0f) * 100.0f));
+    writeI16(pt, 63, (int16_t)((accel.valid ? accel.pitch_deg      : 0.0f) * 100.0f));
+    writeU8 (pt, 65, (uint8_t)((accel.valid ? accel.orientation_confidence : 0.0f) * 255.0f));
+
 #ifdef UNIT_TEST
-    // Native test build: write raw CSV so existing tests remain valid
-    file.printf("%s\n", plaintext);
+    // Native test build: write raw binary (no encryption)
+    file.write(pt, RECORD_BYTES);
+    file.close();
 #else
-    // Device build: encrypt with AES-128-GCM
-    uint8_t nonce[GCM_NONCE_LEN];
-    buildNonce(nonce);
-
-    // Build length-prefixed plaintext: [uint16_le csvLen][CSV bytes]
-    uint8_t ptWithLen[2 + 256];
-    ptWithLen[0] = (uint8_t)(ptLen & 0xFF);
-    ptWithLen[1] = (uint8_t)((ptLen >> 8) & 0xFF);
-    memcpy(&ptWithLen[2], plaintext, ptLen);
-    size_t totalPtLen = 2 + (size_t)ptLen;
-
-    uint8_t ciphertext[2 + 256];
-    uint8_t tag[GCM_TAG_LEN];
-
-    mbedtls_gcm_crypt_and_tag(
-        &gcmCtx,
-        MBEDTLS_GCM_ENCRYPT,
-        totalPtLen,
-        nonce, GCM_NONCE_LEN,
-        nullptr, 0,
-        ptWithLen,
-        ciphertext,
-        GCM_TAG_LEN, tag
-    );
-
-    // On-disk layout:
-    // [2 bytes: total_ct_len LE][12 bytes: nonce][total_ct_len bytes: ciphertext][16 bytes: tag]
-    uint8_t ctLenBuf[2];
-    ctLenBuf[0] = (uint8_t)(totalPtLen & 0xFF);
-    ctLenBuf[1] = (uint8_t)((totalPtLen >> 8) & 0xFF);
-
-    logFile.write(ctLenBuf, 2);
-    logFile.write(nonce, GCM_NONCE_LEN);
-    logFile.write(ciphertext, totalPtLen);
-    logFile.write(tag, GCM_TAG_LEN);
+    // Device build: AES-CTR encrypt and update HMAC
+    uint8_t ct[RECORD_BYTES];
+    mbedtls_aes_crypt_ctr(&aesCtrCtx, RECORD_BYTES,
+                          &ctrOffset, ctrNonceCounter, ctrStreamBlock, pt, ct);
+    mbedtls_md_hmac_update(&hmacCtx, ct, RECORD_BYTES);
+    logFile.write(ct, RECORD_BYTES);
 
     unsigned long nowMs = millis();
     if ((unsigned long)(nowMs - lastLogFlushMs) >= LOG_FLUSH_INTERVAL_MS) {
@@ -407,64 +536,60 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     }
 #endif
 
-#ifdef UNIT_TEST
-    file.close();
-#endif
     return true;
 }
 
+// ── readAndDecryptRecord ──────────────────────────────────────────────────────
+
 #ifdef UNIT_TEST
 int readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen) {
-    // Native test build: read raw CSV line (no encryption)
-    String line = file.readStringUntil('\n');
-    if (line.length() == 0) return -1;
-    size_t len = line.length();
-    if (len >= outBufLen) len = outBufLen - 1;
-    memcpy(outBuf, line.c_str(), len);
-    outBuf[len] = '\0';
-    return (int)len;
+    // Native test build: read raw 66-byte binary record, decode to CSV
+    uint8_t pt[RECORD_BYTES];
+    if (file.read(pt, RECORD_BYTES) != (int)RECORD_BYTES) return -1;
+    return binaryRecordToCsv(pt, outBuf, outBufLen);
 }
 #else
 int readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen) {
-    // On-disk layout:
-    // [2 bytes: total_ct_len LE][12 bytes: nonce][total_ct_len bytes: ciphertext][16 bytes: tag]
+    // File format: [16-byte IV][66*N bytes ciphertext][optional 32-byte HMAC]
+    // Missing trailing HMAC is tolerated so power-loss-truncated files can still be read.
+    if (file.position() == 0) {
+        // First call for this file: read IV, initialize read-path CTR state
+        uint8_t iv[AES_IV_LEN];
+        if (file.read(iv, AES_IV_LEN) != (int)AES_IV_LEN) return -1;
 
-    uint8_t ctLenBuf[2];
-    if (file.read(ctLenBuf, 2) != 2) return -1;  // EOF
-    uint16_t ctLen = (uint16_t)ctLenBuf[0] | ((uint16_t)ctLenBuf[1] << 8);
+        uint32_t fileSize  = file.size();
+        if (fileSize < AES_IV_LEN) return -1;
+        uint32_t remainder = fileSize - (uint32_t)AES_IV_LEN;
+        if (remainder % RECORD_BYTES == 32) {
+            ctrReadTotal = (int32_t)((remainder - 32) / RECORD_BYTES);
+        } else if (remainder % RECORD_BYTES == 0) {
+            ctrReadTotal = (int32_t)(remainder / RECORD_BYTES);
+        } else {
+            return -1;
+        }
+        ctrReadCurrent = 0;
 
-    uint8_t nonce[GCM_NONCE_LEN];
-    if (file.read(nonce, GCM_NONCE_LEN) != GCM_NONCE_LEN) return -1;
-
-    // ctLen is at most 2 + 255 = 257 bytes
-    if (ctLen > 2 + 255) return -1;
-    uint8_t ciphertext[2 + 255];
-    if (file.read(ciphertext, ctLen) != (int)ctLen) return -1;
-
-    uint8_t tag[GCM_TAG_LEN];
-    if (file.read(tag, GCM_TAG_LEN) != GCM_TAG_LEN) return -1;
-
-    uint8_t decrypted[2 + 255];
-    if (mbedtls_gcm_auth_decrypt(
-            &gcmCtx,
-            ctLen,
-            nonce, GCM_NONCE_LEN,
-            nullptr, 0,
-            tag, GCM_TAG_LEN,
-            ciphertext, decrypted) != 0) {
-        Serial.println("GCM auth failed — record skipped");
-        return -1;
+        mbedtls_aes_setkey_enc(&aesCtrReadCtx, aesKeyBytes, ENCRYPTION_KEY_LEN * 8);
+        memcpy(ctrReadCounter, iv, AES_IV_LEN);
+        memset(ctrReadStreamBlock, 0, AES_IV_LEN);
+        ctrReadOffset = 0;
     }
 
-    // First 2 bytes are the little-endian CSV length
-    uint16_t csvLen = (uint16_t)decrypted[0] | ((uint16_t)decrypted[1] << 8);
-    if (csvLen >= outBufLen || csvLen + 2 > ctLen) return -1;
+    if (ctrReadCurrent >= ctrReadTotal) return -1;  // EOF
 
-    memcpy(outBuf, &decrypted[2], csvLen);
-    outBuf[csvLen] = '\0';
-    return (int)csvLen;
+    uint8_t ct[RECORD_BYTES];
+    if (file.read(ct, RECORD_BYTES) != (int)RECORD_BYTES) return -1;
+
+    uint8_t pt[RECORD_BYTES];
+    mbedtls_aes_crypt_ctr(&aesCtrReadCtx, RECORD_BYTES,
+                          &ctrReadOffset, ctrReadCounter, ctrReadStreamBlock, ct, pt);
+    ctrReadCurrent++;
+
+    return binaryRecordToCsv(pt, outBuf, outBufLen);
 }
 #endif
+
+// ── File enumeration ──────────────────────────────────────────────────────────
 
 float getSDFreeSpaceGB() {
     if (!sdMounted) return 0.0f;

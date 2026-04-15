@@ -4,6 +4,8 @@ Date: 2026-03-29
 
 ## Summary
 
+> **Historical note:** This page records a module-specific compatibility investigation from March 2026. It is useful as fallback/debug context, but it is not the canonical source of truth for the current production GPS configuration. The live production settings come from `src/embedded/config.h`.
+
 An installed GPS module advertised as a u-blox `NEO-M8N` did not behave like a normal M8N during boot-time UBX configuration.
 
 Observed symptoms:
@@ -18,8 +20,8 @@ Conclusion:
 
 - This module should be treated as non-standard, counterfeit, or otherwise incompatible with the intended `115200 10Hz UBX` operating mode.
 - A later TS100-specific sweep and passive NMEA capture showed that this module family should still be treated as a `9600` control-path receiver despite conflicting vendor claims about `38400`.
-- Production mode is now set to `9600 10Hz UBX-NAV-PVT`.
-- `9600 5Hz UBX-NAV-PVT + UBX-NAV-DOP` remains the lower-stress fallback if normal runtime instability reappears.
+- At the time of this investigation, the recommended compatibility mode for this module family was `9600 10Hz UBX-NAV-PVT`.
+- `9600 5Hz UBX-NAV-PVT + UBX-NAV-DOP` remained the lower-stress fallback if runtime instability reappeared.
 
 ## Investigation Notes
 
@@ -258,7 +260,7 @@ This mode is therefore the current breadboard-safe fallback when higher GPS upda
 
 ## Final Recommendation
 
-Use on the current hardware in production:
+Use on the investigated breadboard/module combination:
 
 - UART baud: `9600`
 - Navigation rate: `10 Hz`
@@ -278,6 +280,8 @@ Reasoning:
 Fallback mode if runtime instability reappears:
 
 - `9600 5Hz UBX-NAV-PVT + UBX-NAV-DOP`
+
+For the canonical current production configuration, defer to `src/embedded/config.h` and the main [Specification](./Specification.md).
 
 Reasoning:
 

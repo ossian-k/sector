@@ -45,10 +45,12 @@ void flushLogFile();
 // Flush and close the log file — call before deep sleep.
 void closeLogFile();
 
-// Write a single CSV record to the open log file.
-// Stored plaintext columns: seq,timestamp,latitude,longitude,altitude_m,
+// Write one packed binary telemetry record to the open encrypted .logenc file.
+// Decrypted CSV columns: seq,timestamp,latitude,longitude,altitude_m,
 // speed_mph,heading_deg,satellites,hdop,max_g,max_lateral_g,rms_vibration,
-// avg_g,gps_valid,avg_x,avg_y,avg_z
+// avg_g,gps_valid,avg_x,avg_y,avg_z,gyro_x,gyro_y,gyro_z,longitudinal_g,
+// lateral_g,vertical_g,yaw_rate_dps,fused_heading_deg,roll_deg,pitch_deg,
+// orientation_confidence
 bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel);
 
 // Get SD card free space in GB
@@ -72,12 +74,12 @@ int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles);
 // Return the currently open log path, or an empty string if no file is open.
 String getCurrentOpenLogPath();
 
-// Call once at boot after loading NVS. Decodes hex key, initialises mbedTLS
-// GCM context, generates per-boot nonce salt via esp_fill_random().
+// Call once at boot after loading NVS. Decodes the AES-128 key and initialises
+// AES-CTR/HMAC-SHA256 contexts used by the .logenc file format.
 // Returns false if key is missing, wrong length, or mbedTLS init fails.
 bool initEncryption(const String &aesKeyHex);
 
 // Read and decrypt one record from an open File at its current position.
-// Writes decrypted CSV line (null-terminated) into outBuf (max outBufLen bytes).
-// Returns number of plaintext bytes written, or -1 on EOF or auth failure.
+// Writes a decoded CSV line (null-terminated) into outBuf (max outBufLen bytes).
+// Returns number of plaintext bytes written, or -1 on EOF/format failure.
 int readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen);

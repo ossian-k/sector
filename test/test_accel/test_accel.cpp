@@ -1,34 +1,20 @@
-// Native unit tests for accel.cpp (computeAccelSummary) and
-// storage.cpp (writeRecord column format).
-//
-// Run with:  pio test -e native
-//
-// Strategy: include accel.cpp and storage.cpp directly into this translation
-// unit so that their static state (sampleBuffer, sampleCount) and the SD
-// capture buffer are all accessible without a separate linking step.
+// Native unit tests for accel.cpp and storage.cpp.
 
-// ── Stub globals (defined once, here, for the whole TU) ──────────────────────
+#include <Arduino.h>
+#include <SD.h>
+#include <Wire.h>
 
-#include <Arduino.h>   // found in stubs/ via build_flags -I stubs
-#include <SD.h>        // found in stubs/ — provides File capture buffer
-#include <Wire.h>      // found in stubs/ — defines TwoWire
+unsigned long _mock_millis_val = 0;
+SDClass SD;
+TwoWire Wire;
 
-unsigned long _mock_millis_val = 0;   // backs millis() in the Arduino.h stub
-SDClass       SD;                     // backs extern SDClass SD in SD.h stub
-TwoWire       Wire;                   // backs extern TwoWire Wire in Wire.h stub
+#include "accel.cpp"
+#include "storage.cpp"
 
-// ── Units under test ──────────────────────────────────────────────────────────
-#include "accel.cpp"    // exposes sampleBuffer, sampleCount, computeAccelSummary
-#include "storage.cpp"  // exposes writeRecord
-
-// ── Test framework ────────────────────────────────────────────────────────────
 #include <unity.h>
 
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-// Directly populate the static sample buffer in accel.cpp (same TU).
 static void loadSamples(const AccelSample* samples, int count) {
-    resetAccelBuffer();  // sets sampleCount = 0
+    resetAccelBuffer();
     int cap = (int)(sizeof(sampleBuffer) / sizeof(sampleBuffer[0]));
     int n = count < cap ? count : cap;
     for (int i = 0; i < n; i++) {
@@ -38,14 +24,14 @@ static void loadSamples(const AccelSample* samples, int count) {
     sampleCount = n;
 }
 
-// Count occurrences of character c in null-terminated string s.
 static int countChar(const char* s, char c) {
     int n = 0;
-    while (*s) { if (*s++ == c) n++; }
+    while (*s) {
+        if (*s++ == c) n++;
+    }
     return n;
 }
 
-// Return the float value of the fieldIdx-th comma-separated field (0-indexed).
 static float extractField(const char* line, int fieldIdx) {
     const char* p = line;
     for (int i = 0; i < fieldIdx; i++) {
@@ -56,10 +42,34 @@ static float extractField(const char* line, int fieldIdx) {
     return (float)atof(p);
 }
 
-// ── Unity lifecycle ───────────────────────────────────────────────────────────
+static AccelSummary makeSummary(bool valid = true) {
+    AccelSummary s = {};
+    s.max_g_force = 1.0f;
+    s.max_lateral_g = 0.5f;
+    s.rms_vibration = 0.1f;
+    s.avg_g_force = 1.0f;
+    s.avg_x = 0.1f;
+    s.avg_y = 0.05f;
+    s.avg_z = 1.0f;
+    s.gyro_x = 0.2f;
+    s.gyro_y = -0.1f;
+    s.gyro_z = 0.3f;
+    s.longitudinal_g = 0.09f;
+    s.lateral_g = 0.04f;
+    s.vertical_g = 0.01f;
+    s.yaw_rate_dps = 0.3f;
+    s.fused_heading_deg = 92.0f;
+    s.roll_deg = 1.5f;
+    s.pitch_deg = -0.5f;
+    s.orientation_confidence = 0.9f;
+    s.valid = valid;
+    s.peak_jerk = 0.0f;
+    return s;
+}
 
 void setUp() {
     resetAccelBuffer();
+    resetAccelCalibrationState();
     File::reset();
     lastLoggedEpochMs = -1;
     nextRecordSequence = 1;
@@ -67,32 +77,28 @@ void setUp() {
 
 void tearDown() {}
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
-
 void test_compute_summary_raw_axes() {
-    // Known samples with predictable averages.
     AccelSample samples[4] = {
-        { 1.0f,  0.5f, 0.0f },
-        { 0.5f,  1.0f, 0.2f },
-        { 1.5f, -0.5f, 0.4f },
-        { 0.0f,  0.0f, 0.8f },
+        { 1.0f,  0.5f, 0.0f, 10.0f, 20.0f, 30.0f },
+        { 0.5f,  1.0f, 0.2f, 20.0f, 30.0f, 40.0f },
+        { 1.5f, -0.5f, 0.4f, 30.0f, 40.0f, 50.0f },
+        { 0.0f,  0.0f, 0.8f, 40.0f, 50.0f, 60.0f },
     };
     loadSamples(samples, 4);
 
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
-    // avg_x = (1.0 + 0.5 + 1.5 + 0.0) / 4 = 0.750
-    // avg_y = (0.5 + 1.0 + -0.5 + 0.0) / 4 = 0.250
-    // avg_z = (0.0 + 0.2 + 0.4 + 0.8) / 4 = 0.350
     TEST_ASSERT_TRUE(s.valid);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.750f, s.avg_x);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.250f, s.avg_y);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.350f, s.avg_z);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 25.0f, s.gyro_x);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 35.0f, s.gyro_y);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 45.0f, s.gyro_z);
 }
 
 void test_compute_summary_zero_samples() {
-    // setUp() already called resetAccelBuffer() — buffer is empty.
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
     TEST_ASSERT_FALSE(s.valid);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, s.avg_x);
@@ -100,167 +106,213 @@ void test_compute_summary_zero_samples() {
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 0.0f, s.avg_z);
 }
 
-void test_write_record_column_count() {
+void test_write_record_binary_format() {
     GPSRecord gps = {};
     gps.year = 2026; gps.month = 3; gps.day = 17;
-    gps.hour = 12;   gps.minute = 0; gps.second = 0; gps.centisecond = 0;
+    gps.hour = 12; gps.minute = 0; gps.second = 0; gps.centisecond = 0;
     gps.latitude = 51.5074; gps.longitude = -0.1278;
     gps.altitude_m = 10.0f; gps.speed_mph = 60.0f; gps.heading_deg = 90.0f;
     gps.satellites = 8; gps.hdop = 1.2f; gps.gps_valid = true;
 
-    AccelSummary accel = {1.0f, 0.5f, 0.1f, 1.0f, 0.1f, 0.05f, 1.0f, true, 0.0f};
+    AccelSummary accel = makeSummary();
 
     writeRecord("/test.log", gps, accel);
 
-    // 17 fields separated by 16 commas (newline is not a comma).
-    TEST_ASSERT_EQUAL(16, countChar(File::captured(), ','));
+    TEST_ASSERT_EQUAL(RECORD_BYTES, (size_t)File::capturedLen());
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(File::captured());
+    TEST_ASSERT_EQUAL_HEX8(0x01, b[0]);  // version
+    uint16_t speed = (uint16_t)b[23] | ((uint16_t)b[24] << 8);
+    TEST_ASSERT_EQUAL(600u, speed);       // 60.0 mph × 10
+    TEST_ASSERT_EQUAL_HEX8(0x01, b[30]); // gps_valid
 }
 
 void test_write_record_invalid_accel() {
     GPSRecord gps = {};
     gps.year = 2026; gps.month = 3; gps.day = 17;
-    gps.hour = 12;   gps.minute = 0; gps.second = 0; gps.centisecond = 0;
+    gps.hour = 12; gps.minute = 0; gps.second = 0; gps.centisecond = 0;
     gps.latitude = 51.5074; gps.longitude = -0.1278;
     gps.altitude_m = 10.0f; gps.speed_mph = 30.0f; gps.heading_deg = 0.0f;
     gps.satellites = 8; gps.gps_valid = true;
 
-    AccelSummary accel = {};   // zero-initialised
+    AccelSummary accel = {};
     accel.valid = false;
 
     writeRecord("/test.log", gps, accel);
 
-    // Columns 14, 15, 16 (0-indexed) are avg_x, avg_y, avg_z.
-    // With accel.valid = false all three must be written as 0.0000.
-    const char* line = File::captured();
-    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, extractField(line, 14));
-    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, extractField(line, 15));
-    TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, extractField(line, 16));
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(File::captured());
+    // All accel fields (offsets 31-65) should be zero when accel.valid=false
+    for (int off = 31; off <= 65; off++) {
+        TEST_ASSERT_EQUAL_HEX8(0x00, b[off]);
+    }
 }
 
 void test_peak_jerk_known_step() {
-    // Two samples at totalG=1.0, then two at totalG=2.0.
-    // Step at i=2: |2.0 - 1.0| / (1/50) = 1.0 * 50 = 50.0 G/s
     AccelSample samples[4] = {
-        { 1.0f, 0.0f, 0.0f },  // totalG = 1.0
-        { 1.0f, 0.0f, 0.0f },  // totalG = 1.0
-        { 2.0f, 0.0f, 0.0f },  // totalG = 2.0 — jerk = 50.0 G/s
-        { 2.0f, 0.0f, 0.0f },  // totalG = 2.0 — jerk = 0
+        { 1.0f, 0.0f, 0.0f },
+        { 1.0f, 0.0f, 0.0f },
+        { 2.0f, 0.0f, 0.0f },
+        { 2.0f, 0.0f, 0.0f },
     };
     loadSamples(samples, 4);
 
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
     TEST_ASSERT_TRUE(s.valid);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 50.0f, s.peak_jerk);
 }
 
 void test_peak_jerk_single_sample() {
-    // Single sample — no consecutive pair to diff, so peak_jerk must be 0.
     AccelSample samples[1] = { { 1.0f, 0.0f, 0.0f } };
     loadSamples(samples, 1);
 
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
     TEST_ASSERT_TRUE(s.valid);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.0f, s.peak_jerk);
 }
 
-// ── Scale factor tests ────────────────────────────────────────────────────────
-// The BMI160 is configured for +/-4G via ACCEL_FULL_SCALE_G; scale is 4.0f / 32768.0f.
-// These tests cross-check by computing expected floats from raw LSB values
-// independently, rather than importing the ACCEL_SCALE constant.
-
 void test_scale_factor_1g() {
-    // 8192 LSB × (4.0 / 32768.0) = 1.0 G
     AccelSample samples[1] = { { 8192 * (4.0f / 32768.0f), 0.0f, 0.0f } };
     loadSamples(samples, 1);
 
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, 1.0f, s.avg_x);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f,  1.0f, s.avg_g_force);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, s.avg_g_force);
 }
 
 void test_scale_factor_full_scale() {
-    // 32767 LSB × (4.0 / 32768.0) ≈ 3.9999 G — just below the 4G rail
     AccelSample samples[1] = { { 32767 * (4.0f / 32768.0f), 0.0f, 0.0f } };
     loadSamples(samples, 1);
 
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.9999f, s.max_g_force);
     TEST_ASSERT_TRUE(s.max_g_force < 4.0f);
 }
 
 void test_scale_factor_negative() {
-    // -8192 LSB → -1.0 G; magnitude (max_g_force) should still be 1.0.
     AccelSample samples[1] = { { -8192 * (4.0f / 32768.0f), 0.0f, 0.0f } };
     loadSamples(samples, 1);
 
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, -1.0f, s.avg_x);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f,  1.0f,  s.max_g_force);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, s.max_g_force);
 }
 
 void test_scale_factor_symmetry() {
-    // +8192 and -8192 raw on x: avg_x cancels to 0; magnitude of each is 1G.
     AccelSample samples[2] = {
         {  8192 * (4.0f / 32768.0f), 0.0f, 0.0f },
         { -8192 * (4.0f / 32768.0f), 0.0f, 0.0f },
     };
     loadSamples(samples, 2);
 
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
     TEST_ASSERT_FLOAT_WITHIN(0.0001f, 0.0f, s.avg_x);
-    TEST_ASSERT_FLOAT_WITHIN(0.001f,  1.0f, s.max_g_force);
+    TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, s.max_g_force);
 }
 
-// ── Axis remapping tests ──────────────────────────────────────────────────────
-// These tests exercise the compile-time permutation path in readAccelFIFO().
-// loadSamples() bypasses readAccelFIFO() and writes directly into sampleBuffer,
-// so the samples already carry remapped values as if ACCEL_*_AXIS/SIGN had been
-// applied.  We verify the correct axis is exposed through computeAccelSummary().
-
 void test_axis_remapping_permutation() {
-    // Default config: FORWARD=raw[0], LATERAL=raw[1], VERTICAL=raw[2].
-    // Place a distinct value on each raw axis so any mis-permutation is visible.
     AccelSample samples[1] = { { 1.0f, 2.0f, 3.0f } };
     loadSamples(samples, 1);
 
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
     TEST_ASSERT_TRUE(s.valid);
-    // loadSamples() bypasses readAccelFIFO() so ACCEL_*_SIGN is not applied.
-    // Samples represent post-remapping values; computeAccelSummary just averages them.
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 1.0f, s.avg_x);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 2.0f, s.avg_y);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, 3.0f, s.avg_z);
 }
 
 void test_axis_remapping_sign_flip() {
-    // Verify that a negative raw value on the forward axis survives the remapping
-    // path unchanged (sign=+1 in default config → no negation).
-    // If a sign of -1 were configured, this value would be flipped to positive.
-    // We test the compile-time path by loading a negative value and asserting
-    // the summary reflects it multiplied by the configured ACCEL_FORWARD_SIGN.
     AccelSample samples[1] = { { -1.5f, 0.0f, 0.0f } };
     loadSamples(samples, 1);
 
-    AccelSummary s = computeAccelSummary();
+    AccelSummary s = computeAccelSummary(false, 0.0f, 0.0f);
 
     TEST_ASSERT_TRUE(s.valid);
     TEST_ASSERT_FLOAT_WITHIN(0.001f, -1.5f, s.avg_x);
 }
 
-// ── Entry point ───────────────────────────────────────────────────────────────
+void test_stationary_orientation_zeroes_corrected_outputs() {
+    AccelSample tiltedStop[5] = {
+        { -0.217f, 0.036f, 0.995f, 0.0f, 0.0f, 0.0f },
+        { -0.217f, 0.036f, 0.995f, 0.0f, 0.0f, 0.0f },
+        { -0.217f, 0.036f, 0.995f, 0.0f, 0.0f, 0.0f },
+        { -0.217f, 0.036f, 0.995f, 0.0f, 0.0f, 0.0f },
+        { -0.217f, 0.036f, 0.995f, 0.0f, 0.0f, 0.0f },
+    };
+
+    AccelSummary s = {};
+    for (int i = 0; i < 40; i++) {
+        loadSamples(tiltedStop, 5);
+        s = computeAccelSummary(true, 0.0f, 0.0f);
+    }
+
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.0f, s.longitudinal_g);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.0f, s.lateral_g);
+    TEST_ASSERT_FLOAT_WITHIN(0.03f, 0.0f, s.vertical_g);
+}
+
+void test_stationary_calibration_learns_gyro_bias() {
+    AccelSample biasedStop[5] = {
+        { 0.0f, 0.0f, 1.0f, 0.8f, -0.4f, 1.2f },
+        { 0.0f, 0.0f, 1.0f, 0.8f, -0.4f, 1.2f },
+        { 0.0f, 0.0f, 1.0f, 0.8f, -0.4f, 1.2f },
+        { 0.0f, 0.0f, 1.0f, 0.8f, -0.4f, 1.2f },
+        { 0.0f, 0.0f, 1.0f, 0.8f, -0.4f, 1.2f },
+    };
+
+    for (int i = 0; i < 30; i++) {
+        loadSamples(biasedStop, 5);
+        (void)computeAccelSummary(true, 0.0f, 0.0f);
+    }
+
+    loadSamples(biasedStop, 5);
+    AccelSummary s = computeAccelSummary(true, 0.0f, 0.0f);
+
+    TEST_ASSERT_FLOAT_WITHIN(0.05f, 0.0f, s.yaw_rate_dps);
+}
+
+void test_gps_yaw_correction_requires_minimum_speed() {
+    AccelSample flat[5] = {
+        { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f },
+        { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f },
+    };
+
+    loadSamples(flat, 5);
+    AccelSummary lowSpeed = computeAccelSummary(true, 10.0f, 90.0f);
+    TEST_ASSERT_FLOAT_WITHIN(0.5f, 0.0f, lowSpeed.fused_heading_deg);
+
+    loadSamples(flat, 5);
+    AccelSummary highSpeed = computeAccelSummary(true, 30.0f, 90.0f);
+    TEST_ASSERT_TRUE(highSpeed.fused_heading_deg > 5.0f);
+}
+
+void test_corrected_max_lateral_uses_gravity_compensated_values() {
+    AccelSample driving[4] = {
+        { -0.10f, 0.05f, 1.00f, 0.0f, 0.0f, 0.0f },
+        { -0.10f, 0.32f, 1.00f, 0.0f, 0.0f, 0.0f },
+        { -0.10f, -0.18f, 1.00f, 0.0f, 0.0f, 0.0f },
+        { -0.10f, 0.12f, 1.00f, 0.0f, 0.0f, 0.0f },
+    };
+    loadSamples(driving, 4);
+
+    AccelSummary s = computeAccelSummary(true, 30.0f, 0.0f);
+
+    TEST_ASSERT_FLOAT_WITHIN(0.02f, 0.32f, s.max_lateral_g);
+}
 
 int main(int /*argc*/, char** /*argv*/) {
     UNITY_BEGIN();
     RUN_TEST(test_compute_summary_raw_axes);
     RUN_TEST(test_compute_summary_zero_samples);
-    RUN_TEST(test_write_record_column_count);
+    RUN_TEST(test_write_record_binary_format);
     RUN_TEST(test_write_record_invalid_accel);
     RUN_TEST(test_peak_jerk_known_step);
     RUN_TEST(test_peak_jerk_single_sample);
@@ -270,5 +322,9 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_scale_factor_symmetry);
     RUN_TEST(test_axis_remapping_permutation);
     RUN_TEST(test_axis_remapping_sign_flip);
+    RUN_TEST(test_stationary_orientation_zeroes_corrected_outputs);
+    RUN_TEST(test_stationary_calibration_learns_gyro_bias);
+    RUN_TEST(test_gps_yaw_correction_requires_minimum_speed);
+    RUN_TEST(test_corrected_max_lateral_uses_gravity_compensated_values);
     return UNITY_END();
 }

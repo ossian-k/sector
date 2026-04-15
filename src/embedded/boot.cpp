@@ -1,0 +1,429 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFi.h>
+#include <time.h>
+
+#include "boot.h"
+
+#include "config.h"
+#include "power.h"
+#include "gps.h"
+#include "accel.h"
+#include "storage.h"
+#include "metrics.h"
+#include "display.h"
+#include "sync.h"
+#include "wifi_config.h"
+
+namespace {
+static constexpr int FALLBACK_LOG_YEAR = 2026;
+
+static void bootError(const HardwareState &hardware, const char *msg, int flashCount) {
+    Serial.printf("BOOT ERROR: %s\n", msg);
+    if (hardware.displayAvailable) {
+        displayError(msg);
+    }
+    while (true) {
+        ledFlashPattern(flashCount);
+    }
+}
+
+static void syncDisplayCallback(const char *filename, int current, int total) {
+    displayBootSync("connected", filename, current, total);
+}
+
+static void satUpdateCallback(int satCount) {
+    displayWaitingForFix(satCount);
+}
+
+static bool powerLossAbortCheck() {
+    if (!isPowerLost()) return false;
+    executeShutdown();
+    return true;
+}
+
+static bool isPlausibleDate(int year, int month, int day) {
+    return year >= 2020 && year <= 2100 &&
+           month >= 1 && month <= 12 &&
+           day >= 1 && day <= 31;
+}
+
+static void setFallbackLogDate(LogClockState &logClock) {
+    logClock.currentYear = FALLBACK_LOG_YEAR;
+    logClock.currentMonth = 1;
+    logClock.currentDay = 1;
+    logClock.currentHour = 0;
+}
+
+static uint32_t reserveBootSessionId(ProvisioningState &provisioning) {
+    provisioning.preferences.begin(NVS_NAMESPACE, false);
+    uint32_t nextBootId = provisioning.preferences.getUInt(NVS_KEY_BOOT_COUNT, 0) + 1;
+    provisioning.preferences.putUInt(NVS_KEY_BOOT_COUNT, nextBootId);
+    provisioning.preferences.end();
+    return nextBootId;
+}
+
+static void syncRTCFromGPS(const GPSRecord &gps) {
+    struct tm timeinfo;
+    timeinfo.tm_year = gps.year - 1900;
+    timeinfo.tm_mon = gps.month - 1;
+    timeinfo.tm_mday = gps.day;
+    timeinfo.tm_hour = gps.hour;
+    timeinfo.tm_min = gps.minute;
+    timeinfo.tm_sec = gps.second;
+    timeinfo.tm_isdst = 0;
+
+    time_t epoch = mktime(&timeinfo);
+    struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+
+    Serial.printf("RTC synced: %04d-%02d-%02d %02d:%02d:%02d UTC\n",
+                  gps.year, gps.month, gps.day, gps.hour, gps.minute, gps.second);
+}
+
+static void initDisplaySwitch(DisplaySwitchState &displaySwitch) {
+    pinMode(DISPLAY_SWITCH_PIN, INPUT_PULLUP);
+    displaySwitch.rawState = digitalRead(DISPLAY_SWITCH_PIN);
+    displaySwitch.stableHigh = (displaySwitch.rawState == HIGH);
+    displaySwitch.lastTransitionMs = millis();
+    displayEnabled = displaySwitch.stableHigh;
+}
+
+static void initI2CAndDisplay(HardwareState &hardware) {
+    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
+    Wire.setClock(I2C_BUS_HZ);
+#if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_DISPLAY
+    hardware.displayAvailable = false;
+    Serial.println("GPS isolation mode: display disabled");
+#else
+    hardware.displayAvailable = initDisplay();
+    if (hardware.displayAvailable) {
+        if (displayEnabled) {
+            displayBootSplash();
+        } else {
+            setDisplayPower(false);
+        }
+        Serial.println("OLED OK");
+    } else {
+        Serial.println("WARNING: OLED not detected, continuing without display");
+    }
+#endif
+}
+
+static void loadProvisioning(ProvisioningState &provisioning) {
+    provisioning.preferences.begin(NVS_NAMESPACE, true);
+    provisioning.deviceId = provisioning.preferences.getString(NVS_KEY_DEVICE_ID, "");
+    loadWiFiNetworks(provisioning.preferences,
+                     provisioning.wifiNetworks,
+                     WIFI_MAX_NETWORKS,
+                     provisioning.wifiNetworkCount);
+    provisioning.aesKeyHex = provisioning.preferences.getString(NVS_KEY_AES_KEY, "");
+    provisioning.preferences.end();
+
+    provisioning.bootSessionId = reserveBootSessionId(provisioning);
+    Serial.printf("Boot session: %lu\n", static_cast<unsigned long>(provisioning.bootSessionId));
+
+    if (provisioning.deviceId.length() == 0 || provisioning.wifiNetworkCount == 0) {
+        runWiFiProvisioning(provisioning.preferences,
+                            provisioning.deviceId,
+                            provisioning.wifiNetworks,
+                            WIFI_MAX_NETWORKS,
+                            provisioning.wifiNetworkCount);
+    }
+}
+
+static void deriveDeviceMac(ProvisioningState &provisioning) {
+    uint64_t efuseMac = ESP.getEfuseMac();
+    char macBuf[13];
+    snprintf(macBuf, sizeof(macBuf), "%04x%08x",
+             static_cast<uint16_t>(efuseMac >> 32),
+             static_cast<uint32_t>(efuseMac & 0xFFFFFFFF));
+    provisioning.deviceMac = String(macBuf);
+
+    Serial.printf("Device: %s (MAC: %s)\n",
+                  provisioning.deviceId.c_str(),
+                  provisioning.deviceMac.c_str());
+    configureStoragePaths(provisioning.deviceId);
+}
+
+static void initEncryptionOrFail(const ProvisioningState &provisioning,
+                                 const HardwareState &hardware) {
+    if (provisioning.aesKeyHex.length() == 0) {
+        if (hardware.displayAvailable) displayError("NO AES KEY");
+        bootError(hardware, "NO AES KEY", 7);
+    }
+    if (!initEncryption(provisioning.aesKeyHex)) {
+        if (hardware.displayAvailable) displayError("ENCRYPT FAIL");
+        bootError(hardware, "ENCRYPT FAIL", 7);
+    }
+    Serial.println("AES-128-GCM encryption OK");
+}
+
+static void initPowerOrFail(const HardwareState &hardware) {
+    if (!initPower()) {
+        bootError(hardware, "POWER MONITOR FAIL", 6);
+    }
+    Serial.println("Power monitor OK");
+    if (displayEnabled) {
+        ledSelfTest();
+    } else {
+        ledOff();
+    }
+}
+
+static void initStorage(HardwareState &hardware) {
+#if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_SD
+    hardware.sdAvailable = false;
+    Serial.println("GPS isolation mode: SD disabled");
+    if (hardware.displayAvailable) {
+        displayBootSplash();
+    }
+#else
+    hardware.sdAvailable = initSD();
+    if (!hardware.sdAvailable) {
+        Serial.println("WARNING: SD card not found, logging disabled");
+        if (hardware.displayAvailable) displayError("NO SD CARD");
+        delay(2000);
+        if (hardware.displayAvailable) displayBootSplash();
+    } else {
+        Serial.println("SD card OK");
+        if (!initLogsDir()) {
+            bootError(hardware, "MKDIR FAILED", 2);
+        }
+        Serial.println("/logs directory OK");
+    }
+#endif
+}
+
+static void initImu(HardwareState &hardware) {
+#if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_IMU
+    hardware.imuAvailable = false;
+    Serial.println("GPS isolation mode: IMU disabled");
+#else
+    hardware.imuAvailable = initAccel();
+    if (hardware.imuAvailable) {
+        Serial.println("BMI160 OK");
+    } else {
+        Serial.println("WARNING: IMU not detected, continuing without accelerometer");
+        if (hardware.displayAvailable) displayError("IMU FAILED");
+        delay(2000);
+        if (hardware.displayAvailable) displayBootSplash();
+    }
+#endif
+
+#if GPS_TEST_DISABLE_IMU_RUNTIME
+    if (hardware.imuAvailable) {
+        Serial.println("GPS test mode: IMU runtime disabled");
+    }
+    hardware.imuAvailable = false;
+#endif
+}
+
+static void runBootWifiSync(const ProvisioningState &provisioning,
+                            const HardwareState &hardware) {
+#if GPS_ISOLATION_MODE
+    Serial.println("GPS isolation mode: WiFi/sync disabled");
+#else
+    for (size_t i = 0; i < provisioning.wifiNetworkCount; i++) {
+        Serial.printf("Stored WiFi %u: %s\n",
+                      static_cast<unsigned int>(i + 1),
+                      provisioning.wifiNetworks[i].ssid.c_str());
+    }
+
+    String connectedSSID;
+    bool wifiConnected = connectWiFi(provisioning.wifiNetworks,
+                                     provisioning.wifiNetworkCount,
+                                     &connectedSSID);
+
+    if (wifiConnected) {
+        Serial.printf("WiFi connected: %s\n", connectedSSID.c_str());
+        setStatusLedSyncMode();
+
+        if (hardware.displayAvailable) {
+            displayBootSync("connected", "", 0, 0);
+        }
+        int synced = syncLogFiles(provisioning.deviceId,
+                                  provisioning.deviceMac,
+                                  hardware.displayAvailable ? syncDisplayCallback : nullptr);
+        Serial.printf("Synced %d log files\n", synced);
+
+        int metricsSynced = syncMetricsFiles(provisioning.deviceId, provisioning.deviceMac);
+        Serial.printf("Synced %d metrics files\n", metricsSynced);
+
+        if (hardware.displayAvailable && synced > 0) {
+            displayBootSync("connected", "SYNC COMPLETE", synced, synced);
+            delay(1500);
+        }
+
+        WiFi.disconnect();
+        Serial.println("WiFi disconnected (radio active for background sync)");
+        setStatusLedLoggingMode();
+        ledOff();
+    } else {
+        Serial.println("WiFi: no hotspot found, skipping sync");
+        setStatusLedWaitingMode();
+        if (hardware.displayAvailable) {
+            displayBootSync("no hotspot found", "", 0, 0);
+            delay(1500);
+        }
+        setStatusLedLoggingMode();
+        ledOff();
+    }
+#endif
+}
+
+static void initBackgroundSyncState(const ProvisioningState &provisioning) {
+#if ENABLE_BACKGROUND_SYNC
+    initBackgroundSync(provisioning.deviceId,
+                       provisioning.deviceMac,
+                       provisioning.wifiNetworks,
+                       provisioning.wifiNetworkCount);
+#endif
+}
+
+static void initGpsAvailability(HardwareState &hardware) {
+    hardware.gpsAvailable = initGPS();
+    if (hardware.gpsAvailable) {
+        Serial.println("GPS UART OK");
+    } else {
+        Serial.println("WARNING: GPS not detected, continuing without GPS");
+    }
+
+    if (!hardware.gpsAvailable && !hardware.imuAvailable) {
+        bootError(hardware, "NO SENSORS", 3);
+    } else if (!hardware.gpsAvailable) {
+        if (hardware.displayAvailable) displayError("GPS FAILED");
+        delay(2000);
+        if (hardware.displayAvailable) displayBootSplash();
+    }
+
+#if GPS_DIAGNOSTIC_SWEEP_MODE
+    if (hardware.gpsAvailable) {
+        runGPSCapabilitySweep(GPS_DIAGNOSTIC_WINDOW_MS);
+    } else {
+        Serial.println("GPS sweep skipped: GPS unavailable");
+    }
+    Serial.println("GPS sweep complete");
+    while (true) {
+        delay(1000);
+    }
+#endif
+}
+
+static void acquireInitialFixAndClock(HardwareState &hardware, LogClockState &logClock) {
+    if (hardware.gpsAvailable) {
+        bool gpsConfigured = configureGPS10Hz();
+        if (!gpsConfigured) {
+            Serial.println("Retrying GPS 10Hz configuration...");
+            delay(250);
+            gpsConfigured = configureGPS10Hz();
+        }
+        if (gpsConfigured) {
+            Serial.println("GPS configured for 10Hz");
+        } else {
+            Serial.println("WARNING: GPS 10Hz configuration failed, continuing with receiver defaults");
+        }
+
+        Serial.println("Waiting for GPS fix...");
+        if (hardware.displayAvailable) {
+            displayWaitingForFix(0);
+        }
+        setStatusLedWaitingMode();
+        hardware.gpsFixAcquired = waitForFix(GPS_FIX_TIMEOUT_MS,
+                                             satUpdateCallback,
+                                             powerLossAbortCheck);
+    }
+
+    if (hardware.gpsFixAcquired) {
+        Serial.println("GPS fix acquired");
+        setStatusLedLoggingMode();
+        ledOff();
+
+        GPSRecord initialRecord;
+        readGPS(initialRecord);
+        if (isPlausibleDate(initialRecord.year, initialRecord.month, initialRecord.day)) {
+            syncRTCFromGPS(initialRecord);
+            logClock.currentYear = initialRecord.year;
+            logClock.currentMonth = initialRecord.month;
+            logClock.currentDay = initialRecord.day;
+            logClock.currentHour = initialRecord.hour;
+        } else {
+            Serial.println("WARNING: GPS fix acquired without a valid date, using fallback log date");
+            setFallbackLogDate(logClock);
+        }
+    } else {
+        if (hardware.gpsAvailable) {
+            Serial.println("GPS fix timeout - logging with gps_valid=0");
+            ledFlashPattern(4);
+        }
+
+        struct tm timeinfo;
+        if (getLocalTime(&timeinfo, 0)) {
+            logClock.currentYear = timeinfo.tm_year + 1900;
+            logClock.currentMonth = timeinfo.tm_mon + 1;
+            logClock.currentDay = timeinfo.tm_mday;
+            logClock.currentHour = timeinfo.tm_hour;
+        } else {
+            setFallbackLogDate(logClock);
+        }
+
+        if (!isPlausibleDate(logClock.currentYear, logClock.currentMonth, logClock.currentDay)) {
+            Serial.printf("WARNING: Boot date %04d-%02d-%02d is implausible, using fallback log date\n",
+                          logClock.currentYear, logClock.currentMonth, logClock.currentDay);
+            setFallbackLogDate(logClock);
+        }
+
+        if (hardware.displayAvailable) {
+            displayNoFix(0);
+        }
+    }
+}
+
+static void startLoggingSession(const HardwareState &hardware,
+                                LogClockState &logClock,
+                                const ProvisioningState &provisioning) {
+    initMetrics();
+    ensureSyncDate(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
+    if (hardware.sdAvailable) {
+        setMetricsDate(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
+        logClock.currentLogPath = getLogPath(logClock.currentYear,
+                                             logClock.currentMonth,
+                                             logClock.currentDay,
+                                             logClock.currentHour,
+                                             provisioning.bootSessionId);
+        Serial.printf("Logging to: %s\n", logClock.currentLogPath.c_str());
+    } else {
+        Serial.println("Logging disabled - no SD card");
+    }
+
+    updateLoggingLed(false);
+    setStatusLedLoggingMode();
+    refreshStatusLed();
+    Serial.println("=== Main loop starting ===");
+}
+
+}  // namespace
+
+namespace boot {
+
+void run(AppState &state) {
+    Serial.begin(115200);
+    delay(500);
+    initDisplaySwitch(state.displaySwitch);
+    Serial.println("GPS Data Logger v2.1 - Booting...");
+
+    initI2CAndDisplay(state.hardware);
+    loadProvisioning(state.provisioning);
+    deriveDeviceMac(state.provisioning);
+    initEncryptionOrFail(state.provisioning, state.hardware);
+    initPowerOrFail(state.hardware);
+    initStorage(state.hardware);
+    initImu(state.hardware);
+    runBootWifiSync(state.provisioning, state.hardware);
+    initBackgroundSyncState(state.provisioning);
+    initGpsAvailability(state.hardware);
+    acquireInitialFixAndClock(state.hardware, state.logClock);
+    startLoggingSession(state.hardware, state.logClock, state.provisioning);
+}
+
+}  // namespace boot

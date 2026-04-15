@@ -68,12 +68,13 @@ void updateMetrics(const GPSRecord &gps, const AccelSummary &accel) {
         if (accel.max_lateral_g > metrics.peak_lateral_g) {
             metrics.peak_lateral_g = accel.max_lateral_g;
         }
+        const float brakingG = accel.longitudinal_g < 0.0f ? fabsf(accel.longitudinal_g) : 0.0f;
+        if (brakingG > metrics.peak_braking_g) {
+            metrics.peak_braking_g = brakingG;
+        }
         if (accel.peak_jerk > metrics.peak_jerk) {
             metrics.peak_jerk = accel.peak_jerk;
         }
-        // Braking detection: negative longitudinal G (deceleration)
-        // Using max_g_force as proxy — in a more refined implementation
-        // we'd track longitudinal axis separately
     }
 
     // GPS-dependent metrics

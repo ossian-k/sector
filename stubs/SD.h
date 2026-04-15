@@ -103,9 +103,10 @@ struct File {
             content.replace((size_t)_pos, len, chunk);
         }
         _pos += (int)len;
-        strncpy(_sd_capture_buf, _mock_files[_file_index].content.c_str(), sizeof(_sd_capture_buf) - 1);
-        _sd_capture_buf[sizeof(_sd_capture_buf) - 1] = '\0';
-        _sd_capture_len = (int)strlen(_sd_capture_buf);
+        size_t contentLen = _mock_files[_file_index].content.length();
+        size_t copyLen = contentLen < sizeof(_sd_capture_buf) ? contentLen : sizeof(_sd_capture_buf);
+        memcpy(_sd_capture_buf, _mock_files[_file_index].content.c_str(), copyLen);
+        _sd_capture_len = (int)copyLen;
         return len;
     }
 
@@ -209,6 +210,7 @@ struct File {
     }
 
     static const char* captured() { return _sd_capture_buf; }
+    static int capturedLen() { return _sd_capture_len; }
 };
 
 class SPIClass;
@@ -249,6 +251,8 @@ public:
     File open(const char* p, int mode = FILE_READ) { return open(String(p), mode); }
     bool begin(uint8_t /*cs*/) { return true; }
     bool begin(uint8_t /*cs*/, SPIClass& /*spi*/) { return true; }
+    bool begin(uint8_t /*cs*/, SPIClass& /*spi*/, uint32_t /*frequency*/) { return true; }
+    void end() {}
     bool exists(const char* p) { return _mock_exists_result || _findMockFileIndex(String(p)) >= 0; }
     bool mkdir(const char* /*p*/) { return true; }
 

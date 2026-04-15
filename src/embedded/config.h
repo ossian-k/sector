@@ -12,7 +12,7 @@
 #define POWER_MONITOR_PIN   5       // Voltage divider ADC input (ADC1_CH3)
 #define I2C_SDA_PIN         6       // Shared I2C SDA (BMI160 + OLED)
 #define I2C_SCL_PIN         7       // Shared I2C SCL (BMI160 + OLED)
-#define STATUS_LED_PIN      8       // Optional RGB LED data pin (not fitted on current PCB)
+#define STATUS_LED_PIN      8       // Optional RGB LED data pin
 #define DISPLAY_SWITCH_PIN  10      // OLED enable/disable switch input
 #define SD_INIT_DELAY_MS    250     // Power-up settle time before first CMD0
 #define SD_RETRY_DELAY_MS   150     // Delay between re-init attempts
@@ -82,8 +82,16 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define ACCEL_LATERAL_SIGN  -1
 #define ACCEL_VERTICAL_AXIS  2
 #define ACCEL_VERTICAL_SIGN  1
+#define GYRO_FORWARD_AXIS    ACCEL_FORWARD_AXIS
+#define GYRO_FORWARD_SIGN    ACCEL_FORWARD_SIGN
+#define GYRO_LATERAL_AXIS    ACCEL_LATERAL_AXIS
+#define GYRO_LATERAL_SIGN    ACCEL_LATERAL_SIGN
+#define GYRO_VERTICAL_AXIS   ACCEL_VERTICAL_AXIS
+#define GYRO_VERTICAL_SIGN   ACCEL_VERTICAL_SIGN
 #define ACCEL_SAMPLES_PER_READ 5    // ~5 samples per 100ms FIFO read
 #define ACCEL_SAMPLES_PER_SEC 50    // ~50 samples per second (10 reads)
+#define GYRO_FULL_SCALE_DPS  2000.0f
+#define ORIENTATION_MIN_GPS_SPEED_MPH 15.0f
 
 // ── OLED Configuration ──────────────────────────────────────────────
 #define OLED_I2C_ADDR       0x3C
@@ -157,9 +165,6 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 // ── Encryption ───────────────────────────────────────────────────────
 #define NVS_KEY_AES_KEY       "aes_key"   // 32-char hex string in NVS
 #define ENCRYPTION_KEY_LEN    16          // AES-128 = 16 bytes
-#define GCM_NONCE_LEN         12
-#define GCM_TAG_LEN           16
-#define GCM_NONCE_SALT_LEN    8           // random bytes held in RAM per boot
 
 // ── LED Status Codes ─────────────────────────────────────────────────
 // Slow flash                     →  Logging active

@@ -18,7 +18,7 @@ const TRIP_METRICS_BATCH_SIZE = 500;
 
 // Multi-row insert sub-chunk sizes keep total params well within pg limits.
 const DEVICES_INSERT_CHUNK = 500; // 5 cols x 500 rows = 2500 params
-const GPS_LOGS_INSERT_CHUNK = 200; // 23 cols x 200 rows = 4600 params
+const GPS_LOGS_INSERT_CHUNK = 150; // 30 cols x 150 rows = 4500 params
 const TRIP_METRICS_INSERT_CHUNK = 500; // 20 cols x 500 rows = 10000 params
 
 // Stop starting new batches if elapsed wall-clock time exceeds this.
@@ -34,17 +34,19 @@ const DEVICES_COLUMN_TYPES = [
 ];
 
 const GPS_LOGS_COLUMNS = [
-  "id", "device_id", "record_hash", "seq", "timestamp", "latitude", "longitude", "altitude",
+  "id", "device_id", "seq", "timestamp", "latitude", "longitude", "altitude",
   "speed", "heading", "satellites", "hdop", "max_g_force", "max_lateral_g",
   "rms_vibration", "avg_g_force", "gps_valid", "avg_x", "avg_y", "avg_z",
-  "longitudinal_g", "lateral_g", "braking_g",
+  "gyro_x", "gyro_y", "gyro_z", "longitudinal_g", "lateral_g", "vertical_g",
+  "yaw_rate_dps", "fused_heading_deg", "roll_deg", "pitch_deg", "orientation_confidence",
 ];
 
 const GPS_LOGS_COLUMN_TYPES = [
-  "INTEGER", "VARCHAR", "VARCHAR", "BIGINT", "TIMESTAMP", "DOUBLE", "DOUBLE", "FLOAT",
+  "INTEGER", "VARCHAR", "BIGINT", "TIMESTAMP", "DOUBLE", "DOUBLE", "FLOAT",
   "FLOAT", "FLOAT", "INTEGER", "FLOAT", "FLOAT", "FLOAT",
   "FLOAT", "FLOAT", "BOOLEAN", "FLOAT", "FLOAT", "FLOAT",
-  "FLOAT", "FLOAT", "FLOAT",
+  "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT",
+  "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT",
 ];
 
 const TRIP_METRICS_COLUMNS = [

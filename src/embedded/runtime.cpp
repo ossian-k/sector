@@ -1,0 +1,367 @@
+#include <Arduino.h>
+#include <time.h>
+
+#include "runtime.h"
+
+#include "config.h"
+#include "power.h"
+#include "gps.h"
+#include "accel.h"
+#include "storage.h"
+#include "metrics.h"
+#include "display.h"
+#include "sync.h"
+
+namespace {
+
+static constexpr unsigned long DISPLAY_SWITCH_DEBOUNCE_MS = 50;
+
+static void formatNonUbxHex(const GPSDebugStats &stats, char *out, size_t outLen) {
+    if (outLen == 0) return;
+    out[0] = '\0';
+
+    size_t pos = 0;
+    for (uint8_t i = 0; i < stats.non_ubx_hex_len; ++i) {
+        int written = snprintf(out + pos, outLen - pos, "%s%02X",
+                               (i == 0) ? "" : " ",
+                               stats.non_ubx_hex[i]);
+        if (written < 0 || static_cast<size_t>(written) >= (outLen - pos)) {
+            break;
+        }
+        pos += static_cast<size_t>(written);
+    }
+}
+
+static void resetPerSecondLoopStats(LoopStats &loopStats) {
+    loopStats.writesAttemptedThisSecond = 0;
+    loopStats.writesSucceededThisSecond = 0;
+    loopStats.openFailuresThisSecond = 0;
+    loopStats.writeFailuresThisSecond = 0;
+    loopStats.gpsFreshUpdatesThisSecond = 0;
+    loopStats.gpsReadMsThisSecond = 0;
+    loopStats.imuReadMsThisSecond = 0;
+    loopStats.metricsMsThisSecond = 0;
+    loopStats.sdWriteMsThisSecond = 0;
+    loopStats.displayMsThisSecond = 0;
+    loopStats.loopMsThisSecond = 0;
+}
+
+static void applyDisplayEnabledState(HardwareState &hardware, bool enabled) {
+    displayEnabled = enabled;
+
+    if (hardware.displayAvailable) {
+        setDisplayPower(enabled);
+    }
+
+    if (!enabled) {
+        ledOff();
+        return;
+    }
+
+    refreshStatusLed();
+}
+
+static void syncRTCFromGPS(const GPSRecord &gps) {
+    struct tm timeinfo;
+    timeinfo.tm_year = gps.year - 1900;
+    timeinfo.tm_mon = gps.month - 1;
+    timeinfo.tm_mday = gps.day;
+    timeinfo.tm_hour = gps.hour;
+    timeinfo.tm_min = gps.minute;
+    timeinfo.tm_sec = gps.second;
+    timeinfo.tm_isdst = 0;
+
+    time_t epoch = mktime(&timeinfo);
+    struct timeval tv = { .tv_sec = epoch, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+
+    Serial.printf("RTC synced: %04d-%02d-%02d %02d:%02d:%02d UTC\n",
+                  gps.year, gps.month, gps.day, gps.hour, gps.minute, gps.second);
+}
+
+static bool isNewLogSegment(const LogClockState &logClock, const GPSRecord &gps) {
+    if (!gps.gps_valid || gps.year == 0) return false;
+    if (logClock.currentYear == 0) return false;
+    return (gps.day != logClock.currentDay ||
+            gps.month != logClock.currentMonth ||
+            gps.year != logClock.currentYear ||
+            gps.hour != logClock.currentHour);
+}
+
+static void pollDisplaySwitch(HardwareState &hardware, DisplaySwitchState &displaySwitch) {
+    const int rawState = digitalRead(DISPLAY_SWITCH_PIN);
+    const unsigned long now = millis();
+
+    if (rawState != displaySwitch.rawState) {
+        displaySwitch.rawState = rawState;
+        displaySwitch.lastTransitionMs = now;
+    }
+
+    bool nextDisplayEnabled = displaySwitch.stableHigh;
+    if ((now - displaySwitch.lastTransitionMs) >= DISPLAY_SWITCH_DEBOUNCE_MS) {
+        nextDisplayEnabled = (displaySwitch.rawState == HIGH);
+    }
+
+    if (nextDisplayEnabled != displaySwitch.stableHigh) {
+        displaySwitch.stableHigh = nextDisplayEnabled;
+        applyDisplayEnabledState(hardware, nextDisplayEnabled);
+    } else {
+        displayEnabled = displaySwitch.stableHigh;
+    }
+}
+
+static void handlePowerLoss() {
+    if (isPowerLost()) {
+        Serial.println("Power loss detected - shutting down");
+        executeShutdown();
+    }
+}
+
+static void tickBackgroundSync(BackgroundSyncInputs &backgroundSync,
+                               const LogClockState &logClock) {
+#if ENABLE_BACKGROUND_SYNC
+    updateBackgroundSyncInputs(backgroundSync.speedMph,
+                               backgroundSync.gpsValid,
+                               logClock.currentLogPath,
+                               backgroundSync.lastLoopElapsedMs);
+    syncTick();
+#endif
+    if (backgroundSyncActive) {
+        serviceStatusLed();
+    }
+}
+
+static GPSRecord sampleGps(LoopStats &loopStats) {
+    GPSRecord gpsRecord;
+    unsigned long sectionStart = millis();
+    readGPS(gpsRecord);
+    loopStats.gpsReadMsThisSecond += millis() - sectionStart;
+    return gpsRecord;
+}
+
+static void maybeAcquirePostTimeoutFix(HardwareState &hardware, const GPSRecord &gps) {
+    if (!hardware.gpsFixAcquired && gps.gps_valid) {
+        hardware.gpsFixAcquired = true;
+        syncRTCFromGPS(gps);
+        Serial.println("GPS fix acquired (post-timeout)");
+    }
+}
+
+static void maybeRotateLogSegment(LogClockState &logClock,
+                                  const HardwareState &hardware,
+                                  const ProvisioningState &provisioning,
+                                  const GPSRecord &gps) {
+    if (!(gps.fresh_update && gps.gps_valid && gps.year > 2000)) {
+        return;
+    }
+    if (!isNewLogSegment(logClock, gps)) {
+        return;
+    }
+
+    bool newDay = (gps.day != logClock.currentDay ||
+                   gps.month != logClock.currentMonth ||
+                   gps.year != logClock.currentYear);
+    Serial.println(newDay ? "Day rollover detected" : "Hour rollover detected");
+    if (hardware.sdAvailable && newDay) saveMetrics();
+    if (newDay) resetDailyMetrics();
+    logClock.currentYear = gps.year;
+    logClock.currentMonth = gps.month;
+    logClock.currentDay = gps.day;
+    logClock.currentHour = gps.hour;
+    if (newDay) {
+        setMetricsDate(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
+    }
+    if (hardware.sdAvailable) {
+        closeLogFile();
+        logClock.currentLogPath = getLogPath(logClock.currentYear,
+                                             logClock.currentMonth,
+                                             logClock.currentDay,
+                                             logClock.currentHour,
+                                             provisioning.bootSessionId);
+        if (newDay) {
+            resetSyncOffset(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
+        }
+    }
+}
+
+static void sampleImu(const HardwareState &hardware, LoopStats &loopStats) {
+    if (hardware.imuAvailable) {
+        unsigned long sectionStart = millis();
+        readAccelFIFO();
+        loopStats.imuReadMsThisSecond += millis() - sectionStart;
+    }
+}
+
+static void updatePerTickMetrics(LoopStats &loopStats, const GPSRecord &gps) {
+    if (gps.fresh_update) {
+        loopStats.gpsFreshUpdatesThisSecond++;
+        unsigned long sectionStart = millis();
+        updateMetrics(gps, loopStats.lastAccelSummary);
+        loopStats.metricsMsThisSecond += millis() - sectionStart;
+    }
+}
+
+static bool writeCurrentRecord(const HardwareState &hardware,
+                               const LogClockState &logClock,
+                               LoopStats &loopStats,
+                               const GPSRecord &gps) {
+    bool shouldLog = gps.fresh_update || hardware.imuAvailable;
+    bool logWriteSucceeded = false;
+
+    if (hardware.sdAvailable && shouldLog) {
+        loopStats.writesAttemptedThisSecond++;
+#if GPS_TEST_DISABLE_SD_WRITES
+        logWriteSucceeded = true;
+#else
+        unsigned long sectionStart = millis();
+        if (!openLogFile(logClock.currentLogPath)) {
+            loopStats.openFailuresThisSecond++;
+            loopStats.sdWriteMsThisSecond += millis() - sectionStart;
+        } else {
+            logWriteSucceeded = writeRecord(logClock.currentLogPath, gps, loopStats.lastAccelSummary);
+            loopStats.sdWriteMsThisSecond += millis() - sectionStart;
+            if (logWriteSucceeded) {
+                loopStats.writesSucceededThisSecond++;
+            } else {
+                loopStats.writeFailuresThisSecond++;
+            }
+        }
+#endif
+    }
+
+    return logWriteSucceeded;
+}
+
+static void handlePerSecondTasks(HardwareState &hardware,
+                                 LoopStats &loopStats,
+                                 const GPSRecord &gps) {
+    if (loopStats.loopCounter < DISPLAY_UPDATE_INTERVAL) {
+        return;
+    }
+
+    GPSWatchdogResult gpsWatchdog = runGPSWatchdog(loopStats.gpsRecoveryState,
+                                                   loopStats.gpsFreshUpdatesThisSecond,
+                                                   hardware.gpsAvailable);
+    loopStats.gpsDebugStatsThisSecond = gpsWatchdog.stats;
+    hardware.gpsAvailable = gpsWatchdog.gps_available;
+    if (LOG_RATE_DEBUG) {
+        char sigHex[3 * 8] = {};
+        formatNonUbxHex(loopStats.gpsDebugStatsThisSecond, sigHex, sizeof(sigHex));
+        Serial.printf("[%lu] log_rate: loop=%d gpsBaud=%lu gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu zero=%lu dollars=%lu sync2bad=%lu sig='%s' sigHex='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu openFail=%lu writeFail=%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu displayMs=%lu loopMs=%lu\n",
+                      millis(),
+                      loopStats.loopCounter,
+                      getGPSUartBaud(),
+                      static_cast<unsigned long>(loopStats.gpsFreshUpdatesThisSecond),
+                      static_cast<unsigned long>(loopStats.gpsDebugStatsThisSecond.bytes_read),
+                      static_cast<unsigned long>(loopStats.gpsDebugStatsThisSecond.nav_pvt_messages),
+                      static_cast<unsigned long>(loopStats.gpsDebugStatsThisSecond.nav_dop_messages),
+                      static_cast<unsigned long>(loopStats.gpsDebugStatsThisSecond.non_ubx_bytes),
+                      static_cast<unsigned long>(loopStats.gpsDebugStatsThisSecond.zero_bytes),
+                      static_cast<unsigned long>(loopStats.gpsDebugStatsThisSecond.non_ubx_dollar_signs),
+                      static_cast<unsigned long>(loopStats.gpsDebugStatsThisSecond.sync2_mismatches),
+                      loopStats.gpsDebugStatsThisSecond.non_ubx_prefix,
+                      sigHex,
+                      static_cast<unsigned long>(loopStats.gpsDebugStatsThisSecond.ubx_checksum_failures),
+                      static_cast<unsigned long>(loopStats.gpsDebugStatsThisSecond.ubx_overlength_resets),
+                      static_cast<unsigned long>(loopStats.writesSucceededThisSecond),
+                      static_cast<unsigned long>(loopStats.writesAttemptedThisSecond),
+                      static_cast<unsigned long>(loopStats.openFailuresThisSecond),
+                      static_cast<unsigned long>(loopStats.writeFailuresThisSecond),
+                      static_cast<unsigned long>(loopStats.gpsReadMsThisSecond),
+                      static_cast<unsigned long>(loopStats.imuReadMsThisSecond),
+                      static_cast<unsigned long>(loopStats.metricsMsThisSecond),
+                      static_cast<unsigned long>(loopStats.sdWriteMsThisSecond),
+                      static_cast<unsigned long>(loopStats.displayMsThisSecond),
+                      static_cast<unsigned long>(loopStats.loopMsThisSecond));
+    }
+
+    resetPerSecondLoopStats(loopStats);
+    updateSpeedBands(gps.speed_mph);
+
+    if (hardware.displayAvailable) {
+        if (hardware.gpsFixAcquired || gps.gps_valid) {
+            const TripMetrics &m = getCurrentMetrics();
+            queueDisplayMainScreen(
+                gps.satellites,
+                gps.fix_type,
+                getLoggingElapsedSec(),
+                countSyncedFiles(),
+                countUnsyncedFiles(),
+                getSDFreeSpaceGB(),
+                gps.speed_mph,
+                m.total_distance_miles,
+                backgroundSyncActive,
+                recordsSyncedToday,
+                hardware.imuAvailable,
+                hardware.gpsAvailable,
+                readVoltage()
+            );
+        } else {
+            queueDisplayNoFix(gps.satellites);
+        }
+    }
+
+    loopStats.loopCounter = 0;
+}
+
+static void serviceDisplayQueue(const HardwareState &hardware, LoopStats &loopStats) {
+    if (hardware.displayAvailable
+#if GPS_TEST_DISABLE_DISPLAY_SERVICE
+        && false
+#endif
+        ) {
+        unsigned long sectionStart = millis();
+        if (serviceDisplay()) {
+            loopStats.displayMsThisSecond += millis() - sectionStart;
+        }
+    }
+}
+
+static void maintainLoopTiming(BackgroundSyncInputs &backgroundSync,
+                               LoopStats &loopStats,
+                               unsigned long loopStart,
+                               const GPSRecord &gps) {
+    unsigned long elapsed = millis() - loopStart;
+    backgroundSync.speedMph = gps.speed_mph;
+    backgroundSync.gpsValid = gps.gps_valid;
+    backgroundSync.lastLoopElapsedMs = elapsed;
+    loopStats.loopMsThisSecond += elapsed;
+    if (elapsed < LOOP_INTERVAL_MS) {
+        delay(LOOP_INTERVAL_MS - elapsed);
+    }
+}
+
+}  // namespace
+
+namespace runtime {
+
+void tick(AppState &state) {
+    unsigned long loopStart = millis();
+    pollDisplaySwitch(state.hardware, state.displaySwitch);
+    handlePowerLoss();
+    tickBackgroundSync(state.backgroundSync, state.logClock);
+
+    GPSRecord gpsRecord = sampleGps(state.loopStats);
+    maybeAcquirePostTimeoutFix(state.hardware, gpsRecord);
+    maybeRotateLogSegment(state.logClock, state.hardware, state.provisioning, gpsRecord);
+
+    sampleImu(state.hardware, state.loopStats);
+    state.loopStats.lastAccelSummary =
+        computeAccelSummary(gpsRecord.gps_valid, gpsRecord.speed_mph, gpsRecord.heading_deg);
+    resetAccelBuffer();
+
+    state.loopStats.loopCounter++;
+    updatePerTickMetrics(state.loopStats, gpsRecord);
+
+    bool logWriteSucceeded = writeCurrentRecord(state.hardware,
+                                               state.logClock,
+                                               state.loopStats,
+                                               gpsRecord);
+    updateLoggingLed(logWriteSucceeded);
+
+    handlePerSecondTasks(state.hardware, state.loopStats, gpsRecord);
+    serviceDisplayQueue(state.hardware, state.loopStats);
+    maintainLoopTiming(state.backgroundSync, state.loopStats, loopStart, gpsRecord);
+}
+
+}  // namespace runtime

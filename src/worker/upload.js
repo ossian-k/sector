@@ -3,6 +3,8 @@ import { AwsClient } from "aws4fetch";
 const encoder = new TextEncoder();
 const UPLOAD_URL_TTL_MS = 15 * 60 * 1000;
 const UPLOAD_URL_TTL_S = Math.floor(UPLOAD_URL_TTL_MS / 1000);
+const RECORD_BYTES = 66;
+const RECORD_VERSION = 0x01;
 let presignClient = null;
 
 function json(body, status = 200) {
@@ -26,26 +28,6 @@ function isoNowPlus(ms) {
   return new Date(Date.now() + ms).toISOString();
 }
 
-function decomposeG(avgX, avgY, gpsValid) {
-  if (!gpsValid) {
-    return { longitudinal_g: null, lateral_g: null, braking_g: null };
-  }
-
-  const braking = avgX < 0 ? Math.abs(avgX) : 0;
-  return {
-    longitudinal_g: Math.round(avgX * 1000) / 1000,
-    lateral_g: Math.round(avgY * 1000) / 1000,
-    braking_g: Math.round(braking * 1000) / 1000,
-  };
-}
-
-async function hashRecord(deviceId, normalizedLine) {
-  const data = encoder.encode(`${deviceId}|${normalizedLine}`);
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
-}
 
 async function upsertDevice(db, deviceId, mac) {
   const now = new Date().toISOString();
@@ -126,110 +108,64 @@ async function createPresignedUploadUrl(env, objectKey) {
   return signedRequest.url.toString();
 }
 
-async function ingestCsvLines(db, deviceId, mac, lines) {
+function parseBinaryRecord(buf) {
+  // buf is a Uint8Array of exactly RECORD_BYTES bytes (plaintext)
+  const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  if (buf.byteLength !== RECORD_BYTES) {
+    throw new Error(`Unexpected record size ${buf.byteLength}`);
+  }
+  const version = v.getUint8(0);
+  if (version !== RECORD_VERSION) {
+    throw new Error(`Unsupported record version ${version}`);
+  }
+  const tsMs = Number(v.getBigInt64(5, true)); // safe: epoch ms well within MAX_SAFE_INTEGER
+  return {
+    seq:                    v.getUint32(1,  true),
+    timestamp:              new Date(tsMs).toISOString(),
+    latitude:               v.getInt32(13,  true) / 1e7,
+    longitude:              v.getInt32(17,  true) / 1e7,
+    altitude:               v.getInt16(21,  true),
+    speed:                  v.getUint16(23, true) / 10,
+    heading:                v.getUint16(25, true) / 10,
+    satellites:             v.getUint8(27),
+    hdop:                   v.getInt16(28,  true) / 10,
+    gps_valid:              v.getUint8(30),
+    max_g_force:            v.getInt16(31,  true) / 1000,
+    max_lateral_g:          v.getInt16(33,  true) / 1000,
+    rms_vibration:          v.getUint16(35, true) / 10000,
+    avg_g_force:            v.getInt16(37,  true) / 1000,
+    avg_x:                  v.getInt16(39,  true) / 1000,
+    avg_y:                  v.getInt16(41,  true) / 1000,
+    avg_z:                  v.getInt16(43,  true) / 1000,
+    gyro_x:                 v.getInt16(45,  true) / 10,
+    gyro_y:                 v.getInt16(47,  true) / 10,
+    gyro_z:                 v.getInt16(49,  true) / 10,
+    longitudinal_g:         v.getInt16(51,  true) / 1000,
+    lateral_g:              v.getInt16(53,  true) / 1000,
+    vertical_g:             v.getInt16(55,  true) / 1000,
+    yaw_rate_dps:           v.getInt16(57,  true) / 10,
+    fused_heading_deg:      v.getUint16(59, true) / 10,
+    roll_deg:               v.getInt16(61,  true) / 100,
+    pitch_deg:              v.getInt16(63,  true) / 100,
+    orientation_confidence: v.getUint8(65)        / 255,
+  };
+}
+
+async function ingestBinaryRecords(db, deviceId, mac, records) {
   await upsertDevice(db, deviceId, mac);
 
-  const records = [];
-  let skipped = 0;
-  let invalidSkipped = 0;
-
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
-    if (!trimmed) continue;
-
-    const parts = trimmed.split(",").map((s) => s.trim());
-    if (parts.length !== 17) {
-      invalidSkipped++;
-      skipped++;
-      continue;
-    }
-
-    const [
-      seq,
-      timestamp,
-      latitude,
-      longitude,
-      altitude,
-      speed,
-      heading,
-      satellites,
-      hdop,
-      max_g_force,
-      max_lateral_g,
-      rms_vibration,
-      avg_g_force,
-      gps_valid_raw,
-      avg_x_raw,
-      avg_y_raw,
-      avg_z_raw,
-    ] = parts;
-
-    const seqNum = parseFiniteInt(seq);
-    const latitudeNum = parseFiniteFloat(latitude);
-    const longitudeNum = parseFiniteFloat(longitude);
-    const altitudeNum = parseFiniteFloat(altitude);
-    const speedMph = parseFiniteFloat(speed);
-    const headingDeg = parseFiniteFloat(heading);
-    const satellitesNum = parseFiniteInt(satellites);
-    const hdopNum = parseFiniteFloat(hdop);
-    const maxGForceNum = parseFiniteFloat(max_g_force);
-    const maxLateralGNum = parseFiniteFloat(max_lateral_g);
-    const rmsVibrationNum = parseFiniteFloat(rms_vibration);
-    const avgGForceNum = parseFiniteFloat(avg_g_force);
-    const avgX = parseFiniteFloat(avg_x_raw);
-    const avgY = parseFiniteFloat(avg_y_raw);
-    const avgZ = parseFiniteFloat(avg_z_raw);
-
-    if (
-      seqNum === null || !timestamp || latitudeNum === null || longitudeNum === null ||
-      altitudeNum === null || speedMph === null || headingDeg === null ||
-      satellitesNum === null || hdopNum === null || maxGForceNum === null ||
-      maxLateralGNum === null || rmsVibrationNum === null || avgGForceNum === null ||
-      avgX === null || avgY === null || avgZ === null
-    ) {
-      invalidSkipped++;
-      skipped++;
-      continue;
-    }
-
-    const gpsValid = gps_valid_raw === "1" || gps_valid_raw === "true" ? 1 : 0;
-    const normalizedLine = parts.join(",");
-    const recordHash = await hashRecord(deviceId, normalizedLine);
-
-    records.push({
-      device_id: deviceId,
-      record_hash: recordHash,
-      seq: seqNum,
-      timestamp,
-      latitude: latitudeNum,
-      longitude: longitudeNum,
-      altitude: altitudeNum,
-      speed: speedMph,
-      heading: headingDeg,
-      satellites: satellitesNum,
-      hdop: hdopNum,
-      max_g_force: maxGForceNum,
-      max_lateral_g: maxLateralGNum,
-      rms_vibration: rmsVibrationNum,
-      avg_g_force: avgGForceNum,
-      gps_valid: gpsValid,
-      avg_x: avgX,
-      avg_y: avgY,
-      avg_z: avgZ,
-      ...decomposeG(avgX, avgY, gpsValid === 1),
-    });
-  }
-
   if (records.length === 0) {
-    return { inserted: 0, skipped, invalidSkipped };
+    return { inserted: 0, skipped: 0 };
   }
 
+  // UNIQUE(device_id, seq, timestamp) provides idempotent deduplication.
   const stmt = db.prepare(
     `INSERT OR IGNORE INTO gps_logs
-       (device_id, record_hash, seq, timestamp, latitude, longitude, altitude, speed, heading,
+       (device_id, seq, timestamp, latitude, longitude, altitude, speed, heading,
         satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
-        gps_valid, avg_x, avg_y, avg_z, longitudinal_g, lateral_g, braking_g)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        gps_valid, avg_x, avg_y, avg_z, gyro_x, gyro_y, gyro_z, longitudinal_g, lateral_g,
+        vertical_g, yaw_rate_dps, fused_heading_deg, roll_deg, pitch_deg, orientation_confidence)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
   );
 
   let inserted = 0;
@@ -238,18 +174,20 @@ async function ingestCsvLines(db, deviceId, mac, lines) {
     const results = await db.batch(
       chunk.map((r) =>
         stmt.bind(
-          r.device_id, r.record_hash, r.seq, r.timestamp, r.latitude, r.longitude, r.altitude,
+          deviceId, r.seq, r.timestamp, r.latitude, r.longitude, r.altitude,
           r.speed, r.heading, r.satellites, r.hdop, r.max_g_force, r.max_lateral_g,
           r.rms_vibration, r.avg_g_force, r.gps_valid, r.avg_x, r.avg_y, r.avg_z,
-          r.longitudinal_g, r.lateral_g, r.braking_g
+          r.gyro_x, r.gyro_y, r.gyro_z, r.longitudinal_g, r.lateral_g,
+          r.vertical_g, r.yaw_rate_dps, r.fused_heading_deg, r.roll_deg,
+          r.pitch_deg, r.orientation_confidence
         )
       )
     );
     inserted += results.reduce((sum, r) => sum + (r.meta?.changes ?? 0), 0);
   }
 
-  skipped += (records.length - inserted);
-  return { inserted, skipped, invalidSkipped };
+  const skipped = records.length - inserted;
+  return { inserted, skipped };
 }
 
 async function ingestMetricsLine(db, deviceId, mac, date, body) {
@@ -299,57 +237,54 @@ function hexToBytes(hex) {
 }
 
 async function decryptLogObject(arrayBuffer, keyHex) {
+  // File format: [16-byte CTR IV][N × 66-byte ciphertext][optional 32-byte HMAC-SHA256]
+  // Files without the trailing HMAC are accepted to salvage records from power-loss truncation.
   const keyBytes = hexToBytes(keyHex);
-  const cryptoKey = await crypto.subtle.importKey(
-    "raw",
-    keyBytes,
-    { name: "AES-GCM" },
-    false,
-    ["decrypt"]
-  );
+
+  const [cryptoKey, hmacKey] = await Promise.all([
+    crypto.subtle.importKey("raw", keyBytes, { name: "AES-CTR" }, false, ["decrypt"]),
+    crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]),
+  ]);
 
   const bytes = new Uint8Array(arrayBuffer);
-  let offset = 0;
-  const lines = [];
+  if (bytes.length < 16) throw new Error("File too short to contain IV");
 
-  while (offset + 2 <= bytes.length) {
-    const ctLen = bytes[offset] | (bytes[offset + 1] << 8);
-    offset += 2;
-    if (offset + 12 + ctLen + 16 > bytes.length) {
-      throw new Error("Truncated encrypted record");
-    }
+  const iv = bytes.slice(0, 16);
+  const remainder = bytes.length - 16;
+  const hasHmac = remainder % RECORD_BYTES === 32;
+  let nRecords = 0;
+  if (hasHmac) {
+    nRecords = (remainder - 32) / RECORD_BYTES;
+  } else if (remainder % RECORD_BYTES === 0) {
+    nRecords = remainder / RECORD_BYTES;
+  } else {
+    throw new Error(`Unexpected encrypted log size ${bytes.length}`);
+  }
+  const ciphertextEnd = 16 + nRecords * RECORD_BYTES;
 
-    const nonce = bytes.slice(offset, offset + 12);
-    offset += 12;
-    const ciphertext = bytes.slice(offset, offset + ctLen);
-    offset += ctLen;
-    const tag = bytes.slice(offset, offset + 16);
-    offset += 16;
-
-    const encrypted = new Uint8Array(ctLen + 16);
-    encrypted.set(ciphertext, 0);
-    encrypted.set(tag, ctLen);
-
-    const decrypted = new Uint8Array(await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: nonce, tagLength: 128 },
-      cryptoKey,
-      encrypted
-    ));
-
-    if (decrypted.length < 2) {
-      throw new Error("Decrypted payload too short");
-    }
-
-    const csvLen = decrypted[0] | (decrypted[1] << 8);
-    if (csvLen + 2 > decrypted.length) {
-      throw new Error("Invalid decrypted CSV length");
-    }
-
-    const csvBytes = decrypted.slice(2, 2 + csvLen);
-    lines.push(new TextDecoder().decode(csvBytes));
+  if (hasHmac) {
+    const valid = await crypto.subtle.verify(
+      "HMAC",
+      hmacKey,
+      bytes.slice(ciphertextEnd),     // 32-byte HMAC tag
+      bytes.slice(0, ciphertextEnd),  // IV + ciphertext
+    );
+    if (!valid) throw new Error("HMAC verification failed — file may be corrupt or key wrong");
   }
 
-  return lines;
+  const plaintext = new Uint8Array(
+    await crypto.subtle.decrypt(
+      { name: "AES-CTR", counter: iv, length: 128 },
+      cryptoKey,
+      bytes.slice(16, ciphertextEnd),
+    )
+  );
+
+  const records = [];
+  for (let i = 0; i < nRecords; i++) {
+    records.push(parseBinaryRecord(plaintext.slice(i * RECORD_BYTES, (i + 1) * RECORD_BYTES)));
+  }
+  return records;
 }
 
 export async function handleSyncSession(request, env) {
@@ -515,8 +450,8 @@ export async function handleUploadQueue(batch, env) {
         throw new Error(`Missing device key for ${payload.deviceId}`);
       }
 
-      const lines = await decryptLogObject(await object.arrayBuffer(), keyRow.aes_key_hex);
-      const result = await ingestCsvLines(env.DB, payload.deviceId, payload.mac, lines);
+      const records = await decryptLogObject(await object.arrayBuffer(), keyRow.aes_key_hex);
+      const result = await ingestBinaryRecords(env.DB, payload.deviceId, payload.mac, records);
 
       await env.DB.prepare(
         `UPDATE upload_objects

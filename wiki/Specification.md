@@ -2,7 +2,7 @@
 ### Technical Specification & Implementation Guide
 *ESP32-C3 + Cloud Architecture for Sports Car Road Trip Logging*
 
-**Version 3.3 | March 2026**
+**Version 3.7 | April 2026**
 
 ---
 
@@ -150,7 +150,7 @@ Margin:                                           ~2354ms
 
 The RushFPV GNSS Pro based on the u-blox M10050 provides multi-constellation support with a high-speed UBX control path suitable for 10 Hz logging. The integrated antenna is sufficient for dashboard or windscreen mounting.
 
-The M10050 outputs 3.3V logic directly compatible with ESP32-C3 GPIO. No level shifting required. The current production firmware configures the receiver at `115200` baud using the M10 `UBX-CFG-VALSET` interface, sets `CFG-RATE-MEAS` to `100 ms` for `10 Hz`, disables the legacy NMEA sentence stream on UART1, and enables both `UBX-NAV-PVT` and `UBX-NAV-DOP` so `hdop` is available in normal operation.
+The M10050 outputs 3.3V logic directly compatible with ESP32-C3 GPIO. No level shifting required. The current production firmware configures the receiver at `115200` baud using the M10 `UBX-CFG-VALSET` interface, sets `CFG-RATE-MEAS` to `100 ms` for `10 Hz`, disables the legacy NMEA sentence stream on UART1, and enables `UBX-NAV-PVT` in production. `hdop` remains part of the record format, with `-1` used when no matching DOP sample is available for that record.
 
 On boot, firmware waits up to 5 minutes for a valid fix with minimum 3 satellites. After timeout, logging begins with `gps_valid=0` in each record until a fix is subsequently acquired. During normal operation, each fresh `UBX-NAV-PVT` solution produces a new GPS sample, while IMU-backed rows continue to be logged if the accelerometer is available but GPS is stale or absent.
 
@@ -158,7 +158,7 @@ On boot, firmware waits up to 5 minutes for a valid fix with minimum 3 satellite
 
 The BMI160 replaces the MPU6050 from earlier revisions. Key advantages: lower power consumption, a smaller footprint, and a better long-term upgrade path than the earlier MPU6050-based design.
 
-Configured to ±4G full scale range at 50Hz. The current firmware does not use true BMI160 FIFO mode; instead it performs repeated direct burst reads each 100ms loop iteration to collect approximately five samples per tick. Per-second summaries (max G, max lateral G, RMS vibration, average G, peak jerk) are computed from the accumulated samples and then reset.
+Configured to ±4G full scale range at 50Hz with gyro capture enabled at ±2000 dps. The current firmware does not use true BMI160 FIFO mode; instead it performs repeated direct burst reads each 100ms loop iteration to collect approximately five samples per tick. Each loop computes a per-window summary including raw averaged accel/gyro values, corrected longitudinal/lateral/vertical G, yaw rate, fused heading, roll, pitch, orientation confidence, and peak jerk. Stationary windows learn accel/gyro bias, while steady higher-speed GPS windows align yaw.
 
 ### 2.6 OLED Display Notes
 
@@ -438,22 +438,30 @@ ADC polling gives a precise, software-defined trigger voltage (4.1V), unlike a d
 ### 4.1 Log File Format
 
 ```
-Hourly log: /<device-id>/log/YYYY-MM-DD-HH.logenc
+Hourly log: /<device-id>/log/YYYY-MM-DD-HH-bNNNNNNNN.logenc
 Metrics:    /<device-id>/metrics/YYYY-MM-DD.metrics
 Manifest:   /<device-id>/upload_manifest.jsonl
 ```
 
-Each `.logenc` file contains AES-128-GCM encrypted per-record payloads. After server-side decryption, the plaintext CSV record format is:
+Each `.logenc` file uses AES-128-CTR with a file-level IV and optional trailing HMAC-SHA256:
+
+``` 
+[16-byte IV][N × 66-byte ciphertext records][optional 32-byte HMAC]
+```
+
+Files without the trailing HMAC may still be accepted and decoded after a power-loss truncation. After decryption, the canonical CSV record format is:
 
 ``` 
 seq, timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
 satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
-gps_valid, avg_x, avg_y, avg_z
+gps_valid, avg_x, avg_y, avg_z, gyro_x, gyro_y, gyro_z, longitudinal_g,
+lateral_g, vertical_g, yaw_rate_dps, fused_heading_deg, roll_deg,
+pitch_deg, orientation_confidence
 ```
 
 `hdop` is the horizontal dilution of precision reported by the GPS module. A value of `-1` indicates the GPS did not provide a valid HDOP reading for that record.
 
-`seq` is a per-device monotonically increasing record sequence number assigned on the ESP32 at write time. Cloud ingest uses `(device_id, seq)` as the uniqueness key, so retries and replayed uploads do not depend on timestamp uniqueness.
+`seq` is a per-device monotonically increasing record sequence number assigned on the ESP32 at write time. Cloud ingest uses `(device_id, seq, timestamp)` as the canonical uniqueness key so retries and replayed uploads remain idempotent after decrypt/parse.
 
 > **Note:** All speed values throughout the system are stored and transmitted in mph. The M10050 outputs speed in knots; the firmware converts to mph (multiply by 1.15078) immediately on read.
 
@@ -489,38 +497,26 @@ stationary_seconds
 
 The BMI160 axes are logged after firmware-side axis remapping into the vehicle frame. Physical mounting convention is: USB-C cable faces the rear of the vehicle, with the forward direction marked by an arrow on the enclosure. With the current default remap, `avg_x` is treated as longitudinal (forward positive) and `avg_y` as lateral.
 
-Server-side decomposition now uses those already-remapped vehicle-frame axes directly; it does not apply an additional GPS-heading rotation in the current Worker implementation. Raw averaged axes are still preserved, so alternate decomposition strategies can be re-run offline later if needed.
+The firmware now computes `longitudinal_g`, `lateral_g`, `vertical_g`, `yaw_rate_dps`, `fused_heading_deg`, `roll_deg`, `pitch_deg`, and `orientation_confidence` before the file is written. Raw averaged axes are still preserved so alternate decomposition strategies can be re-run offline later if needed.
 
-The decomposed fields (longitudinal_g, lateral_g, braking_g) are computed by the Cloudflare queue consumer during async ingest and stored in D1 / MotherDuck alongside the raw axis values.
+`peak_braking_g` remains a derived trip metric based on negative `longitudinal_g`; `braking_g` is not a stored canonical column in `gps_logs`.
 
 ---
 
 ## 5. Sync Architecture
 
-> **Current implementation note:** This section has legacy row-batch material below. Where there is a conflict, the current firmware behaviour is:
->
-> - Logs rotate hourly as `/<device-id>/log/YYYY-MM-DD-HH.logenc`
-> - Metrics are written as `/<device-id>/metrics/YYYY-MM-DD.metrics`
-> - The upload manifest lives at `/<device-id>/upload_manifest.jsonl`
-> - Boot sync scans the per-device directories first and also falls back to legacy `/logs` entries for backward compatibility
-> - The device calls `POST /sync/challenge`, signs `POST /sync/session`, uploads raw file bytes directly to R2 using presigned `PUT` URLs, then calls `POST /sync/commit` with the `commit_token` returned by the session response
-> - Cloudflare R2 is the first durable landing point
-> - R2 object keys preserve the normalized local path shape, minus the leading slash
-> - A Cloudflare Queue consumer performs server-side decrypt and parse work after upload
-> - `ENABLE_BACKGROUND_SYNC` is currently disabled because live HTTP upload blocks the 10Hz loop on ESP32-C3
->
-> **Current limitation:** the active current-hour `.logenc` file should be treated as pending until it is closed by rollover or reboot. The supported sync path today is upload of closed files.
->
-> **Measured behaviour (March 30, 2026):**
->
-> - Direct-to-R2 uploads removed the Worker from the upload body path but did not materially increase single-device throughput on ESP32-C3
-> - Measured sustained upload throughput on ESP32-C3 remains roughly `160-190 KiB/s` for multi-megabyte `.logenc` files over `WiFiClientSecure`
-> - Batched `/sync/session` and `/sync/commit` requests reduce control-plane overhead, but total sync time is still dominated by the file `PUT` stage
-> - Large uploaded objects can still trigger `Worker exceeded CPU time limit` in the async queue consumer during decrypt/parse ingest
+The only supported ingest path is file-based upload:
+
+- `POST /sync/challenge`
+- Signed `POST /sync/session`
+- Direct presigned `PUT` to Cloudflare R2
+- `POST /sync/commit`
+- Queue-consumer decrypt/parse into D1
+- Scheduled D1 → MotherDuck sync
+
+Legacy row-batch `POST /sync` ingest has been removed.
 
 ### 5.1 Boot Sync Flow
-
-**Current production flow (supersedes the legacy row-batch description below):**
 
 ```
 Boot -> Attempt hotspot (10s timeout)
@@ -532,12 +528,10 @@ Boot -> Attempt hotspot (10s timeout)
      -> For each file the server says is missing:
          PUT raw file bytes directly to presigned R2 URL
      -> POST /sync/commit with session_id + commit_token for uploaded files
-     -> Queue async ingest for committed objects
-     -> WiFi.disconnect()    <- connection released; radio stays active
-     -> Continue boot
+      -> Queue async ingest for committed objects
+      -> WiFi.disconnect()    <- connection released; radio stays active
+      -> Continue boot
 ```
-
-**Current production notes:**
 
 - Files are uploaded whole, not as row batches
 - The ESP32 streams bytes from SD card to an HTTPS `PUT` request using `WiFiClientSecure`
@@ -546,28 +540,11 @@ Boot -> Attempt hotspot (10s timeout)
 - The dominant bottleneck measured so far is the ESP32-C3 TLS upload path, not Worker or D1 control-plane latency
 - `ENABLE_BACKGROUND_SYNC` remains disabled in production
 
-```
-Boot → Attempt hotspot (10s timeout)
-     → Walk /logs for .log files (historical unsynced files)
-     → For each .log file:
-         Upload in 500-record batches via chunked HTTP
-         On HTTP 200:  rename .log → .log.synced
-         On failure:   leave as .log, retry next boot
-     → Upload unsynced .metrics files
-     → WiFi.disconnect()    ← connection released; radio stays active
-     → Initialise background sync state machine
-     → Continue boot
-```
-
-### 5.2 Legacy Chunked Upload
-
-This section is historical. The current production firmware no longer uploads row batches from the main log file. Instead it uploads whole closed files via presigned R2 `PUT` URLs, with the Worker and queue consumer handling ingest asynchronously after commit.
-
 ### 5.3 Sync Safety Rules
 
-- Files only renamed to `.synced` after confirmed HTTP 200
+- Closed files remain on the SD card after upload; sync state is tracked in the manifest rather than by renaming the source file
 - No files are ever deleted from the SD card — storage capacity is not a concern at 8GB
-- D1 ingest currently deduplicates uploaded rows by `(device_id, record_hash)` while preserving the per-device `seq` column for ordering and analysis
+- D1 ingest deduplicates rows by `UNIQUE(device_id, seq, timestamp)` after queue-side decrypt/parse
 
 ### 5.4 Background Sync
 
@@ -599,7 +576,7 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 
 **Sync progress persistence:** The current sync date and byte offset are saved to NVS (`sync_date`, `sync_offset`) after each confirmed batch. On reboot the state machine resumes from the last confirmed offset. The offset resets to zero on day rollover.
 
-**Duplicate safety:** If this path is re-enabled, duplicate prevention still comes from server-side idempotent ingest, but the current production D1 schema deduplicates by `(device_id, record_hash)` rather than a direct unique constraint on `seq`.
+**Duplicate safety:** If this path is re-enabled, duplicate prevention still comes from server-side idempotent ingest, with the canonical D1 uniqueness constraint on `(device_id, seq, timestamp)`.
 
 ---
 
@@ -693,10 +670,18 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   avg_x           REAL,               -- average raw longitudinal axis G (device frame)
   avg_y           REAL,               -- average raw lateral axis G (device frame)
   avg_z           REAL,               -- average raw vertical axis G (device frame)
-  longitudinal_g  REAL,               -- GPS-heading-rotated longitudinal G (null if speed ≤ 5 or gps_valid = 0)
-  lateral_g       REAL,               -- GPS-heading-rotated lateral G
-  braking_g       REAL,               -- magnitude of longitudinal_g when negative, else 0
-  UNIQUE (device_id, seq)
+  gyro_x          REAL,               -- average raw remapped gyro X (deg/s)
+  gyro_y          REAL,               -- average raw remapped gyro Y (deg/s)
+  gyro_z          REAL,               -- average raw remapped gyro Z (deg/s)
+  longitudinal_g  REAL,               -- orientation-corrected longitudinal acceleration (G)
+  lateral_g       REAL,               -- orientation-corrected lateral acceleration (G)
+  vertical_g      REAL,               -- orientation-corrected vertical acceleration (G)
+  yaw_rate_dps    REAL,               -- corrected yaw rate (deg/s)
+  fused_heading_deg REAL,             -- fused GPS/gyro heading estimate (deg)
+  roll_deg        REAL,               -- estimated vehicle roll (deg)
+  pitch_deg       REAL,               -- estimated vehicle pitch (deg)
+  orientation_confidence REAL,        -- 0..1 confidence that orientation has converged
+  UNIQUE (device_id, seq, timestamp)
 );
 
 CREATE INDEX IF NOT EXISTS idx_gps_device_time ON gps_logs (device_id, timestamp);
@@ -870,7 +855,7 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | No RTC before GPS fix                | RTC synced from GPS UTC on first valid fix. Pre-fix records may have incorrect date.                        |
 | SD card missing on boot              | Explicit `SD.begin()` check. Firmware now warns and continues with logging disabled rather than halting.    |
 | Per-device storage dirs missing      | `/<device-id>/log` and `/<device-id>/metrics` are created during storage init. Halt if directory creation fails. |
-| Duplicate records on sync retry      | D1 ingest is idempotent via `record_hash`; retries preserve row order through the per-device `seq` column. |
+| Duplicate records on sync retry      | D1 ingest is idempotent via `UNIQUE(device_id, seq, timestamp)` after queue-side decrypt/parse. |
 | Stale GPS parser state at 10Hz loop  | Firmware logs only on fresh GPS updates; repeated UTC timestamps no longer generate duplicate/stale rows.   |
 | Cloudflare Worker ingest pressure    | Raw files land in R2 first. Decrypt and parse happen asynchronously in the queue consumer, but large objects can still exceed Worker CPU limits and may require chunked ingest. |
 | ESP32-C3 RAM during upload           | File bytes are streamed from SD to the signed PUT URL. No full request body is built in RAM.                |
@@ -957,3 +942,4 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 3.4     | March 2026 | Upload path updated from Worker-proxied `PUT /upload/...` to direct presigned R2 uploads. Firmware now batches `/sync/session` and `/sync/commit` requests, emits run-level sync timing summaries, and uses a static upload buffer. Field measurements showed ESP32-C3 upload throughput remains roughly `160-190 KiB/s` despite these changes, indicating the dominant bottleneck is the device TLS upload path rather than Worker or D1 control-plane overhead. |
 | 3.5     | March 2026 | Sync control-plane authentication changed from optional shared API key headers to per-device challenge-response HMAC auth derived from each device's provisioned AES key. New Worker endpoint `POST /sync/challenge` added. D1 `sync_auth_challenges` table tracks one-time challenges with expiry and single-use semantics. `/sync/session` now returns a short-lived `commit_token` so `/sync/commit` no longer needs a second challenge round trip. Firmware sync TLS hardening replaced `setInsecure()` with CA-validated HTTPS using an embedded root CA PEM. The direct presigned R2 `PUT` upload path is unchanged. |
 | 3.6     | March 2026 | Wiki corrected to match the current code: GPIO 8 is documented as an RGB status LED data pin, GPIO 10 as the display switch input, SD logging as open-with-periodic-flush plus explicit shutdown close, IMU sampling as direct burst reads rather than FIFO mode, and production sync as boot-time closed-file upload with background sync disabled by default. |
+| 3.7     | April 2026 | Legacy row-batch `POST /sync` ingest removed. `.logenc` documentation updated to describe the AES-CTR + optional HMAC packed-record format, canonical row identity changed to `UNIQUE(device_id, seq, timestamp)`, orientation-aware IMU fields are documented as firmware-produced values, and HDOP `-1` is documented as the preserved missing-value sentinel. |

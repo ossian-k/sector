@@ -46,7 +46,25 @@ bool   writeRecord(const String&, const GPSRecord&, const AccelSummary&) { retur
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-static const AccelSummary NO_ACCEL = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, false};
+static AccelSummary makeAccelSummary(float maxG,
+                                     float maxLat,
+                                     float rms,
+                                     float avgG,
+                                     bool valid,
+                                     float longitudinalG = 0.0f,
+                                     float peakJerk = 0.0f) {
+    AccelSummary s = {};
+    s.max_g_force = maxG;
+    s.max_lateral_g = maxLat;
+    s.rms_vibration = rms;
+    s.avg_g_force = avgG;
+    s.longitudinal_g = longitudinalG;
+    s.valid = valid;
+    s.peak_jerk = peakJerk;
+    return s;
+}
+
+static const AccelSummary NO_ACCEL = makeAccelSummary(0.0f, 0.0f, 0.0f, 0.0f, false);
 
 static GPSRecord makeGPS(double lat, double lon, float speed_mph, bool valid = true) {
     GPSRecord r = {};
@@ -175,16 +193,17 @@ void test_accel_run_aborted_on_speed_drop() {
 }
 
 void test_accel_metrics_independent_of_gps() {
-    AccelSummary a = {3.0f, 1.5f, 0.5f, 1.2f, 0.0f, 0.0f, 0.0f, true};
+    AccelSummary a = makeAccelSummary(3.0f, 1.5f, 0.5f, 1.2f, true, -0.8f);
     updateMetrics(makeGPS(0.0, 0.0, 0.0f, /*valid=*/false), a);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 3.0f, getCurrentMetrics().peak_accel_g);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.8f, getCurrentMetrics().peak_braking_g);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 1.5f, getCurrentMetrics().peak_lateral_g);
 }
 
 void test_accel_peak_tracking() {
-    updateMetrics(makeGPS(0.000, 0.0, 30.0f), (AccelSummary){2.0f, 1.0f, 0.3f, 1.1f, 0.0f, 0.0f, 0.0f, true});
-    updateMetrics(makeGPS(0.001, 0.0, 30.0f), (AccelSummary){4.5f, 0.5f, 0.4f, 1.2f, 0.0f, 0.0f, 0.0f, true});
-    updateMetrics(makeGPS(0.002, 0.0, 30.0f), (AccelSummary){1.0f, 2.8f, 0.2f, 1.0f, 0.0f, 0.0f, 0.0f, true});
+    updateMetrics(makeGPS(0.000, 0.0, 30.0f), makeAccelSummary(2.0f, 1.0f, 0.3f, 1.1f, true));
+    updateMetrics(makeGPS(0.001, 0.0, 30.0f), makeAccelSummary(4.5f, 0.5f, 0.4f, 1.2f, true));
+    updateMetrics(makeGPS(0.002, 0.0, 30.0f), makeAccelSummary(1.0f, 2.8f, 0.2f, 1.0f, true));
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 4.5f, getCurrentMetrics().peak_accel_g);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.8f, getCurrentMetrics().peak_lateral_g);
 }
@@ -205,7 +224,7 @@ void test_speed_bands() {
 }
 
 void test_metrics_reset_on_init() {
-    updateMetrics(makeGPS(0.0, 0.0, 99.0f), (AccelSummary){3.0f, 1.0f, 0.5f, 1.2f, 0.0f, 0.0f, 0.0f, true});
+    updateMetrics(makeGPS(0.0, 0.0, 99.0f), makeAccelSummary(3.0f, 1.0f, 0.5f, 1.2f, true));
     updateSpeedBands(99.0f);
     initMetrics();
     const TripMetrics& m = getCurrentMetrics();
@@ -235,8 +254,8 @@ void test_peak_throttle_aggression_no_run() {
 void test_peak_jerk_propagated_from_accel() {
     // Two calls: first with peak_jerk=100, second with peak_jerk=50.
     // Metrics must retain the maximum (100).
-    AccelSummary highJerk = {1.0f, 0.5f, 0.1f, 1.0f, 0.0f, 0.0f, 0.0f, true, 100.0f};
-    AccelSummary lowJerk  = {1.0f, 0.5f, 0.1f, 1.0f, 0.0f, 0.0f, 0.0f, true,  50.0f};
+    AccelSummary highJerk = makeAccelSummary(1.0f, 0.5f, 0.1f, 1.0f, true, 0.0f, 100.0f);
+    AccelSummary lowJerk  = makeAccelSummary(1.0f, 0.5f, 0.1f, 1.0f, true, 0.0f, 50.0f);
     updateMetrics(makeGPS(0.0, 0.0, 0.0f, /*valid=*/false), highJerk);
     updateMetrics(makeGPS(0.0, 0.0, 0.0f, /*valid=*/false), lowJerk);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 100.0f, getCurrentMetrics().peak_jerk);
