@@ -1,7 +1,5 @@
 #include "metrics.h"
 #include "config.h"
-#include "storage.h"
-#include <SD.h>
 #include <math.h>
 
 static TripMetrics metrics;
@@ -26,10 +24,6 @@ static bool hasPrevPos = false;
 // Previous speed for throttle aggression calculation
 static float prevSpeed = 0.0f;
 
-// Current date for file naming
-static int metricsYear = 0;
-static uint8_t metricsMonth = 0, metricsDay = 0;
-
 // Haversine distance in metres
 static double haversineMetres(double lat1, double lon1, double lat2, double lon2) {
     const double R = 6371000.0;  // Earth radius in metres
@@ -51,12 +45,6 @@ void initMetrics() {
     zero60Captured = false;
     zero100Captured = false;
     quarterMileCaptured = false;
-}
-
-void setMetricsDate(int year, uint8_t month, uint8_t day) {
-    metricsYear = year;
-    metricsMonth = month;
-    metricsDay = day;
 }
 
 void updateMetrics(const GPSRecord &gps, const AccelSummary &accel) {
@@ -132,22 +120,28 @@ void updateMetrics(const GPSRecord &gps, const AccelSummary &accel) {
 
         float elapsed = (millis() - accelRunStartMs) / 1000.0f;
 
-        // 0-60 mph
+        // 0-60 mph — keep best time across all runs today
         if (!zero60Captured && speed >= 60.0f) {
-            metrics.zero_to_60_sec = elapsed;
+            if (metrics.zero_to_60_sec == 0 || elapsed < metrics.zero_to_60_sec) {
+                metrics.zero_to_60_sec = elapsed;
+            }
             zero60Captured = true;
         }
 
-        // 0-100 mph
+        // 0-100 mph — keep best time across all runs today
         if (!zero100Captured && speed >= 100.0f) {
-            metrics.zero_to_100_sec = elapsed;
+            if (metrics.zero_to_100_sec == 0 || elapsed < metrics.zero_to_100_sec) {
+                metrics.zero_to_100_sec = elapsed;
+            }
             zero100Captured = true;
         }
 
-        // Quarter mile (402.336m)
+        // Quarter mile (402.336m) — keep best time and its associated trap speed
         if (!quarterMileCaptured && accelRunDistance_m >= QUARTER_MILE_METRES) {
-            metrics.quarter_mile_sec = elapsed;
-            metrics.quarter_trap_mph = speed;
+            if (metrics.quarter_mile_sec == 0 || elapsed < metrics.quarter_mile_sec) {
+                metrics.quarter_mile_sec = elapsed;
+                metrics.quarter_trap_mph = speed;
+            }
             quarterMileCaptured = true;
         }
 
@@ -176,39 +170,6 @@ void updateSpeedBands(float currentSpeedMph) {
             metrics.seconds_over_100++;
         }
     }
-}
-
-void saveMetrics() {
-    if (metricsYear == 0 || !isSDMounted()) return;  // No date set yet or no mounted SD
-
-    String path = getMetricsPath(metricsYear, metricsMonth, metricsDay);
-    File file = SD.open(path, FILE_WRITE);
-    if (!file) return;
-
-    file.printf("%.2f,%.1f,%.2f,%.2f,%.2f,%.1f,%.3f,%.3f,%.3f,%.2f,%.2f,%d,%d,%d,%d,%d,%d\n",
-                metrics.total_distance_miles,
-                metrics.top_speed_mph,
-                metrics.zero_to_60_sec,
-                metrics.zero_to_100_sec,
-                metrics.quarter_mile_sec,
-                metrics.quarter_trap_mph,
-                metrics.peak_accel_g,
-                metrics.peak_braking_g,
-                metrics.peak_lateral_g,
-                metrics.peak_jerk,
-                metrics.peak_throttle_aggression,
-                metrics.seconds_under_30,
-                metrics.seconds_30_to_60,
-                metrics.seconds_60_to_100,
-                metrics.seconds_over_100,
-                metrics.moving_seconds,
-                metrics.stationary_seconds);
-
-    file.close();
-}
-
-void resetDailyMetrics() {
-    initMetrics();
 }
 
 const TripMetrics& getCurrentMetrics() {

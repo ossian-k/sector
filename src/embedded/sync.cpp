@@ -1217,11 +1217,6 @@ int syncLogFiles(const String &deviceId, const String &mac,
     return syncEntriesOfType(deviceId, mac, "log", totalLocalFiles, getUnsyncedFilesPage, displayCallback);
 }
 
-int syncMetricsFiles(const String &deviceId, const String &mac) {
-    int totalLocalFiles = countSyncedFiles();
-    return syncEntriesOfType(deviceId, mac, "metrics", totalLocalFiles, getUnsyncedMetricsFilesPage, nullptr);
-}
-
 void initBackgroundSync(const String &deviceId, const String &mac,
                         const WiFiCredential *networks, size_t count) {
     gBgSync = BackgroundSyncRuntime();

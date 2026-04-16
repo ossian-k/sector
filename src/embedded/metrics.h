@@ -33,17 +33,8 @@ void updateMetrics(const GPSRecord &gps, const AccelSummary &accel);
 // Update speed band timers (called once per second)
 void updateSpeedBands(float currentSpeedMph);
 
-// Save current metrics to .metrics file on SD card
-void saveMetrics();
-
-// Reset metrics for a new day
-void resetDailyMetrics();
-
 // Get current metrics for display
 const TripMetrics& getCurrentMetrics();
-
-// Set the current date for metrics file naming
-void setMetricsDate(int year, uint8_t month, uint8_t day);
 
 // Get total elapsed logging time in seconds
 unsigned long getLoggingElapsedSec();

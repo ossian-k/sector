@@ -159,7 +159,6 @@ void ledFlashPattern(int count) {
 
 void executeShutdown() {
     closeLogFile();
-    saveMetrics();
     setLedMode(LedMode::Shutdown);
     ledOn();
     displayShutdown(readVoltage());

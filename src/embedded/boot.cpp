@@ -247,9 +247,6 @@ static void runBootWifiSync(const ProvisioningState &provisioning,
                                   hardware.displayAvailable ? syncDisplayCallback : nullptr);
         Serial.printf("Synced %d log files\n", synced);
 
-        int metricsSynced = syncMetricsFiles(provisioning.deviceId, provisioning.deviceMac);
-        Serial.printf("Synced %d metrics files\n", metricsSynced);
-
         if (hardware.displayAvailable && synced > 0) {
             displayBootSync("connected", "SYNC COMPLETE", synced, synced);
             delay(1500);
@@ -385,7 +382,6 @@ static void startLoggingSession(const HardwareState &hardware,
     initMetrics();
     ensureSyncDate(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
     if (hardware.sdAvailable) {
-        setMetricsDate(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
         logClock.currentLogPath = getLogPath(logClock.currentYear,
                                              logClock.currentMonth,
                                              logClock.currentDay,

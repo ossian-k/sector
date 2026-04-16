@@ -162,15 +162,11 @@ static void maybeRotateLogSegment(LogClockState &logClock,
                    gps.month != logClock.currentMonth ||
                    gps.year != logClock.currentYear);
     Serial.println(newDay ? "Day rollover detected" : "Hour rollover detected");
-    if (hardware.sdAvailable && newDay) saveMetrics();
-    if (newDay) resetDailyMetrics();
+    if (newDay) initMetrics();
     logClock.currentYear = gps.year;
     logClock.currentMonth = gps.month;
     logClock.currentDay = gps.day;
     logClock.currentHour = gps.hour;
-    if (newDay) {
-        setMetricsDate(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
-    }
     if (hardware.sdAvailable) {
         closeLogFile();
         logClock.currentLogPath = getLogPath(logClock.currentYear,
@@ -285,7 +281,7 @@ static void handlePerSecondTasks(HardwareState &hardware,
                 gps.satellites,
                 gps.fix_type,
                 getLoggingElapsedSec(),
-                countSyncedFiles(),
+                recordsSyncedToday,
                 countUnsyncedFiles(),
                 getSDFreeSpaceGB(),
                 gps.speed_mph,

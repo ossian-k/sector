@@ -1,35 +1,257 @@
 -- ============================================================
--- Sector — Full corner pipeline
--- Run in MotherDuck query editor
--- Step 1 builds corners_detected, Step 2 builds corners_matched
+-- Sector — MotherDuck analytics macros
+-- Run once in MotherDuck to register all three macros.
+-- The Worker calls these via CREATE OR REPLACE TABLE ... AS SELECT * FROM macro().
 -- ============================================================
 
--- —— Parameters ————————————————————————————————————————————————
+CREATE OR REPLACE MACRO trip_metrics() AS TABLE
+WITH settings AS (
+  SELECT
+    5.0 AS max_dt_sec,
+    500.0 AS max_segment_dist_m,
+    1.0 AS launch_start_speed_mph,
+    60.0 AS zero_to_60_speed_mph,
+    100.0 AS zero_to_100_speed_mph,
+    402.336 AS quarter_mile_dist_m,
+    30.0 AS band_30_mph,
+    60.0 AS band_60_mph,
+    100.0 AS band_100_mph
+),
 
-SET VARIABLE lat_g_threshold        = 0.15;
-SET VARIABLE heading_rate_confirm   = 3.0;
-SET VARIABLE heading_rate_hairpin   = 15.0;
-SET VARIABLE heading_smoothing_rows = 2;
-SET VARIABLE min_speed_mph          = 15.0;
-SET VARIABLE entry_settling         = 4;
-SET VARIABLE exit_settling          = 2;
-SET VARIABLE min_duration_records   = 5;
-SET VARIABLE min_total_rotation_deg = 15.0;
-SET VARIABLE max_gap_sec            = 1.5;
-SET VARIABLE min_sample_density_hz  = 5.0;
-SET VARIABLE match_radius_m         = 50;
-SET VARIABLE apex_match_radius_m    = 40;
-SET VARIABLE max_sequence_delta     = 2;
-SET VARIABLE max_time_gap_sec       = 600;
-SET VARIABLE min_cars_required      = 3;
+ordered AS (
+  SELECT
+    id,
+    device_id,
+    seq,
+    timestamp::TIMESTAMP AS ts,
+    timestamp::DATE      AS date,
+    latitude,
+    longitude,
+    speed,
+    gps_valid,
+    max_g_force,
+    max_lateral_g,
+    peak_jerk,
+    longitudinal_g,
+    LAG(timestamp::TIMESTAMP) OVER w AS prev_ts,
+    LAG(latitude)             OVER w AS prev_lat,
+    LAG(longitude)            OVER w AS prev_lon,
+    LAG(speed)                OVER w AS prev_speed,
+    LAG(gps_valid)            OVER w AS prev_gps_valid,
+    LAG(max_g_force)          OVER w AS prev_max_g_force
+  FROM gps_logs
+  WINDOW w AS (
+    PARTITION BY device_id, timestamp::DATE
+    ORDER BY timestamp::TIMESTAMP, seq, id
+  )
+),
+
+deltas AS (
+  SELECT
+    *,
+    CASE
+      WHEN prev_ts IS NULL THEN 0.0
+      ELSE GREATEST(0.0, LEAST((epoch_ms(ts) - epoch_ms(prev_ts)) / 1000.0, s.max_dt_sec))
+    END AS dt_sec,
+    CASE
+      WHEN prev_ts IS NULL
+        OR prev_lat IS NULL
+        OR prev_lon IS NULL
+        OR gps_valid IS DISTINCT FROM TRUE
+        OR prev_gps_valid IS DISTINCT FROM TRUE
+      THEN NULL
+      ELSE 2 * 6371000 * ASIN(SQRT(
+        POWER(SIN(RADIANS(latitude  - prev_lat) / 2), 2) +
+        COS(RADIANS(prev_lat)) * COS(RADIANS(latitude)) *
+        POWER(SIN(RADIANS(longitude - prev_lon) / 2), 2)
+      ))
+    END AS dist_m_raw,
+    peak_jerk AS peak_jerk_sample,
+    CASE
+      WHEN prev_speed IS NULL
+        OR (epoch_ms(ts) - epoch_ms(prev_ts)) <= 0
+        OR speed <= prev_speed THEN 0.0
+      ELSE (speed - prev_speed) / ((epoch_ms(ts) - epoch_ms(prev_ts)) / 1000.0)
+    END AS throttle_sample
+  FROM ordered
+  CROSS JOIN settings s
+),
+
+launch_starts AS (
+  SELECT
+    device_id,
+    date,
+    ts AS start_ts,
+    ROW_NUMBER() OVER (PARTITION BY device_id, date ORDER BY ts)          AS launch_id,
+    LEAD(ts)     OVER (PARTITION BY device_id, date ORDER BY ts)          AS next_start_ts
+  FROM deltas
+  CROSS JOIN settings s
+  WHERE gps_valid IS TRUE
+    AND speed < s.launch_start_speed_mph
+    AND COALESCE(prev_speed, 9999.0) >= s.launch_start_speed_mph
+),
+
+launch_points AS (
+  SELECT
+    l.device_id,
+    l.date,
+    l.launch_id,
+    l.start_ts,
+    d.ts,
+    d.speed,
+    (epoch_ms(d.ts) - epoch_ms(l.start_ts)) / 1000.0 AS elapsed_sec,
+    SUM(
+      CASE
+        WHEN d.dist_m_raw IS NOT NULL AND d.dist_m_raw < s.max_segment_dist_m THEN d.dist_m_raw
+        ELSE 0.0
+      END
+    ) OVER (
+      PARTITION BY l.device_id, l.date, l.launch_id
+      ORDER BY d.ts, d.seq, d.id
+      ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cumulative_dist_m
+  FROM launch_starts l
+  CROSS JOIN settings s
+  JOIN deltas d
+    ON  d.device_id  = l.device_id
+    AND d.date       = l.date
+    AND d.gps_valid IS TRUE
+    AND d.ts        >= l.start_ts
+    AND (l.next_start_ts IS NULL OR d.ts < l.next_start_ts)
+),
+
+launch_results AS (
+  SELECT
+    device_id,
+    date,
+    launch_id,
+    MIN(CASE WHEN speed >= s.zero_to_60_speed_mph  THEN elapsed_sec END) AS zero_to_60,
+    MIN(CASE WHEN speed >= s.zero_to_100_speed_mph THEN elapsed_sec END) AS zero_to_100,
+    MIN(CASE WHEN cumulative_dist_m >= s.quarter_mile_dist_m THEN elapsed_sec END) AS quarter_mile
+  FROM launch_points
+  CROSS JOIN settings s
+  GROUP BY device_id, date, launch_id
+),
+
+quarter_traps AS (
+  SELECT
+    lp.device_id,
+    lp.date,
+    lp.launch_id,
+    lp.speed AS quarter_trap,
+    ROW_NUMBER() OVER (
+      PARTITION BY lp.device_id, lp.date, lp.launch_id
+      ORDER BY lp.ts, lp.speed
+    ) AS rn
+  FROM launch_points lp
+  CROSS JOIN settings s
+  JOIN launch_results lr
+    ON  lr.device_id  = lp.device_id
+    AND lr.date       = lp.date
+    AND lr.launch_id  = lp.launch_id
+  WHERE lr.quarter_mile IS NOT NULL
+    AND lp.cumulative_dist_m >= s.quarter_mile_dist_m
+),
+
+best_launches AS (
+  SELECT
+    device_id,
+    date,
+    MIN(zero_to_60)  AS zero_to_60,
+    MIN(zero_to_100) AS zero_to_100
+  FROM launch_results
+  GROUP BY device_id, date
+),
+
+best_quarters AS (
+  SELECT
+    lr.device_id,
+    lr.date,
+    lr.quarter_mile,
+    qt.quarter_trap,
+    ROW_NUMBER() OVER (
+      PARTITION BY lr.device_id, lr.date
+      ORDER BY lr.quarter_mile, qt.quarter_trap DESC
+    ) AS rn
+  FROM launch_results lr
+  LEFT JOIN quarter_traps qt
+    ON  qt.device_id = lr.device_id
+    AND qt.date      = lr.date
+    AND qt.launch_id = lr.launch_id
+    AND qt.rn        = 1
+  WHERE lr.quarter_mile IS NOT NULL
+),
+
+daily AS (
+  SELECT
+    device_id,
+    date,
+    COALESCE(SUM(CASE WHEN dist_m_raw IS NOT NULL AND dist_m_raw < s.max_segment_dist_m THEN dist_m_raw ELSE 0.0 END) / 1609.344, 0.0) AS total_distance,
+    MAX(CASE WHEN gps_valid IS TRUE THEN speed END)                                              AS top_speed,
+    MAX(COALESCE(max_g_force,   0.0))                                                            AS peak_accel_g,
+    MAX(COALESCE(max_lateral_g, 0.0))                                                            AS peak_lateral_g,
+    MAX(CASE WHEN longitudinal_g < 0 THEN ABS(longitudinal_g) ELSE 0.0 END)                     AS peak_braking_g,
+    MAX(COALESCE(peak_jerk_sample,     0.0))                                                     AS peak_jerk,
+    MAX(COALESCE(throttle_sample,      0.0))                                                     AS peak_throttle_aggression,
+    CAST(ROUND(SUM(CASE WHEN gps_valid IS TRUE AND speed <  s.launch_start_speed_mph                                THEN dt_sec ELSE 0.0 END)) AS INTEGER) AS stationary_seconds,
+    CAST(ROUND(SUM(CASE WHEN gps_valid IS TRUE AND speed >= s.launch_start_speed_mph                                THEN dt_sec ELSE 0.0 END)) AS INTEGER) AS moving_seconds,
+    CAST(ROUND(SUM(CASE WHEN gps_valid IS TRUE AND speed >= s.launch_start_speed_mph AND speed <  s.band_30_mph    THEN dt_sec ELSE 0.0 END)) AS INTEGER) AS seconds_under_30,
+    CAST(ROUND(SUM(CASE WHEN gps_valid IS TRUE AND speed >= s.band_30_mph          AND speed <  s.band_60_mph      THEN dt_sec ELSE 0.0 END)) AS INTEGER) AS seconds_30_to_60,
+    CAST(ROUND(SUM(CASE WHEN gps_valid IS TRUE AND speed >= s.band_60_mph          AND speed <  s.band_100_mph     THEN dt_sec ELSE 0.0 END)) AS INTEGER) AS seconds_60_to_100,
+    CAST(ROUND(SUM(CASE WHEN gps_valid IS TRUE AND speed >= s.band_100_mph                                     THEN dt_sec ELSE 0.0 END)) AS INTEGER) AS seconds_over_100
+  FROM deltas
+  CROSS JOIN settings s
+  GROUP BY device_id, date
+)
+
+SELECT
+  ROW_NUMBER() OVER (ORDER BY d.date, d.device_id) AS id,
+  d.device_id,
+  d.date,
+  ROUND(d.total_distance, 2)                    AS total_distance,
+  ROUND(COALESCE(d.top_speed,        0.0), 1)   AS top_speed,
+  ROUND(COALESCE(bl.zero_to_60,      0.0), 2)   AS zero_to_60,
+  ROUND(COALESCE(bl.zero_to_100,     0.0), 2)   AS zero_to_100,
+  ROUND(COALESCE(bq.quarter_mile,    0.0), 2)   AS quarter_mile,
+  ROUND(COALESCE(bq.quarter_trap,    0.0), 1)   AS quarter_trap,
+  ROUND(d.peak_accel_g,              3)          AS peak_accel_g,
+  ROUND(d.peak_braking_g,            3)          AS peak_braking_g,
+  ROUND(d.peak_lateral_g,            3)          AS peak_lateral_g,
+  ROUND(d.peak_jerk,                 2)          AS peak_jerk,
+  ROUND(d.peak_throttle_aggression,  2)          AS peak_throttle_aggression,
+  d.seconds_under_30,
+  d.seconds_30_to_60,
+  d.seconds_60_to_100,
+  d.seconds_over_100,
+  d.moving_seconds,
+  d.stationary_seconds
+FROM daily d
+LEFT JOIN best_launches bl ON bl.device_id = d.device_id AND bl.date = d.date
+LEFT JOIN best_quarters bq ON bq.device_id = d.device_id AND bq.date = d.date AND bq.rn = 1
+ORDER BY d.date, d.device_id;
+
 
 -- ============================================================
--- Step 1: corners_detected
+-- Macro 2: corners_detected
+-- Detects per-device corners from gps_logs.
 -- ============================================================
 
-CREATE OR REPLACE TABLE corners_detected AS
-
+CREATE OR REPLACE MACRO corners_detected() AS TABLE
 WITH
+settings AS (
+  SELECT
+    15.0 AS min_speed_mph,
+    2 AS heading_smooth_rows,
+    0.15 AS min_lateral_g,
+    3.0 AS min_heading_rate_with_lat_g,
+    15.0 AS min_heading_rate,
+    4 AS corner_open_lookback_rows,
+    2 AS corner_close_lookahead_rows,
+    1.5 AS max_corner_gap_sec,
+    5 AS min_corner_records,
+    15.0 AS min_total_rotation_deg,
+    5.0 AS min_sample_density_hz
+),
 
 base AS (
   SELECT
@@ -49,8 +271,9 @@ base AS (
     max_lateral_g,
     LAG(heading) OVER w                               AS prev_heading
   FROM gps_logs
+  CROSS JOIN settings s
   WHERE gps_valid = 1
-    AND speed > getvariable('min_speed_mph')::FLOAT
+    AND speed > s.min_speed_mph
   WINDOW w AS (PARTITION BY device_id ORDER BY timestamp)
 ),
 
@@ -59,7 +282,7 @@ heading_deltas AS (
     *,
     CASE
       WHEN prev_heading IS NULL THEN NULL
-      WHEN (heading - prev_heading) > 180 THEN (heading - prev_heading) - 360
+      WHEN (heading - prev_heading) >  180 THEN (heading - prev_heading) - 360
       WHEN (heading - prev_heading) < -180 THEN (heading - prev_heading) + 360
       ELSE (heading - prev_heading)
     END                                               AS raw_heading_delta_deg
@@ -72,29 +295,28 @@ heading_smoothed AS (
     AVG(raw_heading_delta_deg) OVER (
       PARTITION BY device_id
       ORDER BY ts
-      ROWS BETWEEN getvariable('heading_smoothing_rows')::INTEGER PRECEDING
-               AND getvariable('heading_smoothing_rows')::INTEGER FOLLOWING
+      ROWS BETWEEN s.heading_smooth_rows PRECEDING AND s.heading_smooth_rows FOLLOWING
     )                                                 AS smoothed_heading_delta_deg,
     ABS(
       AVG(raw_heading_delta_deg) OVER (
         PARTITION BY device_id
         ORDER BY ts
-        ROWS BETWEEN getvariable('heading_smoothing_rows')::INTEGER PRECEDING
-                 AND getvariable('heading_smoothing_rows')::INTEGER FOLLOWING
+        ROWS BETWEEN s.heading_smooth_rows PRECEDING AND s.heading_smooth_rows FOLLOWING
       ) * 10.0
     )                                                 AS heading_rate
   FROM heading_deltas
+  CROSS JOIN settings s
 ),
 
 flagged AS (
   SELECT
     *,
     CASE WHEN
-      (ABS(lateral_g)  > getvariable('lat_g_threshold')::FLOAT
-        AND heading_rate > getvariable('heading_rate_confirm')::FLOAT)
-      OR heading_rate    > getvariable('heading_rate_hairpin')::FLOAT
+      (ABS(lateral_g) > s.min_lateral_g AND heading_rate > s.min_heading_rate_with_lat_g)
+      OR heading_rate > s.min_heading_rate
     THEN 1 ELSE 0 END                                 AS in_corner_raw
   FROM heading_smoothed
+  CROSS JOIN settings s
   WHERE heading_rate IS NOT NULL
 ),
 
@@ -104,16 +326,15 @@ smoothed AS (
     MAX(in_corner_raw) OVER (
       PARTITION BY device_id
       ORDER BY ts
-      ROWS BETWEEN getvariable('entry_settling')::INTEGER PRECEDING
-               AND CURRENT ROW
+      ROWS BETWEEN s.corner_open_lookback_rows PRECEDING AND CURRENT ROW
     )                                                 AS corner_open,
     MAX(in_corner_raw) OVER (
       PARTITION BY device_id
       ORDER BY ts
-      ROWS BETWEEN CURRENT ROW
-               AND getvariable('exit_settling')::INTEGER FOLLOWING
+      ROWS BETWEEN CURRENT ROW AND s.corner_close_lookahead_rows FOLLOWING
     )                                                 AS corner_close_pending
   FROM flagged
+  CROSS JOIN settings s
 ),
 
 in_corner AS (
@@ -144,18 +365,19 @@ corner_starts AS (
          ), 0) = 0
          OR (
            LAG(ts) OVER (
-             PARTITION BY device_id
+           PARTITION BY device_id
              ORDER BY ts
            ) IS NOT NULL
            AND ABS(EPOCH(ts) - EPOCH(LAG(ts) OVER (
              PARTITION BY device_id
              ORDER BY ts
-           ))) > getvariable('max_gap_sec')::FLOAT
+           ))) > s.max_corner_gap_sec
          )
        )
       THEN 1 ELSE 0
     END                                               AS start_of_corner
   FROM in_corner
+  CROSS JOIN settings s
 ),
 
 islands AS (
@@ -241,19 +463,27 @@ SELECT
   ROUND(speed_stddev, 1)                             AS speed_stddev,
   ROUND(sample_density_hz, 1)                        AS sample_density_hz
 FROM corners
-WHERE record_count       >= getvariable('min_duration_records')::INTEGER
-  AND total_rotation_deg >= getvariable('min_total_rotation_deg')::FLOAT
-  AND sample_density_hz  >= getvariable('min_sample_density_hz')::FLOAT
+CROSS JOIN settings s
+WHERE record_count       >= s.min_corner_records
+  AND total_rotation_deg >= s.min_total_rotation_deg
+  AND sample_density_hz  >= s.min_sample_density_hz
 ORDER BY device_id, entry_time;
 
 
 -- ============================================================
--- Step 2: corners_matched
+-- Macro 3: corners_matched
+-- Clusters corners_detected across devices by date.
+-- Requires corners_detected table to be materialised first.
 -- ============================================================
 
-CREATE OR REPLACE TABLE corners_matched AS
-
+CREATE OR REPLACE MACRO corners_matched() AS TABLE
 WITH RECURSIVE
+settings AS (
+  SELECT
+    40 AS max_apex_dist_m,
+    2 AS max_sequence_delta,
+    2 AS min_cars_required
+),
 
 nodes AS (
   SELECT
@@ -287,8 +517,9 @@ candidate_links AS (
 valid_links AS (
   SELECT *
   FROM candidate_links
-  WHERE apex_dist_m    <= getvariable('apex_match_radius_m')::FLOAT
-    AND sequence_delta <= getvariable('max_sequence_delta')::INTEGER
+  CROSS JOIN settings s
+  WHERE apex_dist_m    <= s.max_apex_dist_m
+    AND sequence_delta <= s.max_sequence_delta
 ),
 
 edges AS (
@@ -332,7 +563,7 @@ cluster_stats AS (
   JOIN nodes n
     ON n.node_id = cm.node_id
   GROUP BY cm.cluster_id, n.date
-  HAVING COUNT(DISTINCT n.device_id) >= getvariable('min_cars_required')::INTEGER
+  HAVING COUNT(DISTINCT n.device_id) >= (SELECT min_cars_required FROM settings)
 ),
 
 ranked_members AS (
@@ -365,8 +596,8 @@ ranked_members AS (
   JOIN cluster_members cm
     ON cm.cluster_id = cs.cluster_id
   JOIN nodes n
-    ON n.node_id = cm.node_id
-   AND n.date    = cs.date
+    ON  n.node_id = cm.node_id
+    AND n.date    = cs.date
 ),
 
 deduped AS (
@@ -392,7 +623,7 @@ canonical_clusters AS (
     canonical_apex_lon,
     mean_route_corner_index,
     earliest_entry_time
-  HAVING COUNT(DISTINCT device_id) >= getvariable('min_cars_required')::INTEGER
+  HAVING COUNT(DISTINCT device_id) >= (SELECT min_cars_required FROM settings)
 ),
 
 final_rows AS (
@@ -432,8 +663,8 @@ final_rows AS (
     d.cluster_apex_dist_m
   FROM canonical_clusters cc
   JOIN deduped d
-    ON d.cluster_id = cc.cluster_id
-   AND d.date       = cc.date
+    ON  d.cluster_id = cc.cluster_id
+    AND d.date       = cc.date
 )
 
 SELECT

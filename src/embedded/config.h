@@ -142,7 +142,6 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 // ── Storage ─────────────────────────────────────────────────────────
 #define LOG_DIR             "/logs"
 #define LOG_EXTENSION       ".logenc"
-#define METRICS_EXTENSION   ".metrics"
 #define UPLOAD_MANIFEST_PATH "/logs/upload_manifest.jsonl"
 
 // ── Sync endpoint (update with your Cloudflare Worker URL) ──────────

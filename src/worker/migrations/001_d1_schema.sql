@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   mount_roll_offset_deg REAL,
   mount_pitch_offset_deg REAL,
   mount_status_bits INTEGER,
+  peak_jerk REAL,
   UNIQUE (device_id, seq, timestamp)
 );
 
@@ -63,33 +64,6 @@ CREATE INDEX IF NOT EXISTS idx_gps_device_seq
 CREATE INDEX IF NOT EXISTS idx_gps_valid
   ON gps_logs (device_id, gps_valid, timestamp);
 
--- ============================================================
--- trip_metrics
--- ============================================================
-CREATE TABLE IF NOT EXISTS trip_metrics (
-  id                       INTEGER PRIMARY KEY,
-  device_id                TEXT,     
-  date                     TEXT,     
-  total_distance           REAL,     
-  top_speed                REAL,     
-  zero_to_60               REAL,     
-  zero_to_100              REAL,     
-  quarter_mile             REAL,     
-  quarter_trap             REAL,     
-  peak_accel_g             REAL,
-  peak_braking_g           REAL,
-  peak_lateral_g           REAL,
-  peak_jerk                REAL,     
-  peak_throttle_aggression REAL,     
-  seconds_under_30         INTEGER,  
-  seconds_30_to_60         INTEGER,
-  seconds_60_to_100        INTEGER,
-  seconds_over_100         INTEGER,
-  moving_seconds           INTEGER,
-  stationary_seconds       INTEGER,
-  UNIQUE (device_id, date)
-);
-
 
 CREATE TABLE IF NOT EXISTS sync_state (
   table_name     TEXT PRIMARY KEY,
@@ -97,7 +71,32 @@ CREATE TABLE IF NOT EXISTS sync_state (
 );
 
 INSERT OR IGNORE INTO sync_state (table_name, last_synced_id)
-  VALUES ('gps_logs', 0), ('trip_metrics', 0);
+  VALUES ('gps_logs', 0);
+
+CREATE TABLE IF NOT EXISTS motherduck_sync_state (
+  id            INTEGER PRIMARY KEY CHECK (id = 1),
+  status        TEXT NOT NULL DEFAULT 'idle',
+  scheduled_at  TEXT,
+  started_at    TEXT,
+  completed_at  TEXT,
+  last_error    TEXT
+);
+
+INSERT OR IGNORE INTO motherduck_sync_state (id, status)
+  VALUES (1, 'idle');
+
+CREATE TABLE IF NOT EXISTS motherduck_dirty_scopes (
+  id                 INTEGER PRIMARY KEY,
+  scope_type         TEXT NOT NULL,
+  source_session_id  TEXT NOT NULL DEFAULT '',
+  created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  status             TEXT NOT NULL DEFAULT 'pending',
+  claimed_at         TEXT,
+  processed_at       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_motherduck_dirty_scopes_status
+  ON motherduck_dirty_scopes (status, scope_type, created_at);
 
 CREATE TABLE IF NOT EXISTS upload_objects (
   id               INTEGER PRIMARY KEY,

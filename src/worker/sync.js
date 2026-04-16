@@ -1,37 +1,15 @@
-/**
- * D1 -> MotherDuck sync scheduled handler.
- *
- * Runs every 5 minutes via Cloudflare Cron Trigger.
- * Reads new rows from D1 since the last synced id and inserts them into
- * MotherDuck via the Postgres wire protocol using node-postgres (pg).
- *
- * Sync is idempotent. MERGE / ON CONFLICT clauses ensure re-running never
- * duplicates data in MotherDuck.
- */
-
 import { createMotherDuckClient } from "./motherduck.js";
 
-// D1 fetch batch sizes sized to stay within query limits.
-const DEVICES_BATCH_SIZE = 500;
 const GPS_LOGS_BATCH_SIZE = 5000;
-const TRIP_METRICS_BATCH_SIZE = 500;
-
-// Multi-row insert sub-chunk sizes keep total params well within pg limits.
-const DEVICES_INSERT_CHUNK = 500; // 5 cols x 500 rows = 2500 params
-const GPS_LOGS_INSERT_CHUNK = 150; // 30 cols x 150 rows = 4500 params
-const TRIP_METRICS_INSERT_CHUNK = 500; // 20 cols x 500 rows = 10000 params
-
-// Stop starting new batches if elapsed wall-clock time exceeds this.
+const GPS_LOGS_INSERT_CHUNK = 150;
+const DEVICES_INSERT_CHUNK = 500;
 const CPU_LIMIT_MS = 25_000;
+const DEBOUNCE_DELAY_SECONDS = 60;
+const FOLLOW_UP_DELAY_SECONDS = 1;
+const SYNC_WAKEUP_KIND = "sync-wakeup";
 
-// Column lists must exactly match both the D1 schema and MotherDuck schema.
-const DEVICES_COLUMNS = [
-  "id", "device_id", "mac", "first_seen", "last_seen",
-];
-
-const DEVICES_COLUMN_TYPES = [
-  "INTEGER", "VARCHAR", "VARCHAR", "TIMESTAMP", "TIMESTAMP",
-];
+const DEVICES_COLUMNS = ["id", "device_id", "mac", "first_seen", "last_seen"];
+const DEVICES_COLUMN_TYPES = ["INTEGER", "VARCHAR", "VARCHAR", "TIMESTAMP", "TIMESTAMP"];
 
 const GPS_LOGS_COLUMNS = [
   "id", "device_id", "seq", "timestamp", "latitude", "longitude", "altitude",
@@ -39,7 +17,7 @@ const GPS_LOGS_COLUMNS = [
   "rms_vibration", "avg_g_force", "gps_valid", "avg_x", "avg_y", "avg_z",
   "gyro_x", "gyro_y", "gyro_z", "longitudinal_g", "lateral_g", "vertical_g",
   "yaw_rate_dps", "mount_yaw_offset_deg", "mount_roll_offset_deg",
-  "mount_pitch_offset_deg", "mount_status_bits",
+  "mount_pitch_offset_deg", "mount_status_bits", "peak_jerk",
 ];
 
 const GPS_LOGS_COLUMN_TYPES = [
@@ -47,45 +25,244 @@ const GPS_LOGS_COLUMN_TYPES = [
   "FLOAT", "FLOAT", "INTEGER", "FLOAT", "FLOAT", "FLOAT",
   "FLOAT", "FLOAT", "BOOLEAN", "FLOAT", "FLOAT", "FLOAT",
   "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT",
-  "FLOAT", "FLOAT", "FLOAT", "FLOAT", "INTEGER",
+  "FLOAT", "FLOAT", "FLOAT", "FLOAT", "INTEGER", "FLOAT",
 ];
 
-const TRIP_METRICS_COLUMNS = [
-  "id", "device_id", "date", "total_distance", "top_speed", "zero_to_60",
-  "zero_to_100", "quarter_mile", "quarter_trap", "peak_accel_g",
-  "peak_braking_g", "peak_lateral_g", "peak_jerk", "peak_throttle_aggression",
-  "seconds_under_30", "seconds_30_to_60", "seconds_60_to_100",
-  "seconds_over_100", "moving_seconds", "stationary_seconds",
-];
+export async function markSessionReadyForSync(db, queue, sessionId) {
+  await db.batch([
+    db.prepare(
+      `INSERT INTO motherduck_dirty_scopes (scope_type, source_session_id)
+       VALUES ('trip_metrics_full', ?), ('corners_full', ?)`
+    ).bind(sessionId, sessionId),
+  ]);
 
-const TRIP_METRICS_COLUMN_TYPES = [
-  "INTEGER", "VARCHAR", "DATE", "FLOAT", "FLOAT", "FLOAT",
-  "FLOAT", "FLOAT", "FLOAT", "FLOAT",
-  "FLOAT", "FLOAT", "FLOAT", "FLOAT",
-  "INTEGER", "INTEGER", "INTEGER",
-  "INTEGER", "INTEGER", "INTEGER",
-];
+  await scheduleWakeup(db, queue, DEBOUNCE_DELAY_SECONDS);
+}
 
-export async function scheduledSync(env) {
-  const start = Date.now();
+export async function handleSyncWakeup(env) {
+  const claimed = await claimWave(env.DB);
+  if (!claimed) {
+    return;
+  }
+
+  const pendingScopes = await claimDirtyScopes(env.DB);
+  if (pendingScopes.length === 0) {
+    await finishWave(env.DB, null);
+    return;
+  }
+
   const client = createMotherDuckClient(env);
-
   try {
+    const start = Date.now();
     await client.connect();
     await syncDevices(env.DB, client, start);
     await syncGpsLogs(env.DB, client, start);
-    await syncTripMetrics(env.DB, client, start);
+    await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
+    await client.query(`CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected()`);
+    await client.query(`CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched()`);
+    await markDirtyScopesProcessed(env.DB, pendingScopes);
+    const hasRemaining = await hasPendingDirtyScopes(env.DB);
+    await finishWave(env.DB, null);
+    if (hasRemaining) {
+      await scheduleFollowUpWakeup(env.DB, env.UPLOAD_INGEST_QUEUE);
+    }
   } catch (err) {
-    console.error("Sync error:", err.message);
+    console.error("MotherDuck sync wave failed:", err.message);
+    await releaseDirtyScopes(env.DB, pendingScopes);
+    await failWave(env.DB, err);
   } finally {
     await client.end();
   }
 }
 
+export async function scheduledSync(env) {
+  const hasDirty = await hasPendingDirtyScopes(env.DB);
+  if (!hasDirty) {
+    return;
+  }
+
+  const state = await getWaveState(env.DB);
+  if (state?.status === "running") {
+    return;
+  }
+
+  if (state?.status === "idle" || state?.status === "failed") {
+    await scheduleWakeup(env.DB, env.UPLOAD_INGEST_QUEUE, 0);
+    return;
+  }
+
+  await handleSyncWakeup(env);
+}
+
+export function isSyncWakeupMessage(payload) {
+  return payload?.kind === SYNC_WAKEUP_KIND;
+}
+
+async function getWaveState(db) {
+  return db.prepare(
+    `SELECT status, scheduled_at, started_at, completed_at, last_error
+       FROM motherduck_sync_state
+      WHERE id = 1`
+  ).first();
+}
+
+async function scheduleWakeup(db, queue, delaySeconds) {
+  const now = new Date().toISOString();
+  const result = await db.prepare(
+    `UPDATE motherduck_sync_state
+        SET status = 'pending',
+            scheduled_at = ?,
+            last_error = NULL
+      WHERE id = 1
+        AND status IN ('idle', 'failed')`
+  ).bind(now).run();
+
+  if ((result.meta?.changes ?? 0) === 0) {
+    return false;
+  }
+
+  await queue.send(
+    { kind: SYNC_WAKEUP_KIND },
+    { delaySeconds }
+  );
+  return true;
+}
+
+async function scheduleFollowUpWakeup(db, queue) {
+  const now = new Date().toISOString();
+  await db.prepare(
+    `UPDATE motherduck_sync_state
+        SET status = 'pending',
+            scheduled_at = ?,
+            last_error = NULL
+      WHERE id = 1
+        AND status = 'idle'`
+  ).bind(now).run();
+
+  await queue.send(
+    { kind: SYNC_WAKEUP_KIND },
+    { delaySeconds: FOLLOW_UP_DELAY_SECONDS }
+  );
+}
+
+async function claimWave(db) {
+  const now = new Date().toISOString();
+  const result = await db.prepare(
+    `UPDATE motherduck_sync_state
+        SET status = 'running',
+            started_at = ?,
+            completed_at = NULL,
+            last_error = NULL
+      WHERE id = 1
+        AND status = 'pending'`
+  ).bind(now).run();
+
+  return (result.meta?.changes ?? 0) > 0;
+}
+
+async function finishWave(db, errorMessage) {
+  const now = new Date().toISOString();
+  await db.prepare(
+    `UPDATE motherduck_sync_state
+        SET status = 'idle',
+            completed_at = ?,
+            scheduled_at = NULL,
+            last_error = ?
+      WHERE id = 1`
+  ).bind(now, errorMessage).run();
+}
+
+async function failWave(db, err) {
+  await db.prepare(
+    `UPDATE motherduck_sync_state
+        SET status = 'failed',
+            completed_at = ?,
+            scheduled_at = NULL,
+            last_error = ?
+      WHERE id = 1`
+  ).bind(new Date().toISOString(), String(err.message || err)).run();
+}
+
+async function claimDirtyScopes(db) {
+  const now = new Date().toISOString();
+  const { results } = await db.prepare(
+    `SELECT id, scope_type
+       FROM motherduck_dirty_scopes
+      WHERE status = 'pending'
+      ORDER BY id ASC`
+  ).all();
+
+  if (!results || results.length === 0) {
+    return [];
+  }
+
+  for (const row of results) {
+    await db.prepare(
+      `UPDATE motherduck_dirty_scopes
+          SET status = 'claimed',
+              claimed_at = ?
+        WHERE id = ?
+          AND status = 'pending'`
+    ).bind(now, row.id).run();
+  }
+
+  const { results: claimed } = await db.prepare(
+    `SELECT id, scope_type
+       FROM motherduck_dirty_scopes
+      WHERE status = 'claimed'`
+  ).all();
+
+  return claimed ?? [];
+}
+
+async function markDirtyScopesProcessed(db, scopes) {
+  if (!scopes.length) {
+    return;
+  }
+
+  const now = new Date().toISOString();
+  await db.batch(
+    scopes.map((scope) =>
+      db.prepare(
+        `UPDATE motherduck_dirty_scopes
+            SET status = 'processed',
+                processed_at = ?
+          WHERE id = ?`
+      ).bind(now, scope.id)
+    )
+  );
+}
+
+async function releaseDirtyScopes(db, scopes) {
+  if (!scopes.length) {
+    return;
+  }
+
+  await db.batch(
+    scopes.map((scope) =>
+      db.prepare(
+        `UPDATE motherduck_dirty_scopes
+            SET status = 'pending',
+                claimed_at = NULL
+          WHERE id = ?`
+      ).bind(scope.id)
+    )
+  );
+}
+
+async function hasPendingDirtyScopes(db) {
+  const row = await db.prepare(
+    `SELECT COUNT(*) AS pending_count
+       FROM motherduck_dirty_scopes
+      WHERE status = 'pending'`
+  ).first();
+  return Number(row?.pending_count ?? 0) > 0;
+}
+
 async function syncDevices(db, client, start) {
   const updateSet = DEVICES_COLUMNS
-    .filter((c) => c !== "id" && c !== "device_id" && c !== "mac")
-    .map((c) => `${c} = source.${c}`)
+    .filter((column) => column !== "id" && column !== "device_id" && column !== "mac")
+    .map((column) => `${column} = source.${column}`)
     .join(", ");
 
   if (Date.now() - start >= CPU_LIMIT_MS) {
@@ -93,11 +270,10 @@ async function syncDevices(db, client, start) {
     return;
   }
 
-  const { results } = await db
-    .prepare(`SELECT * FROM devices ORDER BY id ASC`)
-    .all();
-
-  if (!results || results.length === 0) return;
+  const { results } = await db.prepare(`SELECT * FROM devices ORDER BY id ASC`).all();
+  if (!results || results.length === 0) {
+    return;
+  }
 
   for (let i = 0; i < results.length; i += DEVICES_INSERT_CHUNK) {
     const chunk = results.slice(i, i + DEVICES_INSERT_CHUNK);
@@ -117,25 +293,24 @@ async function syncDevices(db, client, start) {
 }
 
 async function syncGpsLogs(db, client, start) {
-  const stateRow = await db
-    .prepare(`SELECT last_synced_id FROM sync_state WHERE table_name = 'gps_logs'`)
-    .first();
+  const stateRow = await db.prepare(
+    `SELECT last_synced_id FROM sync_state WHERE table_name = 'gps_logs'`
+  ).first();
   let lastId = stateRow?.last_synced_id ?? 0;
 
   while (true) {
     if (Date.now() - start >= CPU_LIMIT_MS) {
-      console.warn(
-        `gps_logs sync paused at id ${lastId} - CPU limit approaching, next run resumes here`
-      );
+      console.warn(`gps_logs sync paused at id ${lastId} - CPU limit approaching`);
       break;
     }
 
-    const { results } = await db
-      .prepare(`SELECT * FROM gps_logs WHERE id > ? ORDER BY id ASC LIMIT ${GPS_LOGS_BATCH_SIZE}`)
-      .bind(lastId)
-      .all();
+    const { results } = await db.prepare(
+      `SELECT * FROM gps_logs WHERE id > ? ORDER BY id ASC LIMIT ${GPS_LOGS_BATCH_SIZE}`
+    ).bind(lastId).all();
 
-    if (!results || results.length === 0) break;
+    if (!results || results.length === 0) {
+      break;
+    }
 
     for (let i = 0; i < results.length; i += GPS_LOGS_INSERT_CHUNK) {
       const chunk = results.slice(i, i + GPS_LOGS_INSERT_CHUNK);
@@ -150,72 +325,21 @@ async function syncGpsLogs(db, client, start) {
     }
 
     const newLastId = results[results.length - 1].id;
-    await db
-      .prepare(`UPDATE sync_state SET last_synced_id = ? WHERE table_name = 'gps_logs'`)
-      .bind(newLastId)
-      .run();
+    await db.prepare(
+      `UPDATE sync_state SET last_synced_id = ? WHERE table_name = 'gps_logs'`
+    ).bind(newLastId).run();
     lastId = newLastId;
 
-    if (results.length < GPS_LOGS_BATCH_SIZE) break;
-  }
-}
-
-async function syncTripMetrics(db, client, start) {
-  const stateRow = await db
-    .prepare(`SELECT last_synced_id FROM sync_state WHERE table_name = 'trip_metrics'`)
-    .first();
-  let lastId = stateRow?.last_synced_id ?? 0;
-
-  const updateSet = TRIP_METRICS_COLUMNS
-    .filter((c) => c !== "id" && c !== "device_id" && c !== "date")
-    .map((c) => `${c} = source.${c}`)
-    .join(", ");
-
-  while (true) {
-    if (Date.now() - start >= CPU_LIMIT_MS) {
-      console.warn(
-        `trip_metrics sync paused at id ${lastId} - CPU limit approaching, next run resumes here`
-      );
+    if (results.length < GPS_LOGS_BATCH_SIZE) {
       break;
     }
-
-    const { results } = await db
-      .prepare(
-        `SELECT * FROM trip_metrics WHERE id > ? ORDER BY id ASC LIMIT ${TRIP_METRICS_BATCH_SIZE}`
-      )
-      .bind(lastId)
-      .all();
-
-    if (!results || results.length === 0) break;
-
-    const sql = buildMerge(
-      "trip_metrics",
-      TRIP_METRICS_COLUMNS,
-      TRIP_METRICS_COLUMN_TYPES,
-      results,
-      [
-        "target.id = source.id",
-        "(target.device_id = source.device_id AND target.date = source.date)",
-      ],
-      updateSet
-    );
-    await client.query(sql);
-
-    const newLastId = results[results.length - 1].id;
-    await db
-      .prepare(`UPDATE sync_state SET last_synced_id = ? WHERE table_name = 'trip_metrics'`)
-      .bind(newLastId)
-      .run();
-    lastId = newLastId;
-
-    if (results.length < TRIP_METRICS_BATCH_SIZE) break;
   }
 }
 
 function buildInsert(tableName, columns, columnTypes, rows, onConflict) {
   const valueClauses = rows.map((row) => {
-    const values = columns.map((col, index) =>
-      renderSqlLiteral(row[col] ?? null, columnTypes[index])
+    const values = columns.map((column, index) =>
+      renderSqlLiteral(row[column] ?? null, columnTypes[index])
     );
     return `(${values.join(", ")})`;
   });
@@ -229,21 +353,19 @@ function buildInsert(tableName, columns, columnTypes, rows, onConflict) {
 
 function buildMerge(tableName, columns, columnTypes, rows, matchClauses, updateSet) {
   const valueClauses = rows.map((row) => {
-    const values = columns.map((col, index) =>
-      renderSqlLiteral(row[col] ?? null, columnTypes[index])
+    const values = columns.map((column, index) =>
+      renderSqlLiteral(row[column] ?? null, columnTypes[index])
     );
     return `(${values.join(", ")})`;
   });
 
-  const matchCondition = matchClauses.join(" OR ");
-
   return (
     `MERGE INTO ${tableName} AS target ` +
     `USING (VALUES ${valueClauses.join(", ")}) AS source (${columns.join(", ")}) ` +
-    `ON ${matchCondition} ` +
+    `ON ${matchClauses.join(" OR ")} ` +
     `WHEN MATCHED THEN UPDATE SET ${updateSet} ` +
     `WHEN NOT MATCHED THEN INSERT (${columns.join(", ")}) ` +
-    `VALUES (${columns.map((col) => `source.${col}`).join(", ")})`
+    `VALUES (${columns.map((column) => `source.${column}`).join(", ")})`
   );
 }
 

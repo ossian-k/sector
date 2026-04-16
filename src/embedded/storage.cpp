@@ -31,8 +31,8 @@ static int32_t                 ctrReadCurrent   = 0;
 #endif
 
 // On-disk binary record size and version byte
-static const size_t  RECORD_BYTES   = 66;
-static const uint8_t RECORD_VERSION = 0x01;
+static const size_t  RECORD_BYTES   = 68;
+static const uint8_t RECORD_VERSION = 0x02;
 
 static SPIClass spiSD(FSPI);
 static int64_t lastLoggedEpochMs = -1;
@@ -220,13 +220,14 @@ static int binaryRecordToCsv(const uint8_t *pt, char *outBuf, size_t outBufLen) 
     int16_t  mountRoll  = readI16(pt, 61);
     int16_t  mountPitch = readI16(pt, 63);
     uint8_t  mountBits  = readU8 (pt, 65);
+    int16_t  peakJerk   = readI16(pt, 66);
 
     char timestamp[32];
     formatEpochMsIso8601(epochMs, timestamp, sizeof(timestamp));
 
     int n = snprintf(outBuf, outBufLen,
         "%lu,%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.1f,%.3f,%.3f,%.4f,%.3f,%d,"
-        "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%u",
+        "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%u,%.3f",
         (unsigned long)seq, timestamp,
         (double)lat7 / 1e7, (double)lon7 / 1e7,
         (float)alt, spd10 / 10.0f, hdg10 / 10.0f,
@@ -239,7 +240,7 @@ static int binaryRecordToCsv(const uint8_t *pt, char *outBuf, size_t outBufLen) 
         longG / 1000.0f, latG / 1000.0f, vertG / 1000.0f,
         yaw / 10.0f, mountYaw / 10.0f,
         mountRoll / 100.0f, mountPitch / 100.0f,
-        (unsigned int)mountBits);
+        (unsigned int)mountBits, peakJerk / 1000.0f);
     return (n > 0 && n < (int)outBufLen) ? n : -1;
 }
 
@@ -297,15 +298,11 @@ bool initLogsDir() {
     if (!sdMounted) return false;
     const String rootDir = getStorageRootDir();
     const String logDir = getTypeDir("log");
-    const String metricsDir = getTypeDir("metrics");
 
     if (!SD.exists(rootDir.c_str()) && !SD.mkdir(rootDir.c_str())) {
         return false;
     }
     if (!SD.exists(logDir.c_str()) && !SD.mkdir(logDir.c_str())) {
-        return false;
-    }
-    if (!SD.exists(metricsDir.c_str()) && !SD.mkdir(metricsDir.c_str())) {
         return false;
     }
     return true;
@@ -321,13 +318,6 @@ String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t b
         snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-b%08lu%s",
                  logDir.c_str(), year, month, day, hour, (unsigned long)bootSessionId, LOG_EXTENSION);
     }
-    return String(buf);
-}
-
-String getMetricsPath(int year, uint8_t month, uint8_t day) {
-    const String metricsDir = getTypeDir("metrics");
-    char buf[96];
-    snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d%s", metricsDir.c_str(), year, month, day, METRICS_EXTENSION);
     return String(buf);
 }
 
@@ -512,6 +502,7 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     writeI16(pt, 61, (int16_t)((accel.valid ? accel.mount_roll_offset_deg  : 0.0f) * 100.0f));
     writeI16(pt, 63, (int16_t)((accel.valid ? accel.mount_pitch_offset_deg : 0.0f) * 100.0f));
     writeU8 (pt, 65, accel.valid ? accel.mount_status_bits : 0);
+    writeI16(pt, 66, (int16_t)((accel.valid ? accel.peak_jerk : 0.0f) * 1000.0f));
 
 #ifdef UNIT_TEST
     // Native test build: write raw binary (no encryption)
@@ -621,33 +612,6 @@ int countUnsyncedFiles() {
     return countMatchesInDir(fallbackDir);
 }
 
-int countSyncedFiles() {
-    if (!sdMounted) return 0;
-    const String primaryDir = getTypeDir("metrics");
-    const String fallbackDir = String(LOG_DIR);
-
-    auto countMatchesInDir = [&](const String &dirPath) -> int {
-        if (!pathExists(dirPath)) return 0;
-        int dirCount = 0;
-        File dir = SD.open(dirPath);
-        if (!dir) return 0;
-
-        File entry;
-        while ((entry = dir.openNextFile())) {
-            if (String(entry.name()).endsWith(METRICS_EXTENSION)) {
-                dirCount++;
-            }
-            entry.close();
-        }
-        dir.close();
-        return dirCount;
-    };
-
-    int count = countMatchesInDir(primaryDir);
-    if (count > 0) return count;
-    return countMatchesInDir(fallbackDir);
-}
-
 static int getFilesPageWithExtension(const String &dirPath, const char *extension,
                                      String *paths, int maxFiles, int skipFiles) {
     if (!sdMounted) return 0;
@@ -715,15 +679,6 @@ bool getNextUnsyncedClosedLogFile(String *pathOut, const String &activeLogPath) 
             return true;
         }
     }
-}
-
-int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles) {
-    const String dirs[] = { getTypeDir("metrics"), String(LOG_DIR) };
-    return getFilesPageAcrossDirs(METRICS_EXTENSION, paths, maxFiles, skipFiles, dirs, 2);
-}
-
-int getUnsyncedMetricsFiles(String *paths, int maxFiles) {
-    return getUnsyncedMetricsFilesPage(paths, maxFiles, 0);
 }
 
 String getCurrentOpenLogPath() {

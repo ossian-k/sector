@@ -121,7 +121,7 @@ void test_write_record_binary_format() {
 
     TEST_ASSERT_EQUAL(RECORD_BYTES, (size_t)File::capturedLen());
     const uint8_t* b = reinterpret_cast<const uint8_t*>(File::captured());
-    TEST_ASSERT_EQUAL_HEX8(0x01, b[0]);  // version
+    TEST_ASSERT_EQUAL_HEX8(0x02, b[0]);  // version
     uint16_t speed = (uint16_t)b[23] | ((uint16_t)b[24] << 8);
     TEST_ASSERT_EQUAL(600u, speed);       // 60.0 mph × 10
     TEST_ASSERT_EQUAL_HEX8(0x01, b[30]); // gps_valid

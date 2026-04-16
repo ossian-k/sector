@@ -17,8 +17,6 @@ volatile bool sdBusy = false;
 
 static String _mock_unsynced_files[8];
 static int _mock_unsynced_file_count = 0;
-static String _mock_metrics_files[8];
-static int _mock_metrics_file_count = 0;
 static String _mock_current_open_log_path;
 
 String getLogPath(int y, uint8_t m, uint8_t d, uint8_t h, uint32_t bootSessionId) {
@@ -27,18 +25,12 @@ String getLogPath(int y, uint8_t m, uint8_t d, uint8_t h, uint32_t bootSessionId
     snprintf(buf, sizeof(buf), "/device-1/log/%04d-%02d-%02d-%02d%s", y, m, d, h, LOG_EXTENSION);
     return String(buf);
 }
-String getMetricsPath(int y, uint8_t m, uint8_t d) {
-    char buf[64];
-    snprintf(buf, sizeof(buf), "/device-1/metrics/%04d-%02d-%02d%s", y, m, d, METRICS_EXTENSION);
-    return String(buf);
-}
 String getUploadManifestPath() { return "/device-1/upload_manifest.jsonl"; }
 bool initSD() { return true; }
 bool isSDMounted() { return true; }
 bool initLogsDir() { return true; }
 float getSDFreeSpaceGB() { return 8.0f; }
 int countUnsyncedFiles() { return _mock_unsynced_file_count; }
-int countSyncedFiles() { return _mock_metrics_file_count; }
 int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles) {
     if (skipFiles >= _mock_unsynced_file_count) return 0;
     int available = _mock_unsynced_file_count - skipFiles;
@@ -59,16 +51,6 @@ bool getNextUnsyncedClosedLogFile(String *pathOut, const String &activeLogPath) 
     }
     return false;
 }
-int getUnsyncedMetricsFilesPage(String *paths, int maxFiles, int skipFiles) {
-    if (skipFiles >= _mock_metrics_file_count) return 0;
-    int available = _mock_metrics_file_count - skipFiles;
-    int count = (available < maxFiles) ? available : maxFiles;
-    for (int i = 0; i < count; i++) paths[i] = _mock_metrics_files[skipFiles + i];
-    return count;
-}
-int getUnsyncedMetricsFiles(String *paths, int maxFiles) {
-    return getUnsyncedMetricsFilesPage(paths, maxFiles, 0);
-}
 bool writeRecord(const String&, const GPSRecord&, const AccelSummary&) { return true; }
 bool initEncryption(const String&) { return true; }
 bool openLogFile(const String&) { return true; }
@@ -86,13 +68,6 @@ static void setUnsyncedFiles(std::initializer_list<const char*> paths) {
     _mock_unsynced_file_count = 0;
     for (const char* path : paths) {
         _mock_unsynced_files[_mock_unsynced_file_count++] = String(path);
-    }
-}
-
-static void setMetricsFiles(std::initializer_list<const char*> paths) {
-    _mock_metrics_file_count = 0;
-    for (const char* path : paths) {
-        _mock_metrics_files[_mock_metrics_file_count++] = String(path);
     }
 }
 
@@ -118,7 +93,6 @@ void setUp() {
     SD.reset();
     _mock_millis_val = 0;
     _mock_unsynced_file_count = 0;
-    _mock_metrics_file_count = 0;
     _mock_current_open_log_path = String();
     _mock_wifi_status = WL_CONNECTED;
     _mock_scan_result = 0;
@@ -230,21 +204,6 @@ void test_sync_log_files_records_put_failure() {
     File manifest = SD.open(getUploadManifestPath(), FILE_READ);
     String content = manifest.readString();
     TEST_ASSERT_TRUE(content.indexOf("put_failed") >= 0);
-}
-
-void test_sync_metrics_files_uses_same_control_plane() {
-    const char* metricsPath = "/device-1/metrics/2026-03-18.metrics";
-    setMetricsFiles({metricsPath});
-    writeMockFile(metricsPath, "1,2,3");
-
-    _mock_http_queue_response(200, "{\"challenge\":\"m0\"}");
-    _mock_http_queue_response(200, "{\"session_id\":\"m1\",\"commit_token\":\"mtok\",\"uploads\":[{\"path\":\"/device-1/metrics/2026-03-18.metrics\",\"object_key\":\"device-1/metrics/2026-03-18.metrics\",\"put_url\":\"https://uploads.example.com/device-1/metrics/2026-03-18.metrics\"}]}");
-    _mock_http_queue_response(200, "{\"committed\":1}");
-
-    int synced = syncMetricsFiles("device-1", "AA11");
-
-    TEST_ASSERT_EQUAL(1, synced);
-    TEST_ASSERT_TRUE(_mock_client_written.indexOf("1,2,3") >= 0);
 }
 
 void test_sync_fails_when_aes_key_missing() {
@@ -397,7 +356,6 @@ int main(int, char**) {
     RUN_TEST(test_sync_log_files_runs_session_put_commit_and_records_manifest);
     RUN_TEST(test_sync_log_files_marks_already_committed_when_session_returns_no_put);
     RUN_TEST(test_sync_log_files_records_put_failure);
-    RUN_TEST(test_sync_metrics_files_uses_same_control_plane);
     RUN_TEST(test_sync_fails_when_aes_key_missing);
     RUN_TEST(test_connect_wifi_prefers_first_configured_network);
     RUN_TEST(test_connect_wifi_returns_false_when_all_attempts_fail);

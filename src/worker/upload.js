@@ -1,10 +1,11 @@
 import { AwsClient } from "aws4fetch";
+import { isSyncWakeupMessage, handleSyncWakeup, markSessionReadyForSync } from "./sync.js";
 
 const encoder = new TextEncoder();
 const UPLOAD_URL_TTL_MS = 15 * 60 * 1000;
 const UPLOAD_URL_TTL_S = Math.floor(UPLOAD_URL_TTL_MS / 1000);
-const RECORD_BYTES = 66;
-const RECORD_VERSION = 0x01;
+const RECORD_BYTES_V1 = 66;
+const RECORD_BYTES_V2 = 68;
 let presignClient = null;
 
 function json(body, status = 200) {
@@ -109,15 +110,12 @@ async function createPresignedUploadUrl(env, objectKey) {
 }
 
 function parseBinaryRecord(buf) {
-  // buf is a Uint8Array of exactly RECORD_BYTES bytes (plaintext)
+  // buf is a Uint8Array of exactly RECORD_BYTES_V1 or RECORD_BYTES_V2 bytes (plaintext)
   const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
-  if (buf.byteLength !== RECORD_BYTES) {
-    throw new Error(`Unexpected record size ${buf.byteLength}`);
-  }
   const version = v.getUint8(0);
-  if (version !== RECORD_VERSION) {
-    throw new Error(`Unsupported record version ${version}`);
-  }
+  const expectedLen = version === 0x02 ? RECORD_BYTES_V2 : version === 0x01 ? RECORD_BYTES_V1 : null;
+  if (expectedLen === null) throw new Error(`Unsupported record version ${version}`);
+  if (buf.byteLength !== expectedLen) throw new Error(`Record v${version} wrong size ${buf.byteLength}, expected ${expectedLen}`);
   const tsMs = Number(v.getBigInt64(5, true)); // safe: epoch ms well within MAX_SAFE_INTEGER
   return {
     seq:                    v.getUint32(1,  true),
@@ -148,6 +146,7 @@ function parseBinaryRecord(buf) {
     mount_roll_offset_deg:  v.getInt16(61,  true) / 100,
     mount_pitch_offset_deg: v.getInt16(63,  true) / 100,
     mount_status_bits:      v.getUint8(65),
+    peak_jerk:              version === 0x02 ? v.getInt16(66, true) / 1000 : null,
   };
 }
 
@@ -165,8 +164,8 @@ async function ingestBinaryRecords(db, deviceId, mac, records) {
         satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
         gps_valid, avg_x, avg_y, avg_z, gyro_x, gyro_y, gyro_z, longitudinal_g, lateral_g,
         vertical_g, yaw_rate_dps, mount_yaw_offset_deg, mount_roll_offset_deg,
-        mount_pitch_offset_deg, mount_status_bits)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        mount_pitch_offset_deg, mount_status_bits, peak_jerk)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
   );
 
   let inserted = 0;
@@ -180,7 +179,7 @@ async function ingestBinaryRecords(db, deviceId, mac, records) {
           r.rms_vibration, r.avg_g_force, r.gps_valid, r.avg_x, r.avg_y, r.avg_z,
           r.gyro_x, r.gyro_y, r.gyro_z, r.longitudinal_g, r.lateral_g,
           r.vertical_g, r.yaw_rate_dps, r.mount_yaw_offset_deg, r.mount_roll_offset_deg,
-          r.mount_pitch_offset_deg, r.mount_status_bits
+          r.mount_pitch_offset_deg, r.mount_status_bits, r.peak_jerk ?? null
         )
       )
     );
@@ -189,43 +188,6 @@ async function ingestBinaryRecords(db, deviceId, mac, records) {
 
   const skipped = records.length - inserted;
   return { inserted, skipped };
-}
-
-async function ingestMetricsLine(db, deviceId, mac, date, body) {
-  await upsertDevice(db, deviceId, mac);
-  const parts = body.trim().split(",").map((s) => s.trim());
-  if (parts.length !== 17) {
-    throw new Error(`Malformed metrics line: expected 17 fields, got ${parts.length}`);
-  }
-
-  await db.prepare(
-    `INSERT OR REPLACE INTO trip_metrics
-       (device_id, date, total_distance, top_speed, zero_to_60, zero_to_100,
-        quarter_mile, quarter_trap, peak_accel_g, peak_braking_g, peak_lateral_g,
-        peak_jerk, peak_throttle_aggression, seconds_under_30, seconds_30_to_60,
-        seconds_60_to_100, seconds_over_100, moving_seconds, stationary_seconds)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-  ).bind(
-    deviceId,
-    date,
-    parseFloat(parts[0]),
-    parseFloat(parts[1]),
-    parseFloat(parts[2]),
-    parseFloat(parts[3]),
-    parseFloat(parts[4]),
-    parseFloat(parts[5]),
-    parseFloat(parts[6]),
-    parseFloat(parts[7]),
-    parseFloat(parts[8]),
-    parseFloat(parts[9]),
-    parseFloat(parts[10]),
-    parseInt(parts[11], 10),
-    parseInt(parts[12], 10),
-    parseInt(parts[13], 10),
-    parseInt(parts[14], 10),
-    parseInt(parts[15], 10),
-    parseInt(parts[16], 10)
-  ).run();
 }
 
 function hexToBytes(hex) {
@@ -237,8 +199,19 @@ function hexToBytes(hex) {
   return out;
 }
 
+function guessRecordFormat(remainder) {
+  // Try v2 (68 bytes) first, then v1 (66 bytes).
+  // Each file is homogeneous — all records share the same version.
+  for (const rb of [RECORD_BYTES_V2, RECORD_BYTES_V1]) {
+    if (remainder >= rb && remainder % rb === 0) return { recordBytes: rb, hasHmac: false };
+    if (remainder >= rb + 32 && (remainder - 32) % rb === 0) return { recordBytes: rb, hasHmac: true };
+  }
+  throw new Error(`Unexpected encrypted log size (payload ${remainder} bytes)`);
+}
+
 async function decryptLogObject(arrayBuffer, keyHex) {
-  // File format: [16-byte CTR IV][N × 66-byte ciphertext][optional 32-byte HMAC-SHA256]
+  // File format: [16-byte CTR IV][N × recordBytes ciphertext][optional 32-byte HMAC-SHA256]
+  // v1 records are 66 bytes; v2 records are 68 bytes (adds peak_jerk).
   // Files without the trailing HMAC are accepted to salvage records from power-loss truncation.
   const keyBytes = hexToBytes(keyHex);
 
@@ -252,16 +225,9 @@ async function decryptLogObject(arrayBuffer, keyHex) {
 
   const iv = bytes.slice(0, 16);
   const remainder = bytes.length - 16;
-  const hasHmac = remainder % RECORD_BYTES === 32;
-  let nRecords = 0;
-  if (hasHmac) {
-    nRecords = (remainder - 32) / RECORD_BYTES;
-  } else if (remainder % RECORD_BYTES === 0) {
-    nRecords = remainder / RECORD_BYTES;
-  } else {
-    throw new Error(`Unexpected encrypted log size ${bytes.length}`);
-  }
-  const ciphertextEnd = 16 + nRecords * RECORD_BYTES;
+  const { recordBytes, hasHmac } = guessRecordFormat(remainder);
+  const nRecords = hasHmac ? (remainder - 32) / recordBytes : remainder / recordBytes;
+  const ciphertextEnd = 16 + nRecords * recordBytes;
 
   if (hasHmac) {
     const valid = await crypto.subtle.verify(
@@ -283,7 +249,7 @@ async function decryptLogObject(arrayBuffer, keyHex) {
 
   const records = [];
   for (let i = 0; i < nRecords; i++) {
-    records.push(parseBinaryRecord(plaintext.slice(i * RECORD_BYTES, (i + 1) * RECORD_BYTES)));
+    records.push(parseBinaryRecord(plaintext.slice(i * recordBytes, (i + 1) * recordBytes)));
   }
   return records;
 }
@@ -311,7 +277,7 @@ export async function handleSyncSession(request, env) {
     const sizeBytes = Number(file?.size_bytes ?? 0);
     const mtimeEpoch = Number(file?.mtime_epoch ?? 0);
 
-    if (!path || !fileType || !sizeBytes) {
+    if (!path || !fileType || !sizeBytes || fileType === "metrics") {
       continue;
     }
 
@@ -416,6 +382,17 @@ export async function handleUploadQueue(batch, env) {
   for (const message of batch.messages) {
     const payload = message.body;
 
+    if (isSyncWakeupMessage(payload)) {
+      try {
+        await handleSyncWakeup(env);
+        message.ack();
+      } catch (err) {
+        console.error("sync wakeup failed:", err);
+        message.retry();
+      }
+      continue;
+    }
+
     try {
       await env.DB.prepare(
         `UPDATE upload_objects
@@ -426,22 +403,6 @@ export async function handleUploadQueue(batch, env) {
       const object = await env.RAW_UPLOADS.get(payload.objectKey);
       if (!object) {
         throw new Error("Uploaded object not found in R2");
-      }
-
-      if (payload.fileType === "metrics") {
-        const body = await object.text();
-        const match = payload.path.match(/(\d{4}-\d{2}-\d{2})/);
-        const date = match ? match[1] : null;
-        if (!date) throw new Error("Metrics path missing date");
-        await ingestMetricsLine(env.DB, payload.deviceId, payload.mac, date, body);
-
-        await env.DB.prepare(
-          `UPDATE upload_objects
-              SET ingest_status = 'ingested', ingested_row_count = 1
-            WHERE device_id = ? AND object_key = ?`
-        ).bind(payload.deviceId, payload.objectKey).run();
-        message.ack();
-        continue;
       }
 
       const keyRow = await env.DB.prepare(
@@ -460,6 +421,10 @@ export async function handleUploadQueue(batch, env) {
           WHERE device_id = ? AND object_key = ?`
       ).bind(result.inserted, payload.deviceId, payload.objectKey).run();
 
+      if (await isSessionComplete(env.DB, payload.deviceId, payload.sessionId)) {
+        await markSessionReadyForSync(env.DB, env.UPLOAD_INGEST_QUEUE, payload.sessionId);
+      }
+
       message.ack();
     } catch (err) {
       await env.DB.prepare(
@@ -470,4 +435,20 @@ export async function handleUploadQueue(batch, env) {
       message.retry();
     }
   }
+}
+
+async function isSessionComplete(db, deviceId, sessionId) {
+  const row = await db.prepare(
+    `SELECT
+        COUNT(*) AS committed_count,
+        SUM(CASE WHEN ingest_status = 'ingested' THEN 1 ELSE 0 END) AS ingested_count
+       FROM upload_objects
+      WHERE device_id = ?
+        AND session_id = ?
+        AND upload_state = 'committed'`
+  ).bind(deviceId, sessionId).first();
+
+  const committedCount = Number(row?.committed_count ?? 0);
+  const ingestedCount = Number(row?.ingested_count ?? 0);
+  return committedCount > 0 && committedCount === ingestedCount;
 }

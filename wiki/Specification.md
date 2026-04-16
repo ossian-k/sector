@@ -2,7 +2,7 @@
 ### Technical Specification & Implementation Guide
 *ESP32-C3 + Cloud Architecture for Sports Car Road Trip Logging*
 
-**Version 3.7 | April 2026**
+**Version 3.8 | April 2026**
 
 ---
 
@@ -135,13 +135,12 @@ From trigger (4.2V) to regulator dropout (~3.5V):
 
 ```
 1. ADC poll detects power loss (within 100ms)     0–100ms
-2. saveMetrics() — write .metrics file            ~15ms
-3. displayShutdown() — I2C frame buffer send      ~20ms
-4. ledOff() + esp_deep_sleep_start()              ~1ms
+2. displayShutdown() — I2C frame buffer send      ~20ms
+3. ledOff() + esp_deep_sleep_start()              ~1ms
 
-Total:                                            ~136ms worst case
+Total:                                            ~121ms worst case
 Available hold-up from trigger:                   ~2490ms worst case
-Margin:                                           ~2354ms
+Margin:                                           ~2369ms
 ```
 
 > **Note:** With 10Hz logging, `isPowerLost()` is called every 100ms. The active `.logenc` file is normally kept open and flushed at least once per second during runtime, so the shutdown path explicitly closes it before deep sleep.
@@ -379,7 +378,7 @@ Per-car environments live in `platformio.local.ini`, which is gitignored to keep
 | 5    | Initialise BMI160 over I2C and configure ±4G range                                                                                              | Warn and continue without accelerometer |
 | 6    | Initialise SSD1315 OLED, show boot splash                                                                                                       | Log warning, continue without display |
 | 7    | Attempt WiFi connection to configured hotspot (10s timeout)                                                                                     | Skip sync, continue                   |
-| 8    | If connected: batch sync all unsynced closed `.logenc` and `.metrics` files, then call `WiFi.disconnect()`                                    | Log failure, continue                 |
+| 8    | If connected: batch sync all unsynced closed `.logenc` files, then call `WiFi.disconnect()`                                                   | Log failure, continue                 |
 | 9    | Initialise the M10050 on the dedicated GPS UART at 115200 baud                                                                                 | Warn and continue if IMU is available |
 | 10   | Configure the current production GPS profile (`115200 10Hz UBX-NAV-PVT + UBX-NAV-DOP`)                                                         | Warn and continue with receiver defaults |
 | 11   | Wait up to 5 minutes for valid fix (min 3 satellites)                                                                                          | Continue — log with `gps_valid=0`     |
@@ -397,7 +396,7 @@ loop():
   if (isPowerLost()) → executeShutdown()
 
   readGPS()         → GPSRecord
-  if (isNewHourOrDay()) → maybe saveMetrics() → resetDailyMetrics() → rotateLogPath()
+  if (isNewHourOrDay()) → rotateLogPath()
 
   readBMI160DirectBurst() → accumulate ~5 samples this tick
   computeAccelSummary()
@@ -427,7 +426,7 @@ Two complementary layers:
 
 - **Layer 1 — Explicit shutdown close and periodic flush:** The active `.logenc` file is kept open during runtime for lower overhead, but the firmware flushes it at least once per second and explicitly closes it in the shutdown path before deep sleep.
 
-- **Layer 2 — Supercapacitor hold-up with ADC polling:** The 0.68F supercapacitor on the 5V rail provides ~2–4 seconds of hold-up energy after USB power is removed. `isPowerLost()` is called once per main loop iteration (100ms). It reads `analogRead(GPIO 3)` and returns `true` when the raw value falls below `POWER_LOSS_THRESHOLD` (~2774), corresponding to the 5V rail dropping below 4.2V. When detected, the shutdown path closes the open log file, writes the `.metrics` snapshot, shows the shutdown screen, briefly holds the display, and then enters deep sleep. `readVoltage()` converts the raw ADC reading to the actual rail voltage (`V_rail = raw / 4095 × 3.1V / 0.5`) and is also called once per second to show the live voltage on the main screen (State 1, Row 4).
+- **Layer 2 — Supercapacitor hold-up with ADC polling:** The 0.68F supercapacitor on the 5V rail provides ~2–4 seconds of hold-up energy after USB power is removed. `isPowerLost()` is called once per main loop iteration (100ms). It reads `analogRead(GPIO 3)` and returns `true` when the raw value falls below `POWER_LOSS_THRESHOLD` (~2774), corresponding to the 5V rail dropping below 4.2V. When detected, the shutdown path closes the open log file, shows the shutdown screen, briefly holds the display, and then enters deep sleep. `readVoltage()` converts the raw ADC reading to the actual rail voltage (`V_rail = raw / 4095 × 3.1V / 0.5`) and is also called once per second to show the live voltage on the main screen (State 1, Row 4).
 
 ADC polling gives a precise, software-defined trigger voltage (4.1V), unlike a digital interrupt whose trigger point is unpredictable within the VIL–VIH window.
 
@@ -449,14 +448,14 @@ Each `.logenc` file uses AES-128-CTR with a file-level IV and optional trailing 
 [16-byte IV][N × 66-byte ciphertext records][optional 32-byte HMAC]
 ```
 
-Files without the trailing HMAC may still be accepted and decoded after a power-loss truncation. After decryption, the canonical CSV record format is:
+Files without the trailing HMAC may still be accepted and decoded after a power-loss truncation. After decryption, each 66-byte record contains the following fields:
 
 ``` 
 seq, timestamp, latitude, longitude, altitude_m, speed_mph, heading_deg,
-satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
-gps_valid, avg_x, avg_y, avg_z, gyro_x, gyro_y, gyro_z, longitudinal_g,
-lateral_g, vertical_g, yaw_rate_dps, fused_heading_deg, roll_deg,
-pitch_deg, orientation_confidence
+satellites, hdop, gps_valid, max_g_force, max_lateral_g, rms_vibration,
+avg_g_force, avg_x, avg_y, avg_z, gyro_x, gyro_y, gyro_z, longitudinal_g,
+lateral_g, vertical_g, yaw_rate_dps, mount_yaw_offset_deg,
+mount_roll_offset_deg, mount_pitch_offset_deg, mount_status_bits
 ```
 
 `hdop` is the horizontal dilution of precision reported by the GPS module. A value of `-1` indicates the GPS did not provide a valid HDOP reading for that record.
@@ -471,15 +470,11 @@ The upload manifest stores one line per discovered file with its path, type, siz
 
 The current firmware configures storage paths from the provisioned `device_id`, so a device such as `car1` writes files under `/car1/log`, `/car1/metrics`, and `/car1/upload_manifest.jsonl`. During sync, the cloud object key preserves that normalized path shape without the leading slash, for example `car1/log/2026-03-31-14-b00000042.logenc`.
 
-### 4.2 Metrics File Format
+### 4.2 Performance Metrics
 
-```
-total_distance_miles, top_speed_mph, zero_to_60_sec, zero_to_100_sec,
-quarter_mile_sec, quarter_trap_mph, peak_accel_g, peak_braking_g,
-peak_lateral_g, peak_jerk, peak_throttle_aggression, seconds_under_30,
-seconds_30_to_60, seconds_60_to_100, seconds_over_100, moving_seconds,
-stationary_seconds
-```
+Performance metrics (0–60, quarter mile, peak G, speed bands, etc.) are no longer written to SD card as `.metrics` files. The firmware still accumulates them in RAM during a session for the OLED live display, but they are not persisted on-device.
+
+All trip metrics are derived server-side by the `trip_metrics()` MotherDuck macro, which computes them from the ingested `gps_logs` rows. See Section 7 for the full metric set.
 
 ### 4.3 Storage Budget
 
@@ -520,7 +515,7 @@ Legacy row-batch `POST /sync` ingest has been removed.
 
 ```
 Boot -> Attempt hotspot (10s timeout)
-     -> Walk /<device-id>/log and /<device-id>/metrics for closed files
+     -> Walk /<device-id>/log for closed .logenc files
      -> Fall back to legacy /logs entries if present
      -> Reconcile /<device-id>/upload_manifest.jsonl with current local files
      -> POST /sync/challenge
@@ -582,17 +577,18 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 
 ## 6. Cloud Architecture
 
-> **Current implementation note:** The hot path is now `ESP32 -> /sync/challenge -> signed /sync/session -> direct presigned PUT to R2 -> /sync/commit (with commit_token) -> Queue consumer`.
+> **Current implementation note:** The hot path is `ESP32 -> /sync/challenge -> signed /sync/session -> direct presigned PUT to R2 -> /sync/commit (with commit_token) -> Queue consumer`.
 >
 > Current cloud responsibilities:
 >
 > - Cloudflare Worker issues one-time sync challenges, direct R2 presigned upload URLs, and verifies commits
 > - Cloudflare R2 stores raw uploaded objects
-> - D1 stores `upload_objects` metadata, `device_keys`, and `sync_auth_challenges`
-> - The queue consumer decrypts `.logenc` objects server-side and currently writes parsed telemetry into D1 `gps_logs` / `trip_metrics`
-> - The scheduled Worker still syncs D1 to MotherDuck every 5 minutes
+> - D1 stores `gps_logs`, `upload_objects`, `device_keys`, `sync_auth_challenges`, and MotherDuck sync orchestration state
+> - The queue consumer decrypts `.logenc` objects server-side, writes parsed records into D1 `gps_logs`, and triggers event-driven MotherDuck sync waves
+> - MotherDuck sync is event-driven: after each session commit, a 60-second debounced wakeup message is queued; the wave syncs `devices` and `gps_logs` from D1 and then materializes `trip_metrics`, `corners_detected`, and `corners_matched` MotherDuck tables
+> - A 5-minute cron serves as a fallback safety net to pick up any pending dirty scopes that were not processed by the queue-driven wave
 >
-> This means the hotspot-critical path is file upload, not row-by-row D1 ingestion. As of March 30, 2026, queue-consumer CPU limits during decrypt/parse of large objects are a known backend constraint separate from upload throughput.
+> This means the hotspot-critical path is file upload, not row-by-row D1 ingestion. Queue-consumer CPU limits during decrypt/parse of large objects are a known backend constraint separate from upload throughput.
 
 ### 6.1 Stack
 
@@ -601,7 +597,7 @@ Any state falls back to IDLE on WiFi loss or HTTP failure.
 | Ingest API    | Cloudflare Workers  | Free (100k req/day)     | £0   |
 | Database      | Cloudflare D1       | Workers Paid ($5/mo)    | ~£4  |
 | Analytics     | MotherDuck          | Post-trip analytics     | Free |
-| Sync Worker   | Cloudflare Workers (scheduled, every 5 min) | Included in $5/mo | £0 extra |
+| Sync Worker   | Cloudflare Workers (queue-driven + 5 min cron fallback) | Included in $5/mo | £0 extra |
 | Query API     | Cloudflare Worker /query endpoint | Workers Paid ($5/mo, included) | £0 extra |
 | Dashboard     | Custom web app (Cloudflare Pages) | Free tier              | £0   |
 | Route Replay  | Kepler.gl           | Free, browser-based     | £0   |
@@ -615,8 +611,11 @@ ESP32-C3 -> Cloudflare Worker (/sync/challenge)
 ESP32-C3 -> Cloudflare Worker (/sync/session)
 ESP32-C3 -> Direct presigned PUT to Cloudflare R2
 ESP32-C3 -> Cloudflare Worker (/sync/commit)
-Cloudflare Queue consumer -> decrypt / parse from R2 -> D1
-D1 -> Scheduled Worker (every 5 min) -> MotherDuck
+  -> Queue consumer: decrypt / parse from R2 -> D1 gps_logs
+  -> Queue consumer: mark session dirty -> schedule 60s debounced wakeup
+  -> Queue wakeup: D1 gps_logs/devices -> MotherDuck (sync wave)
+  -> MotherDuck: materialize trip_metrics, corners_detected, corners_matched
+  (5-min cron also fires scheduledSync as a fallback for any missed dirty scopes)
 MotherDuck -> Cloudflare Worker (/query) -> Custom web app (Cloudflare Pages)
 ```
 
@@ -641,46 +640,59 @@ MotherDuck → Cloudflare Worker (/query) → Custom web app (Cloudflare Pages)
 
 > Post-trip analytics are performed locally using DuckDB. Export the full dataset with: `wrangler d1 export sector-db --output=trip.sql`
 
-> The sync Worker runs within the same Workers Paid plan at 288 invocations/day — no additional cost. The `sync_state` table adds negligible D1 storage (2 rows).
+> The sync Worker runs within the same Workers Paid plan — no additional cost. The `sync_state` table adds negligible D1 storage (1 row for `gps_logs`).
 
 ### 6.4 D1 Schema
 
 > D1 is SQLite — no `BIGSERIAL`, `TIMESTAMPTZ`, `DOUBLE PRECISION`, or `BOOLEAN`. Foreign key references are documentation only; SQLite does not enforce them by default. No views are defined in the operational database. Analytical queries are run post-trip using DuckDB.
 
+**devices**
+
+```sql
+CREATE TABLE IF NOT EXISTS devices (
+  id         INTEGER PRIMARY KEY,
+  device_id  TEXT NOT NULL,
+  mac        TEXT,
+  first_seen TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  last_seen  TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  UNIQUE (device_id, mac)
+);
+```
+
 **gps_logs**
 
 ```sql
 CREATE TABLE IF NOT EXISTS gps_logs (
-  id              INTEGER PRIMARY KEY,
-  device_id       TEXT,               -- references devices(device_id)
-  seq             INTEGER NOT NULL,   -- per-device monotonic record sequence
-  timestamp       TEXT,               -- ISO8601
-  latitude        REAL,
-  longitude       REAL,
-  altitude        REAL,               -- metres
-  speed           REAL,               -- mph
-  heading         REAL,               -- degrees
-  satellites      INTEGER,
-  hdop            REAL,               -- horizontal dilution of precision (-1 if unavailable)
-  max_g_force     REAL,
-  max_lateral_g   REAL,
-  rms_vibration   REAL,
-  avg_g_force     REAL,
-  gps_valid       INTEGER,            -- 0 or 1
-  avg_x           REAL,               -- average raw longitudinal axis G (device frame)
-  avg_y           REAL,               -- average raw lateral axis G (device frame)
-  avg_z           REAL,               -- average raw vertical axis G (device frame)
-  gyro_x          REAL,               -- average raw remapped gyro X (deg/s)
-  gyro_y          REAL,               -- average raw remapped gyro Y (deg/s)
-  gyro_z          REAL,               -- average raw remapped gyro Z (deg/s)
-  longitudinal_g  REAL,               -- orientation-corrected longitudinal acceleration (G)
-  lateral_g       REAL,               -- orientation-corrected lateral acceleration (G)
-  vertical_g      REAL,               -- orientation-corrected vertical acceleration (G)
-  yaw_rate_dps    REAL,               -- corrected yaw rate (deg/s)
-  fused_heading_deg REAL,             -- fused GPS/gyro heading estimate (deg)
-  roll_deg        REAL,               -- estimated vehicle roll (deg)
-  pitch_deg       REAL,               -- estimated vehicle pitch (deg)
-  orientation_confidence REAL,        -- 0..1 confidence that orientation has converged
+  id                    INTEGER PRIMARY KEY,
+  device_id             TEXT,               -- references devices(device_id)
+  seq                   INTEGER NOT NULL,   -- per-device monotonic record sequence
+  timestamp             TEXT,               -- ISO8601
+  latitude              REAL,
+  longitude             REAL,
+  altitude              REAL,               -- metres
+  speed                 REAL,               -- mph
+  heading               REAL,               -- degrees
+  satellites            INTEGER,
+  hdop                  REAL,               -- horizontal dilution of precision (-1 if unavailable)
+  max_g_force           REAL,
+  max_lateral_g         REAL,
+  rms_vibration         REAL,
+  avg_g_force           REAL,
+  gps_valid             INTEGER,            -- 0 or 1
+  avg_x                 REAL,               -- average raw longitudinal axis G (device frame)
+  avg_y                 REAL,               -- average raw lateral axis G (device frame)
+  avg_z                 REAL,               -- average raw vertical axis G (device frame)
+  gyro_x                REAL,               -- average raw remapped gyro X (deg/s)
+  gyro_y                REAL,               -- average raw remapped gyro Y (deg/s)
+  gyro_z                REAL,               -- average raw remapped gyro Z (deg/s)
+  longitudinal_g        REAL,               -- orientation-corrected longitudinal acceleration (G)
+  lateral_g             REAL,               -- orientation-corrected lateral acceleration (G)
+  vertical_g            REAL,               -- orientation-corrected vertical acceleration (G)
+  yaw_rate_dps          REAL,               -- corrected yaw rate (deg/s)
+  mount_yaw_offset_deg  REAL,               -- learned mount yaw correction (deg × 0.1)
+  mount_roll_offset_deg REAL,               -- learned mount roll correction (deg × 0.01)
+  mount_pitch_offset_deg REAL,              -- learned mount pitch correction (deg × 0.01)
+  mount_status_bits     INTEGER,            -- bitmask of mount calibration state
   UNIQUE (device_id, seq, timestamp)
 );
 
@@ -703,6 +715,7 @@ CREATE TABLE IF NOT EXISTS upload_objects (
   session_id         TEXT NOT NULL,
   object_key         TEXT NOT NULL,
   upload_token       TEXT NOT NULL,
+  upload_expires_at  TEXT,
   upload_state       TEXT NOT NULL DEFAULT 'pending',
   ingest_status      TEXT NOT NULL DEFAULT 'pending',
   ingested_row_count INTEGER NOT NULL DEFAULT 0,
@@ -739,44 +752,47 @@ CREATE INDEX IF NOT EXISTS idx_sync_auth_challenges_expiry
   ON sync_auth_challenges (expires_at, used_at);
 ```
 
-**trip_metrics**
+**sync_state** — incremental cursor for D1 → MotherDuck sync
 
 ```sql
-CREATE TABLE IF NOT EXISTS trip_metrics (
-  id                       INTEGER PRIMARY KEY,
-  device_id                TEXT,     -- references devices(device_id)
-  date                     TEXT,     -- YYYY-MM-DD
-  total_distance           REAL,     -- miles
-  top_speed                REAL,     -- mph
-  zero_to_60               REAL,     -- seconds
-  zero_to_100              REAL,     -- seconds
-  quarter_mile             REAL,     -- seconds
-  quarter_trap             REAL,     -- mph
-  peak_accel_g             REAL,
-  peak_braking_g           REAL,
-  peak_lateral_g           REAL,
-  peak_jerk                REAL,     -- G/s
-  peak_throttle_aggression REAL,     -- mph/s
-  seconds_under_30         INTEGER,  -- speed band time (mph ranges)
-  seconds_30_to_60         INTEGER,
-  seconds_60_to_100        INTEGER,
-  seconds_over_100         INTEGER,
-  moving_seconds           INTEGER,
-  stationary_seconds       INTEGER,
-  UNIQUE (device_id, date)
+CREATE TABLE IF NOT EXISTS sync_state (
+  table_name     TEXT PRIMARY KEY,
+  last_synced_id INTEGER NOT NULL DEFAULT 0
+);
+-- Single row: ('gps_logs', <last synced id>)
+```
+
+**motherduck_sync_state** — singleton wave lifecycle lock
+
+```sql
+CREATE TABLE IF NOT EXISTS motherduck_sync_state (
+  id            INTEGER PRIMARY KEY CHECK (id = 1),
+  status        TEXT NOT NULL DEFAULT 'idle',  -- idle | pending | running | failed
+  scheduled_at  TEXT,
+  started_at    TEXT,
+  completed_at  TEXT,
+  last_error    TEXT
 );
 ```
 
-**devices**
+**motherduck_dirty_scopes** — pending work queue for sync waves
 
 ```sql
-CREATE TABLE IF NOT EXISTS devices (
-  device_id  TEXT PRIMARY KEY,
-  name       TEXT NOT NULL,
-  car        TEXT,
-  created_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))  -- ISO8601
+CREATE TABLE IF NOT EXISTS motherduck_dirty_scopes (
+  id                 INTEGER PRIMARY KEY,
+  scope_type         TEXT NOT NULL,            -- e.g. 'trip_metrics_full', 'corners_full'
+  source_session_id  TEXT NOT NULL DEFAULT '',
+  created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+  status             TEXT NOT NULL DEFAULT 'pending',  -- pending | claimed | processed
+  claimed_at         TEXT,
+  processed_at       TEXT
 );
+
+CREATE INDEX IF NOT EXISTS idx_motherduck_dirty_scopes_status
+  ON motherduck_dirty_scopes (status, scope_type, created_at);
 ```
+
+> **MotherDuck materialized tables:** `trip_metrics`, `corners_detected`, and `corners_matched` live in MotherDuck only, not D1. They are computed by table macros (`trip_metrics()`, `corners_detected()`, `corners_matched()` defined in `corner_detections.sql`) and materialized with `CREATE OR REPLACE TABLE ... AS SELECT * FROM macro()` at the end of each sync wave.
 
 ### 6.5 Query Endpoint
 
@@ -821,9 +837,9 @@ The Worker exposes a `POST /query` endpoint that proxies arbitrary read-only SQL
 - **Smoothness score (0–100):** normalised RMS vibration across all drivers for a given date
 - **Aggression score:** frequency and magnitude of high-G events per mile driven
 - **G-G diagram:** scatter of lateral vs longitudinal G for motorsport-style grip analysis
-- **Corner speed analysis:** GPS speed through detected cornering events
+- **Corner speed analysis:** GPS speed through detected cornering events via `corners_detected` / `corners_matched` MotherDuck tables
 
-> **Note:** The leaderboard query joins `gps_logs` to compute `smoothness_score`, scanning all valid records per device per day. For a small friend group this is fine. If scaling beyond ~10 devices, consider pre-computing smoothness into the `trip_metrics` table.
+> **Note:** `trip_metrics`, `corners_detected`, and `corners_matched` are materialized MotherDuck tables, rebuilt from `gps_logs` after each sync wave. The leaderboard query runs against these in MotherDuck via the `/query` endpoint.
 
 > **Jerk vs throttle aggression:** `peak_jerk` (G/s from the IMU) is the recommended cross-car leaderboard metric for driver style — it is independent of vehicle mass, power, and tyre grip, capturing only how abruptly the driver loads the chassis. `peak_throttle_aggression` (mph/s from GPS) is an absolute intensity stat that reflects the combined effect of driver input *and* car performance; it is most meaningful when compared within the same car.
 
@@ -831,19 +847,18 @@ The Worker exposes a `POST /query` endpoint that proxies arbitrary read-only SQL
 
 ```sql
 SELECT
-  d.name AS driver, d.car, tm.date,
+  tm.device_id, tm.date,
   tm.zero_to_60, tm.top_speed, tm.peak_lateral_g, tm.quarter_mile,
   ROUND(100 - (AVG(gl.rms_vibration) * 100), 1) AS smoothness_score
 FROM trip_metrics tm
-JOIN devices d  ON d.device_id = tm.device_id
 JOIN gps_logs gl ON gl.device_id = tm.device_id
   AND gl.timestamp::date = tm.date AND gl.gps_valid = true
-GROUP BY d.name, d.car, tm.date, tm.zero_to_60,
+GROUP BY tm.device_id, tm.date, tm.zero_to_60,
          tm.top_speed, tm.peak_lateral_g, tm.quarter_mile
 ORDER BY tm.zero_to_60 ASC NULLS LAST;
 ```
 
-> **Note:** This query uses Postgres syntax and is intended to be run in DuckDB against a local export of the D1 database, not against D1 directly.
+> **Note:** This query runs in MotherDuck against the materialized `trip_metrics` table and the synced `gps_logs` table. It can be executed via the `/query` endpoint or directly in the MotherDuck console.
 
 ---
 
@@ -868,7 +883,7 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | Supercap charge time on first boot   | Charges to full in ~1s via USB 500mA. Brief vulnerability on very first power-on.                           |
 | GPIO 3 ADC input                     | No internal pullup needed — external voltage divider provides bias.                                         |
 | Voltage divider noise                | 100nF ceramic capacitor across R2 filters USB switching noise above 0.32ms.                                 |
-| saveMetrics() corruption on shutdown | `.metrics` is a derived convenience file; the authoritative telemetry remains in the encrypted hourly `.logenc` files. |
+| Metrics accuracy after power loss | No `.metrics` file is written on-device. All trip metrics are derived server-side from the ingested `gps_logs` rows via MotherDuck — no data is lost if the device shuts down abruptly, only partial records from the current second. |
 | Device provisioning not set          | Firmware blocks at serial prompt until `device_id`, SSID, and password are entered.                         |
 | OLED failure on boot                 | Non-critical. Firmware continues without display. Data logging unaffected.                                  |
 | BMI160 FIFO overflow                 | Not applicable to the current implementation; the firmware is not using true FIFO mode in production.       |
@@ -943,3 +958,4 @@ ORDER BY tm.zero_to_60 ASC NULLS LAST;
 | 3.5     | March 2026 | Sync control-plane authentication changed from optional shared API key headers to per-device challenge-response HMAC auth derived from each device's provisioned AES key. New Worker endpoint `POST /sync/challenge` added. D1 `sync_auth_challenges` table tracks one-time challenges with expiry and single-use semantics. `/sync/session` now returns a short-lived `commit_token` so `/sync/commit` no longer needs a second challenge round trip. Firmware sync TLS hardening replaced `setInsecure()` with CA-validated HTTPS using an embedded root CA PEM. The direct presigned R2 `PUT` upload path is unchanged. |
 | 3.6     | March 2026 | Wiki corrected to match the current code: GPIO 8 is documented as an RGB status LED data pin, GPIO 10 as the display switch input, SD logging as open-with-periodic-flush plus explicit shutdown close, IMU sampling as direct burst reads rather than FIFO mode, and production sync as boot-time closed-file upload with background sync disabled by default. |
 | 3.7     | April 2026 | Legacy row-batch `POST /sync` ingest removed. `.logenc` documentation updated to describe the AES-CTR + optional HMAC packed-record format, canonical row identity changed to `UNIQUE(device_id, seq, timestamp)`, orientation-aware IMU fields are documented as firmware-produced values, and HDOP `-1` is documented as the preserved missing-value sentinel. |
+| 3.8     | April 2026 | Sync model changed from blanket 5-minute scheduled cron to event-driven debounced waves: after each session commit a 60-second debounced wakeup is queued; the wave syncs D1 → MotherDuck and materializes `trip_metrics`, `corners_detected`, `corners_matched` via MotherDuck table macros. `trip_metrics` removed from D1 entirely — it is now a MotherDuck-only materialized table. `analytics_sql.js` deleted; SQL moved into MotherDuck macro definitions in `corner_detections.sql`. D1 schema gains `sync_state` (single gps_logs cursor row), `motherduck_sync_state` (wave lifecycle singleton), and `motherduck_dirty_scopes` (pending work queue). `saveMetrics()` removed from firmware — `.metrics` files are no longer written or uploaded; all trip metrics are now server-derived. Record format corrected: `mount_yaw_offset_deg`, `mount_roll_offset_deg`, `mount_pitch_offset_deg`, `mount_status_bits` replace the stale `fused_heading_deg / roll_deg / pitch_deg / orientation_confidence` fields in schema docs. `devices` table schema corrected to match actual D1 migration. |
