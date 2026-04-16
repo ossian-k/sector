@@ -118,7 +118,7 @@ The current hot path is:
 ESP32 -> /sync/challenge -> signed /sync/session -> direct presigned PUT to R2 -> /sync/commit (with commit_token) -> Queue consumer
 ```
 
-The queue consumer decrypts uploaded `.logenc` objects server-side using the per-device AES key stored in D1 `device_keys`, parses them, and writes the operational copy into D1. A scheduled Worker then syncs D1 to MotherDuck every 5 minutes for query workloads.
+The queue consumer decrypts uploaded `.logenc` objects server-side using the per-device AES key stored in D1 `device_keys`, parses them, and writes the operational copy into D1. Session commit then triggers a debounced queue-driven sync wave that pushes D1 into MotherDuck and rebuilds the analytical materialized tables for query workloads.
 
 ## Deploy
 

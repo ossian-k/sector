@@ -78,25 +78,6 @@ export async function handleSyncWakeup(env) {
   }
 }
 
-export async function scheduledSync(env) {
-  const hasDirty = await hasPendingDirtyScopes(env.DB);
-  if (!hasDirty) {
-    return;
-  }
-
-  const state = await getWaveState(env.DB);
-  if (state?.status === "running") {
-    return;
-  }
-
-  if (state?.status === "idle" || state?.status === "failed") {
-    await scheduleWakeup(env.DB, env.UPLOAD_INGEST_QUEUE, 0);
-    return;
-  }
-
-  await handleSyncWakeup(env);
-}
-
 export function isSyncWakeupMessage(payload) {
   return payload?.kind === SYNC_WAKEUP_KIND;
 }
