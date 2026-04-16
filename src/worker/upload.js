@@ -29,6 +29,23 @@ function isoNowPlus(ms) {
   return new Date(Date.now() + ms).toISOString();
 }
 
+function isPermanentIngestError(err) {
+  const message = String(err?.message || err || "").toLowerCase();
+  if (!message) {
+    return false;
+  }
+
+  return [
+    "no column named",
+    "missing device key",
+    "hmac verification failed",
+    "unsupported record version",
+    "wrong size",
+    "unexpected encrypted log size",
+    "file too short to contain iv",
+  ].some((fragment) => message.includes(fragment));
+}
+
 
 async function upsertDevice(db, deviceId, mac) {
   const now = new Date().toISOString();
@@ -432,7 +449,11 @@ export async function handleUploadQueue(batch, env) {
             SET ingest_status = 'failed', error_text = ?
           WHERE device_id = ? AND object_key = ?`
       ).bind(String(err.message || err), payload.deviceId, payload.objectKey).run();
-      message.retry();
+      if (isPermanentIngestError(err)) {
+        message.ack();
+      } else {
+        message.retry();
+      }
     }
   }
 }
