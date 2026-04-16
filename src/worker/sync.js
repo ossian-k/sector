@@ -55,11 +55,14 @@ export async function handleSyncWakeup(env) {
   try {
     const start = Date.now();
     await client.connect();
+    await client.query(`INSTALL spatial`);
+    await client.query(`LOAD spatial`);
     await syncDevices(env.DB, client, start);
     await syncGpsLogs(env.DB, client, start);
     await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
     await client.query(`CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected()`);
     await client.query(`CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched()`);
+    await client.query(`CREATE OR REPLACE TABLE gps_tracks_display AS SELECT * FROM gps_tracks_display()`);
     await markDirtyScopesProcessed(env.DB, pendingScopes);
     const hasRemaining = await hasPendingDirtyScopes(env.DB);
     await finishWave(env.DB, null);

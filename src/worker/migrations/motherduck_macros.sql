@@ -706,3 +706,101 @@ SELECT
   ROUND(cluster_apex_dist_m, 1)                      AS cluster_apex_dist_m
 FROM final_rows
 ORDER BY date, canonical_corner_number, device_id;
+
+
+-- ============================================================
+-- Macro 4: gps_tracks_display
+-- Builds simplified per-device display tracks for the map.
+-- Display-only derivative of gps_logs.
+-- ============================================================
+
+CREATE OR REPLACE MACRO gps_tracks_display() AS TABLE
+WITH
+settings AS (
+  SELECT
+    0.0 AS min_display_speed_mph,
+    1.0 AS simplify_tolerance_m,
+    0.000001 AS coordinate_precision_deg
+),
+
+base AS (
+  SELECT
+    device_id,
+    timestamp::DATE                                   AS date,
+    timestamp::TIMESTAMP                              AS ts,
+    seq,
+    id,
+    ST_Point(longitude, latitude)                     AS geom_wgs84
+  FROM gps_logs
+  CROSS JOIN settings s
+  WHERE gps_valid IS TRUE
+    AND latitude IS NOT NULL
+    AND longitude IS NOT NULL
+    AND COALESCE(speed, 0.0) > s.min_display_speed_mph
+),
+
+lines AS (
+  SELECT
+    device_id,
+    date,
+    COUNT(*)                                          AS point_count_raw,
+    ST_MakeLine(LIST(geom_wgs84 ORDER BY ts, seq, id)) AS track_geom_wgs84
+  FROM base
+  GROUP BY device_id, date
+  HAVING COUNT(*) >= 2
+),
+
+cleaned AS (
+  SELECT
+    l.device_id,
+    l.date,
+    l.point_count_raw,
+    ST_RemoveRepeatedPoints(l.track_geom_wgs84)       AS deduped_geom_wgs84
+  FROM lines l
+),
+
+simplified AS (
+  SELECT
+    c.device_id,
+    c.date,
+    c.point_count_raw,
+    ST_Transform(
+      ST_Simplify(
+        ST_Transform(
+          c.deduped_geom_wgs84,
+          'EPSG:4326',
+          'EPSG:3857',
+          true
+        ),
+        s.simplify_tolerance_m
+      ),
+      'EPSG:3857',
+      'EPSG:4326',
+      true
+    )                                                 AS simplified_geom_wgs84
+  FROM cleaned c
+  CROSS JOIN settings s
+),
+
+reduced AS (
+  SELECT
+    s.device_id,
+    s.date,
+    s.point_count_raw,
+    ST_ReducePrecision(
+      s.simplified_geom_wgs84,
+      cfg.coordinate_precision_deg
+    )                                                 AS display_geom_wgs84
+  FROM simplified s
+  CROSS JOIN settings cfg
+)
+
+SELECT
+  device_id,
+  date,
+  point_count_raw,
+  ST_NPoints(display_geom_wgs84)                      AS point_count_display,
+  CAST(ST_AsGeoJSON(display_geom_wgs84) AS VARCHAR)   AS track_geojson
+FROM reduced
+WHERE ST_NPoints(display_geom_wgs84) >= 2
+ORDER BY date, device_id;

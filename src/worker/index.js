@@ -8,10 +8,9 @@
  *   POST /query    — execute read-only SQL against MotherDuck (browser web app)
  *
  * Ingest only for device endpoints. Post-trip analytics are run via
- * MotherDuck (synced every 5 minutes by the scheduled handler below).
+ * queue-driven MotherDuck sync waves after session commit.
  */
 
-import { scheduledSync } from "./sync.js";
 import { createMotherDuckClient } from "./motherduck.js";
 import {
   handleSyncSession,
@@ -25,10 +24,6 @@ import {
 
 
 export default {
-  async scheduled(_event, env, ctx) {
-    ctx.waitUntil(scheduledSync(env));
-  },
-
   async queue(batch, env, ctx) {
     ctx.waitUntil(handleUploadQueue(batch, env));
   },

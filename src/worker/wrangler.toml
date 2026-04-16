@@ -12,9 +12,6 @@ R2_BUCKET_NAME = "sector-raw-uploads"
 [observability]
 enabled = true
 
-[triggers]
-crons = ["*/5 * * * *"]  # D1 → MotherDuck sync runs every 5 minutes
-
 [[d1_databases]]
 binding = "DB"
 database_name = "sector-prod-db"
