@@ -2,6 +2,7 @@
 #include "config.h"
 #include <SD.h>
 #include <SPI.h>
+#include <string.h>
 #include <time.h>
 
 #ifndef UNIT_TEST
@@ -45,6 +46,7 @@ static bool sdMounted = false;
 static File logFile;
 static String openLogPath;
 static unsigned long lastLogFlushMs = 0;
+static bool logOpenDiagnosticsReported = false;
 #endif
 
 static bool buildRecordEpochMs(const GPSRecord &gps, int64_t &epochMsOut) {
@@ -152,6 +154,71 @@ static String normalizeEntryPath(const String &dirPath, const String &name) {
 static bool pathExists(const String &path) {
     return SD.exists(path.c_str());
 }
+
+#ifndef UNIT_TEST
+static bool tryWriteProbeFile(const String &probePath, size_t *bytesWrittenOut = nullptr) {
+    static const char kProbePayload[] = "smoke-123\n";
+    const size_t expectedLen = sizeof(kProbePayload) - 1;
+    size_t bytesWritten = 0;
+    File probeFile = SD.open(probePath.c_str(), FILE_WRITE);
+    const bool opened = static_cast<bool>(probeFile);
+    if (probeFile) {
+        bytesWritten = probeFile.write(
+            reinterpret_cast<const uint8_t *>(kProbePayload), expectedLen);
+        probeFile.close();
+        if (bytesWritten != expectedLen) {
+            Serial.printf("probe write failed: path='%s' bytes=%u\n",
+                          probePath.c_str(),
+                          static_cast<unsigned int>(bytesWritten));
+            SD.remove(probePath.c_str());
+            if (bytesWrittenOut) {
+                *bytesWrittenOut = bytesWritten;
+            }
+            return false;
+        }
+
+        File readFile = SD.open(probePath.c_str(), FILE_READ);
+        if (!readFile) {
+            Serial.printf("probe read open failed: path='%s'\n", probePath.c_str());
+            SD.remove(probePath.c_str());
+            if (bytesWrittenOut) {
+                *bytesWrittenOut = bytesWritten;
+            }
+            return false;
+        }
+
+        char buf[32] = {};
+        const size_t readLen = readFile.readBytes(buf, sizeof(buf) - 1);
+        readFile.close();
+        const bool readOk = (readLen == expectedLen) && (strcmp(buf, kProbePayload) == 0);
+        if (!readOk) {
+            Serial.printf("probe readback failed: path='%s' bytes=%u data='%s'\n",
+                          probePath.c_str(),
+                          static_cast<unsigned int>(readLen),
+                          buf);
+            SD.remove(probePath.c_str());
+            if (bytesWrittenOut) {
+                *bytesWrittenOut = bytesWritten;
+            }
+            return false;
+        }
+
+        if (!SD.remove(probePath.c_str())) {
+            Serial.printf("probe delete failed: path='%s'\n", probePath.c_str());
+            if (bytesWrittenOut) {
+                *bytesWrittenOut = bytesWritten;
+            }
+            return false;
+        }
+    } else {
+        Serial.printf("probe open failed: path='%s'\n", probePath.c_str());
+    }
+    if (bytesWrittenOut) {
+        *bytesWrittenOut = bytesWritten;
+    }
+    return opened && bytesWritten == expectedLen;
+}
+#endif
 
 // ── Binary packing helpers ────────────────────────────────────────────────────
 
@@ -308,6 +375,33 @@ bool initLogsDir() {
     return true;
 }
 
+bool probeSDWriteAccess() {
+#ifdef UNIT_TEST
+    return true;
+#else
+    if (!sdMounted) return false;
+    const String rootDir = getStorageRootDir();
+    const String logDir = getTypeDir("log");
+    const String probePaths[] = {
+        String("/boot_probe.tmp"),
+        rootDir + "/boot_probe.tmp",
+        logDir + "/boot_probe.tmp",
+    };
+
+    bool allPassed = true;
+    for (const String &probePath : probePaths) {
+        const bool ok = tryWriteProbeFile(probePath);
+        Serial.printf("probe path result: path='/sd%s' ok=%d\n",
+                      probePath.c_str(),
+                      ok ? 1 : 0);
+        if (!ok) {
+            allPassed = false;
+        }
+    }
+    return allPassed;
+#endif
+}
+
 String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t bootSessionId) {
     const String logDir = getTypeDir("log");
     char buf[96];
@@ -321,9 +415,65 @@ String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t b
     return String(buf);
 }
 
+String getAvailableLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t bootSessionId) {
+    const String primaryPath = getLogPath(year, month, day, hour, bootSessionId);
+    if (!pathExists(primaryPath)) {
+        return primaryPath;
+    }
+
+    const String logDir = getTypeDir("log");
+    char buf[112];
+    for (uint16_t collision = 1; collision <= 999; collision++) {
+        if (bootSessionId == 0) {
+            snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-c%03u%s",
+                     logDir.c_str(), year, month, day, hour,
+                     static_cast<unsigned int>(collision), LOG_EXTENSION);
+        } else {
+            snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-b%08lu-c%03u%s",
+                     logDir.c_str(), year, month, day, hour,
+                     static_cast<unsigned long>(bootSessionId),
+                     static_cast<unsigned int>(collision), LOG_EXTENSION);
+        }
+        const String candidate(buf);
+        if (!pathExists(candidate)) {
+            return candidate;
+        }
+    }
+
+    return primaryPath;
+}
+
 String getUploadManifestPath() {
     return getStorageRootDir() + "/upload_manifest.jsonl";
 }
+
+#ifndef UNIT_TEST
+static void reportLogOpenDiagnostics() {
+    if (logOpenDiagnosticsReported || !sdMounted) {
+        return;
+    }
+    logOpenDiagnosticsReported = true;
+
+    const String rootDir = getStorageRootDir();
+    const String logDir = getTypeDir("log");
+    const bool hadRootDir = SD.exists(rootDir.c_str());
+    const bool hadLogDir = SD.exists(logDir.c_str());
+    const bool mkdirRootOk = hadRootDir || SD.mkdir(rootDir.c_str());
+    const bool mkdirLogOk = hadLogDir || SD.mkdir(logDir.c_str());
+    const bool hasRootDirNow = SD.exists(rootDir.c_str());
+    const bool hasLogDirNow = SD.exists(logDir.c_str());
+
+    const String probePath = logDir + "/open_probe.tmp";
+    size_t probeBytesWritten = 0;
+    const bool probeOpenOk = tryWriteProbeFile(probePath, &probeBytesWritten);
+
+    Serial.printf(
+        "openLogFile diag: root='%s' had=%d mkdir=%d now=%d log='%s' had=%d mkdir=%d now=%d probe='%s' open=%d write=%u\n",
+        rootDir.c_str(), hadRootDir ? 1 : 0, mkdirRootOk ? 1 : 0, hasRootDirNow ? 1 : 0,
+        logDir.c_str(), hadLogDir ? 1 : 0, mkdirLogOk ? 1 : 0, hasLogDirNow ? 1 : 0,
+        probePath.c_str(), probeOpenOk ? 1 : 0, (unsigned int)probeBytesWritten);
+}
+#endif
 
 // ── Encryption init ───────────────────────────────────────────────────────────
 
@@ -389,8 +539,11 @@ bool openLogFile(const String &logPath) {
     if (logFile) {
         finalizeAndCloseLogFile();
     }
-    logFile = SD.open(logPath, FILE_APPEND);
+
+    const bool fileExists = SD.exists(logPath.c_str());
+    logFile = SD.open(logPath, fileExists ? FILE_APPEND : FILE_WRITE);
     if (!logFile) {
+        reportLogOpenDiagnostics();
         openLogPath = "";
         return false;
     }
@@ -609,6 +762,7 @@ int countUnsyncedFiles() {
 
     count = countMatchesInDir(primaryDir);
     if (count > 0) return count;
+    if (pathExists(primaryDir)) return 0;
     return countMatchesInDir(fallbackDir);
 }
 
@@ -647,6 +801,9 @@ static int getFilesPageAcrossDirs(const char *extension, String *paths, int maxF
     int primaryCount = getFilesPageWithExtension(dirPaths[0], extension, paths, maxFiles, skipFiles);
     if (primaryCount > 0) {
         return primaryCount;
+    }
+    if (pathExists(dirPaths[0])) {
+        return 0;
     }
 
     if (dirCount == 1) return 0;

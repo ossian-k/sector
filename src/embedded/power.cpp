@@ -5,6 +5,9 @@
 #include "storage.h"
 #include <esp_sleep.h>
 #include <math.h>
+#if defined(ARDUINO_ARCH_ESP32) && !defined(PIO_UNIT_TESTING) && !defined(UNIT_TEST)
+#include <driver/adc.h>
+#endif
 
 #if defined(ARDUINO_ARCH_ESP32) && !defined(PIO_UNIT_TESTING) && !defined(UNIT_TEST)
 #include <Adafruit_NeoPixel.h>
@@ -39,6 +42,33 @@ uint8_t g_successfulWriteCount = 0;
 unsigned long g_syncPulseStartedMs = 0;
 bool g_syncPulseLit = false;
 bool g_waitingBlinkLit = false;
+uint8_t g_consecutiveLowPowerReads = 0;
+
+constexpr uint8_t POWER_SAMPLE_COUNT = 4;
+constexpr uint8_t POWER_LOW_READS_REQUIRED = 2;
+#if defined(ARDUINO_ARCH_ESP32) && !defined(PIO_UNIT_TESTING) && !defined(UNIT_TEST)
+constexpr adc_bits_width_t POWER_ADC_WIDTH = static_cast<adc_bits_width_t>(ADC_WIDTH_BIT_DEFAULT);
+#endif
+
+int readPowerAdcRaw() {
+    long total = 0;
+#if defined(ARDUINO_ARCH_ESP32) && !defined(PIO_UNIT_TESTING) && !defined(UNIT_TEST)
+    int discard = 0;
+    adc2_get_raw(ADC2_CHANNEL_0, POWER_ADC_WIDTH, &discard);
+    for (uint8_t i = 0; i < POWER_SAMPLE_COUNT; i++) {
+        int raw = 0;
+        if (adc2_get_raw(ADC2_CHANNEL_0, POWER_ADC_WIDTH, &raw) != ESP_OK) {
+            return 0;
+        }
+        total += raw;
+    }
+#else
+    for (uint8_t i = 0; i < POWER_SAMPLE_COUNT; i++) {
+        total += analogRead(POWER_MONITOR_PIN);
+    }
+#endif
+    return static_cast<int>(total / POWER_SAMPLE_COUNT);
+}
 
 LedColor colorForMode(LedMode mode) {
     switch (mode) {
@@ -75,7 +105,14 @@ void setLedMode(LedMode mode) {
 }  // namespace
 
 bool initPower() {
+#if defined(ARDUINO_ARCH_ESP32) && !defined(PIO_UNIT_TESTING) && !defined(UNIT_TEST)
+    adc_power_acquire();
+    if (adc2_config_channel_atten(ADC2_CHANNEL_0, ADC_ATTEN_DB_12) != ESP_OK) {
+        return false;
+    }
+#else
     analogSetAttenuation(POWER_ADC_ATTENUATION);
+#endif
     pinMode(STATUS_LED_PIN, OUTPUT);
 #if defined(ARDUINO_ARCH_ESP32) && !defined(PIO_UNIT_TESTING) && !defined(UNIT_TEST)
     statusLed.begin();
@@ -83,16 +120,25 @@ bool initPower() {
 #endif
     setLedMode(LedMode::Logging);
     g_loggingLedLit = false;
+    g_consecutiveLowPowerReads = 0;
     ledOff();
     return true;
 }
 
 bool isPowerLost() {
-    return analogRead(POWER_MONITOR_PIN) < POWER_LOSS_THRESHOLD;
+    const int raw = readPowerAdcRaw();
+    if (raw < POWER_LOSS_THRESHOLD) {
+        if (g_consecutiveLowPowerReads < POWER_LOW_READS_REQUIRED) {
+            g_consecutiveLowPowerReads++;
+        }
+    } else {
+        g_consecutiveLowPowerReads = 0;
+    }
+    return g_consecutiveLowPowerReads >= POWER_LOW_READS_REQUIRED;
 }
 
 float readVoltage() {
-    return (analogRead(POWER_MONITOR_PIN) / (float)POWER_ADC_MAX) * POWER_ADC_VREF / POWER_DIVIDER_RATIO;
+    return (readPowerAdcRaw() / (float)POWER_ADC_MAX) * POWER_ADC_VREF / POWER_DIVIDER_RATIO;
 }
 
 void ledOn() {
@@ -159,9 +205,11 @@ void ledFlashPattern(int count) {
 
 void executeShutdown() {
     closeLogFile();
+    const float shutdownVoltage = readVoltage();
+    Serial.printf("Shutdown initiated at %.2fV\n", shutdownVoltage);
     setLedMode(LedMode::Shutdown);
     ledOn();
-    displayShutdown(readVoltage());
+    displayShutdown(shutdownVoltage);
     delay(SHUTDOWN_DISPLAY_HOLD_MS);
     ledOff();
     esp_deep_sleep_start();

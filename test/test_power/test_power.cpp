@@ -32,6 +32,8 @@ void setUp() {
     _mock_adc_value                   = 4095;  // healthy rail (above threshold)
     _mock_digital_writes.pin          = -1;
     _mock_digital_writes.value        = -1;
+    _mock_serial_output               = "";
+    g_consecutiveLowPowerReads        = 0;
 }
 
 void tearDown() {}
@@ -59,16 +61,18 @@ void test_is_power_lost_returns_false_at_threshold() {
 }
 
 void test_is_power_lost_returns_true_below_threshold() {
-    // ADC raw one count below threshold — power lost
+    // ADC raw one count below threshold — first low sample is not enough
     _mock_adc_value = POWER_LOSS_THRESHOLD - 1;
 
+    TEST_ASSERT_FALSE(isPowerLost());
     TEST_ASSERT_TRUE(isPowerLost());
 }
 
 void test_is_power_lost_returns_true_at_zero() {
-    // ADC raw at zero — rail collapsed
+    // ADC raw at zero — rail collapsed after consecutive low samples
     _mock_adc_value = 0;
 
+    TEST_ASSERT_FALSE(isPowerLost());
     TEST_ASSERT_TRUE(isPowerLost());
 }
 
@@ -76,6 +80,7 @@ void test_execute_shutdown_calls_deep_sleep() {
     executeShutdown();
 
     TEST_ASSERT_TRUE(_mock_deep_sleep_called);
+    TEST_ASSERT_NOT_EQUAL(-1, _mock_serial_output.indexOf("Shutdown initiated at"));
 }
 
 void test_led_on_sets_pin_low() {

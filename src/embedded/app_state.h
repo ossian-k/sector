@@ -21,9 +21,13 @@ struct ProvisioningState {
 struct HardwareState {
     bool displayAvailable = false;
     bool sdAvailable = false;
+    bool sdLoggingDisabledForSession = false;
     bool imuAvailable = false;
     bool gpsAvailable = false;
     bool gpsFixAcquired = false;
+    uint8_t consecutiveSdOpenFailures = 0;
+    unsigned long lastSdOpenFailureMs = 0;
+    float cachedSDFreeSpaceGb = 0.0f;
 };
 
 struct LogClockState {

@@ -11,9 +11,11 @@ bool initSD();
 bool isSDMounted();
 void configureStoragePaths(const String &deviceId);
 bool initLogsDir();
+bool probeSDWriteAccess();
 
 // /<device-id>/log/YYYY-MM-DD-HH-bNNNNNNNN.logenc
 String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t bootSessionId = 0);
+String getAvailableLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t bootSessionId = 0);
 
 String getUploadManifestPath();
 

@@ -1,15 +1,15 @@
 #pragma once
 
 // ── Pin Assignments ──────────────────────────────────────────────────
-#define GPS_RX_PIN          20      // Dedicated UART RX — connect to GPS TX
-#define GPS_TX_PIN          21      // Dedicated UART TX — connect to GPS RX
+#define GPS_TX_PIN          20      // Dedicated UART RX — connect to GPS TX
+#define GPS_RX_PIN          21      // Dedicated UART TX — connect to GPS RX
 #define GPS_UART_NUM        1       // Keep GPS off UART0 to avoid collisions with debug Serial
 
 #define SD_CS_PIN           0       // SPI Chip Select
 #define SD_CLK_PIN          3       // SPI CLK
 #define SD_MOSI_PIN         1       // SPI MOSI
 #define SD_MISO_PIN         4       // SPI MISO
-#define POWER_MONITOR_PIN   5       // Voltage divider ADC input (ADC1_CH3)
+#define POWER_MONITOR_PIN   5       // Voltage divider ADC input on ESP32-C3 GPIO5 (ADC2)
 #define I2C_SDA_PIN         6       // Shared I2C SDA (BMI160 + OLED)
 #define I2C_SCL_PIN         7       // Shared I2C SCL (BMI160 + OLED)
 #define STATUS_LED_PIN      8       // Optional RGB LED data pin
@@ -42,10 +42,10 @@
 #define GPS_TEST_ENABLE_SD  1       // Used only when GPS_ISOLATION_MODE is enabled
 #endif
 #ifndef GPS_TEST_ENABLE_DISPLAY
-#define GPS_TEST_ENABLE_DISPLAY 0   // Used only when GPS_ISOLATION_MODE is enabled
+#define GPS_TEST_ENABLE_DISPLAY 1   // Used only when GPS_ISOLATION_MODE is enabled
 #endif
 #ifndef GPS_TEST_ENABLE_IMU
-#define GPS_TEST_ENABLE_IMU 0       // Used only when GPS_ISOLATION_MODE is enabled
+#define GPS_TEST_ENABLE_IMU 1       // Used only when GPS_ISOLATION_MODE is enabled
 #endif
 #define GPS_BAUD            115200  // Rush Pro control-path baud for initial contact
 #define GPS_BAUD_HIGH       115200  // Runtime baud for production on Rush Pro
@@ -132,11 +132,23 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #ifndef GPS_TEST_DISABLE_SD_WRITES
 #define GPS_TEST_DISABLE_SD_WRITES 0
 #endif
+#ifndef GPS_TEST_DISABLE_SD_UNSYNCED_QUERY
+#define GPS_TEST_DISABLE_SD_UNSYNCED_QUERY 0
+#endif
+#ifndef GPS_TEST_DISABLE_SD_FREE_SPACE_QUERY
+#define GPS_TEST_DISABLE_SD_FREE_SPACE_QUERY 1
+#endif
+#ifndef GPS_TEST_SKIP_FIX_WAIT
+#define GPS_TEST_SKIP_FIX_WAIT 0
+#endif
 #ifndef GPS_TEST_DISABLE_DISPLAY_SERVICE
 #define GPS_TEST_DISABLE_DISPLAY_SERVICE 0
 #endif
 #ifndef GPS_TEST_DISABLE_IMU_RUNTIME
 #define GPS_TEST_DISABLE_IMU_RUNTIME 0
+#endif
+#ifndef SD_WRITE_ONLY_TEST_MODE
+#define SD_WRITE_ONLY_TEST_MODE 0
 #endif
 
 // ── Storage ─────────────────────────────────────────────────────────

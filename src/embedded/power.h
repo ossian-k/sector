@@ -2,12 +2,12 @@
 
 #include <Arduino.h>
 
-// Initialise power monitor — configure ADC attenuation on GPIO 3
+// Initialise power monitor — configure ADC attenuation on the fixed PCB monitor pin.
 // Returns false on failure
 bool initPower();
 
-// Returns true when the ADC reading on GPIO 3 falls below POWER_LOSS_THRESHOLD,
-// indicating the 5V rail has dropped below ~4.1V
+// Returns true only after consecutive filtered ADC readings fall below
+// POWER_LOSS_THRESHOLD, indicating a sustained 5V rail drop.
 bool isPowerLost();
 
 // Status LED control. On-device this targets the onboard RGB LED. Native tests

@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string>
+#include <stdio.h>
 #include <time.h>   // struct tm, mktime, time_t
 
 // Thin wrapper around std::string that adds the Arduino String API used in
@@ -139,6 +140,7 @@ static unsigned long  _mock_serial_begin_history[16] = {};
 static int            _mock_serial_begin_count = 0;
 static void (*_mock_serial_begin_hook)(unsigned long baud) = nullptr;
 static String         _mock_serial_read_string_until_value = "";
+static String         _mock_serial_output = "";
 
 class HardwareSerial {
 public:
@@ -173,15 +175,31 @@ public:
         return len;
     }
 
-    void print(const char* /*s*/) {}
-    void println(const char* /*s*/ = "") {}
-    void println(const String& /*s*/) {}
+    void print(const char* s) { _mock_serial_output += s ? s : ""; }
+    void println(const char* s = "") {
+        _mock_serial_output += s ? s : "";
+        _mock_serial_output += "\n";
+    }
+    void println(const String& s) {
+        _mock_serial_output += s;
+        _mock_serial_output += "\n";
+    }
     String readStringUntil(char /*terminator*/) { return _mock_serial_read_string_until_value; }
 
     void flush() {}
 
     template<typename... Args>
-    void printf(const char* /*fmt*/, Args... /*args*/) {}
+    void printf(const char* fmt, Args... args) {
+        char buffer[256];
+        int written = snprintf(buffer, sizeof(buffer), fmt, args...);
+        if (written <= 0) {
+            return;
+        }
+        if (written >= (int)sizeof(buffer)) {
+            written = (int)sizeof(buffer) - 1;
+        }
+        _mock_serial_output += String(std::string(buffer, written));
+    }
 };
 
 static HardwareSerial Serial(0);

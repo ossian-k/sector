@@ -3,6 +3,8 @@
 #include <WiFi.h>
 #include <time.h>
 
+#include "esp_log.h"
+
 #include "boot.h"
 
 #include "config.h"
@@ -174,6 +176,7 @@ static void initPowerOrFail(const HardwareState &hardware) {
 static void initStorage(HardwareState &hardware) {
 #if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_SD
     hardware.sdAvailable = false;
+    hardware.sdLoggingDisabledForSession = true;
     Serial.println("GPS isolation mode: SD disabled");
     if (hardware.displayAvailable) {
         displayBootSplash();
@@ -181,18 +184,40 @@ static void initStorage(HardwareState &hardware) {
 #else
     hardware.sdAvailable = initSD();
     if (!hardware.sdAvailable) {
+        hardware.sdLoggingDisabledForSession = true;
         Serial.println("WARNING: SD card not found, logging disabled");
         if (hardware.displayAvailable) displayError("NO SD CARD");
         delay(2000);
         if (hardware.displayAvailable) displayBootSplash();
     } else {
+        hardware.sdLoggingDisabledForSession = false;
         Serial.println("SD card OK");
         if (!initLogsDir()) {
-            bootError(hardware, "MKDIR FAILED", 2);
+            hardware.sdAvailable = false;
+            hardware.sdLoggingDisabledForSession = true;
+            Serial.println("WARNING: SD log directory unavailable, logging disabled");
+            if (hardware.displayAvailable) displayError("MKDIR FAILED");
+            delay(2000);
+            if (hardware.displayAvailable) displayBootSplash();
+            return;
         }
+        hardware.cachedSDFreeSpaceGb = getSDFreeSpaceGB();
         Serial.println("/logs directory OK");
     }
 #endif
+}
+
+static void runSdWriteOnlyTest(AppState &state) {
+    loadProvisioning(state.provisioning);
+    deriveDeviceMac(state.provisioning);
+    state.hardware.sdAvailable = initSD();
+    Serial.println("SD write-only test mode (Arduino SD path)");
+    Serial.printf("SD init result: %s\n",
+                  state.hardware.sdAvailable ? "PASS" : "FAIL");
+    const bool dirsOk = state.hardware.sdAvailable && initLogsDir();
+    Serial.printf("SD directory result: %s\n", dirsOk ? "PASS" : "FAIL");
+    const bool writeOk = dirsOk && probeSDWriteAccess();
+    Serial.printf("SD write probe result: %s\n", writeOk ? "PASS" : "FAIL");
 }
 
 static void initImu(HardwareState &hardware) {
@@ -321,6 +346,11 @@ static void acquireInitialFixAndClock(HardwareState &hardware, LogClockState &lo
             Serial.println("WARNING: GPS 10Hz configuration failed, continuing with receiver defaults");
         }
 
+#if GPS_TEST_SKIP_FIX_WAIT
+        Serial.println("GPS test mode: skipping initial fix wait");
+        setStatusLedLoggingMode();
+        ledOff();
+#else
         Serial.println("Waiting for GPS fix...");
         if (hardware.displayAvailable) {
             displayWaitingForFix(0);
@@ -329,8 +359,23 @@ static void acquireInitialFixAndClock(HardwareState &hardware, LogClockState &lo
         hardware.gpsFixAcquired = waitForFix(GPS_FIX_TIMEOUT_MS,
                                              satUpdateCallback,
                                              powerLossAbortCheck);
+#endif
     }
 
+#if GPS_TEST_SKIP_FIX_WAIT
+    struct tm timeinfo;
+    if (getLocalTime(&timeinfo, 0)) {
+        logClock.currentYear = timeinfo.tm_year + 1900;
+        logClock.currentMonth = timeinfo.tm_mon + 1;
+        logClock.currentDay = timeinfo.tm_mday;
+        logClock.currentHour = timeinfo.tm_hour;
+    } else {
+        setFallbackLogDate(logClock);
+    }
+    if (hardware.displayAvailable) {
+        displayNoFix(0);
+    }
+#else
     if (hardware.gpsFixAcquired) {
         Serial.println("GPS fix acquired");
         setStatusLedLoggingMode();
@@ -374,6 +419,7 @@ static void acquireInitialFixAndClock(HardwareState &hardware, LogClockState &lo
             displayNoFix(0);
         }
     }
+#endif
 }
 
 static void startLoggingSession(const HardwareState &hardware,
@@ -381,12 +427,12 @@ static void startLoggingSession(const HardwareState &hardware,
                                 const ProvisioningState &provisioning) {
     initMetrics();
     ensureSyncDate(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
-    if (hardware.sdAvailable) {
-        logClock.currentLogPath = getLogPath(logClock.currentYear,
-                                             logClock.currentMonth,
-                                             logClock.currentDay,
-                                             logClock.currentHour,
-                                             provisioning.bootSessionId);
+    if (hardware.sdAvailable && !hardware.sdLoggingDisabledForSession) {
+        logClock.currentLogPath = getAvailableLogPath(logClock.currentYear,
+                                                      logClock.currentMonth,
+                                                      logClock.currentDay,
+                                                      logClock.currentHour,
+                                                      provisioning.bootSessionId);
         Serial.printf("Logging to: %s\n", logClock.currentLogPath.c_str());
     } else {
         Serial.println("Logging disabled - no SD card");
@@ -404,9 +450,15 @@ namespace boot {
 
 void run(AppState &state) {
     Serial.begin(115200);
+    esp_log_level_set("*", ESP_LOG_NONE);
     delay(500);
     initDisplaySwitch(state.displaySwitch);
     Serial.println("GPS Data Logger v2.1 - Booting...");
+
+#if SD_WRITE_ONLY_TEST_MODE
+    runSdWriteOnlyTest(state);
+    return;
+#endif
 
     initI2CAndDisplay(state.hardware);
     loadProvisioning(state.provisioning);

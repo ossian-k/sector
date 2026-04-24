@@ -15,6 +15,8 @@
 namespace {
 
 static constexpr unsigned long DISPLAY_SWITCH_DEBOUNCE_MS = 50;
+static constexpr unsigned long LOG_OPEN_RETRY_BACKOFF_MS = 1000;
+static constexpr uint8_t SD_OPEN_FAILURE_LIMIT = 3;
 
 static void formatNonUbxHex(const GPSDebugStats &stats, char *out, size_t outLen) {
     if (outLen == 0) return;
@@ -167,13 +169,13 @@ static void maybeRotateLogSegment(LogClockState &logClock,
     logClock.currentMonth = gps.month;
     logClock.currentDay = gps.day;
     logClock.currentHour = gps.hour;
-    if (hardware.sdAvailable) {
+    if (hardware.sdAvailable && !hardware.sdLoggingDisabledForSession) {
         closeLogFile();
-        logClock.currentLogPath = getLogPath(logClock.currentYear,
-                                             logClock.currentMonth,
-                                             logClock.currentDay,
-                                             logClock.currentHour,
-                                             provisioning.bootSessionId);
+        logClock.currentLogPath = getAvailableLogPath(logClock.currentYear,
+                                                      logClock.currentMonth,
+                                                      logClock.currentDay,
+                                                      logClock.currentHour,
+                                                      provisioning.bootSessionId);
         if (newDay) {
             resetSyncOffset(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
         }
@@ -197,33 +199,52 @@ static void updatePerTickMetrics(LoopStats &loopStats, const GPSRecord &gps) {
     }
 }
 
-static bool writeCurrentRecord(const HardwareState &hardware,
+static bool writeCurrentRecord(HardwareState &hardware,
                                const LogClockState &logClock,
                                LoopStats &loopStats,
                                const GPSRecord &gps) {
     bool shouldLog = gps.fresh_update || hardware.imuAvailable;
     bool logWriteSucceeded = false;
 
-    if (hardware.sdAvailable && shouldLog) {
-        loopStats.writesAttemptedThisSecond++;
-#if GPS_TEST_DISABLE_SD_WRITES
-        logWriteSucceeded = true;
-#else
-        unsigned long sectionStart = millis();
-        if (!openLogFile(logClock.currentLogPath)) {
-            loopStats.openFailuresThisSecond++;
-            loopStats.sdWriteMsThisSecond += millis() - sectionStart;
-        } else {
-            logWriteSucceeded = writeRecord(logClock.currentLogPath, gps, loopStats.lastAccelSummary);
-            loopStats.sdWriteMsThisSecond += millis() - sectionStart;
-            if (logWriteSucceeded) {
-                loopStats.writesSucceededThisSecond++;
-            } else {
-                loopStats.writeFailuresThisSecond++;
-            }
-        }
-#endif
+    if (!hardware.sdAvailable || hardware.sdLoggingDisabledForSession || !shouldLog) {
+        return false;
     }
+
+    loopStats.writesAttemptedThisSecond++;
+#if GPS_TEST_DISABLE_SD_WRITES
+    logWriteSucceeded = true;
+#else
+    const unsigned long nowMs = millis();
+    if (hardware.lastSdOpenFailureMs != 0 &&
+        (nowMs - hardware.lastSdOpenFailureMs) < LOG_OPEN_RETRY_BACKOFF_MS) {
+        return false;
+    }
+
+    unsigned long sectionStart = millis();
+    if (!openLogFile(logClock.currentLogPath)) {
+        loopStats.openFailuresThisSecond++;
+        hardware.lastSdOpenFailureMs = millis();
+        if (hardware.consecutiveSdOpenFailures < 0xFF) {
+            hardware.consecutiveSdOpenFailures++;
+        }
+        if (hardware.consecutiveSdOpenFailures >= SD_OPEN_FAILURE_LIMIT) {
+            hardware.sdLoggingDisabledForSession = true;
+            closeLogFile();
+            Serial.println("SD logging disabled for this session after repeated open failures");
+        }
+        loopStats.sdWriteMsThisSecond += millis() - sectionStart;
+    } else {
+        hardware.lastSdOpenFailureMs = 0;
+        hardware.consecutiveSdOpenFailures = 0;
+        logWriteSucceeded = writeRecord(logClock.currentLogPath, gps, loopStats.lastAccelSummary);
+        loopStats.sdWriteMsThisSecond += millis() - sectionStart;
+        if (logWriteSucceeded) {
+            loopStats.writesSucceededThisSecond++;
+        } else {
+            loopStats.writeFailuresThisSecond++;
+        }
+    }
+#endif
 
     return logWriteSucceeded;
 }
@@ -275,6 +296,8 @@ static void handlePerSecondTasks(HardwareState &hardware,
     updateSpeedBands(gps.speed_mph);
 
     if (hardware.displayAvailable) {
+        const int unsyncedFiles = 0;
+        const float freeSpaceGb = hardware.sdAvailable ? hardware.cachedSDFreeSpaceGb : 0.0f;
         if (hardware.gpsFixAcquired || gps.gps_valid) {
             const TripMetrics &m = getCurrentMetrics();
             queueDisplayMainScreen(
@@ -282,8 +305,8 @@ static void handlePerSecondTasks(HardwareState &hardware,
                 gps.fix_type,
                 getLoggingElapsedSec(),
                 recordsSyncedToday,
-                countUnsyncedFiles(),
-                getSDFreeSpaceGB(),
+                unsyncedFiles,
+                freeSpaceGb,
                 gps.speed_mph,
                 m.total_distance_miles,
                 backgroundSyncActive,
@@ -332,6 +355,12 @@ static void maintainLoopTiming(BackgroundSyncInputs &backgroundSync,
 namespace runtime {
 
 void tick(AppState &state) {
+#if SD_WRITE_ONLY_TEST_MODE
+    (void)state;
+    delay(1000);
+    return;
+#endif
+
     unsigned long loopStart = millis();
     pollDisplaySwitch(state.hardware, state.displaySwitch);
     handlePowerLoss();
@@ -350,9 +379,9 @@ void tick(AppState &state) {
     updatePerTickMetrics(state.loopStats, gpsRecord);
 
     bool logWriteSucceeded = writeCurrentRecord(state.hardware,
-                                               state.logClock,
-                                               state.loopStats,
-                                               gpsRecord);
+                                                state.logClock,
+                                                state.loopStats,
+                                                gpsRecord);
     updateLoggingLed(logWriteSucceeded);
 
     handlePerSecondTasks(state.hardware, state.loopStats, gpsRecord);

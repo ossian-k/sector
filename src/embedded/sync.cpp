@@ -16,7 +16,7 @@
 namespace {
 
 #ifndef UNIT_TEST
-extern const uint8_t sync_root_ca_start[] asm("_binary_data_cert_cacert_pem_start");
+extern const uint8_t sync_root_ca_start[] asm("_binary_cacert_pem_start");
 #else
 static const char sync_root_ca_pem[] = "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n";
 #endif
@@ -304,6 +304,47 @@ static unsigned long getFreeHeapBytes() {
 #else
     return (unsigned long)esp_get_free_heap_size();
 #endif
+}
+
+static bool writeFully(WiFiClientSecure &client,
+                       const uint8_t *data,
+                       size_t len,
+                       unsigned long timeoutMs,
+                       size_t *bytesWrittenOut = nullptr,
+                       size_t *lastWriteOut = nullptr) {
+    size_t written = 0;
+    size_t lastWrite = 0;
+    unsigned long lastProgressMs = millis();
+
+    while (written < len) {
+        serviceStatusLed();
+        const size_t remaining = len - written;
+        const size_t n = client.write(data + written, remaining);
+        lastWrite = n;
+        if (n > 0) {
+            written += n;
+            lastProgressMs = millis();
+            continue;
+        }
+
+        if (!client.connected() || (millis() - lastProgressMs) >= timeoutMs) {
+            if (bytesWrittenOut) *bytesWrittenOut = written;
+            if (lastWriteOut) *lastWriteOut = lastWrite;
+            return false;
+        }
+        delay(1);
+    }
+
+    if (bytesWrittenOut) *bytesWrittenOut = written;
+    if (lastWriteOut) *lastWriteOut = lastWrite;
+    return true;
+}
+
+static bool writeStringFully(WiFiClientSecure &client, const String &value, unsigned long timeoutMs) {
+    return writeFully(client,
+                      reinterpret_cast<const uint8_t *>(value.c_str()),
+                      value.length(),
+                      timeoutMs);
 }
 
 static bool extractJsonString(const String &json, const char *key, String &valueOut) {
@@ -653,12 +694,22 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) 
     }
     unsigned long connectMs = millis() - connectStartMs;
 
-    client.print(String("PUT ") + path + " HTTP/1.1\r\n");
-    client.print(String("Host: ") + host + "\r\n");
-    client.print(String("Content-Length: ") + String(fileSize).c_str() + "\r\n");
-    client.print("Connection: close\r\n\r\n");
+    const String headers =
+        String("PUT ") + path + " HTTP/1.1\r\n" +
+        "Host: " + host + "\r\n" +
+        "Content-Length: " + String(fileSize) + "\r\n" +
+        "Content-Type: application/octet-stream\r\n" +
+        "Connection: close\r\n\r\n";
+    if (!writeStringFully(client, headers, SYNC_HTTP_TIMEOUT_MS)) {
+        Serial.printf("Sync header write failed while uploading %s connected=%d heap=%lu\n",
+                      filePath.c_str(), client.connected() ? 1 : 0, getFreeHeapBytes());
+        file.close();
+        client.stop();
+        return false;
+    }
 
     unsigned long uploadStartMs = millis();
+    unsigned long bytesSent = 0;
     while (file.available()) {
         serviceStatusLed();
         int readBytes = file.read(gSyncUploadBuffer, sizeof(gSyncUploadBuffer));
@@ -668,12 +719,27 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) 
             client.stop();
             return false;
         }
-        if (client.write(gSyncUploadBuffer, (size_t)readBytes) != (size_t)readBytes) {
-            Serial.printf("Sync socket write failed while uploading %s\n", filePath.c_str());
+        size_t accepted = 0;
+        size_t lastWrite = 0;
+        if (!writeFully(client,
+                        gSyncUploadBuffer,
+                        (size_t)readBytes,
+                        SYNC_HTTP_TIMEOUT_MS,
+                        &accepted,
+                        &lastWrite)) {
+            Serial.printf("Sync socket write failed while uploading %s offset=%lu chunk=%d accepted=%u lastWrite=%u connected=%d heap=%lu\n",
+                          filePath.c_str(),
+                          bytesSent,
+                          readBytes,
+                          (unsigned)accepted,
+                          (unsigned)lastWrite,
+                          client.connected() ? 1 : 0,
+                          getFreeHeapBytes());
             file.close();
             client.stop();
             return false;
         }
+        bytesSent += (unsigned long)readBytes;
     }
     file.close();
     unsigned long uploadMs = millis() - uploadStartMs;
@@ -1347,10 +1413,17 @@ void syncTick() {
             return;
 
         case BG_SYNC_PUT_HEADERS:
-            gBgSync.client.print(String("PUT ") + gBgSync.putPath + " HTTP/1.1\r\n");
-            gBgSync.client.print(String("Host: ") + gBgSync.putHost + "\r\n");
-            gBgSync.client.print(String("Content-Length: ") + String((unsigned long)gBgSync.fileSize).c_str() + "\r\n");
-            gBgSync.client.print("Connection: close\r\n\r\n");
+            if (!writeStringFully(gBgSync.client,
+                                  String("PUT ") + gBgSync.putPath + " HTTP/1.1\r\n" +
+                                  "Host: " + gBgSync.putHost + "\r\n" +
+                                  "Content-Length: " + String((unsigned long)gBgSync.fileSize) + "\r\n" +
+                                  "Content-Type: application/octet-stream\r\n" +
+                                  "Connection: close\r\n\r\n",
+                                  SYNC_HTTP_TIMEOUT_MS)) {
+                markPendingFailure("put_header_write_failed");
+                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
+                return;
+            }
             gBgSync.headersSent = true;
             setBackgroundState(BG_SYNC_PUT_BODY);
             return;
@@ -1372,7 +1445,10 @@ void syncTick() {
                 startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
                 return;
             }
-            if (gBgSync.client.write(gSyncUploadBuffer, (size_t)readBytes) != (size_t)readBytes) {
+            if (!writeFully(gBgSync.client,
+                            gSyncUploadBuffer,
+                            (size_t)readBytes,
+                            SYNC_HTTP_TIMEOUT_MS)) {
                 markPendingFailure("put_write_failed");
                 startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
                 return;
