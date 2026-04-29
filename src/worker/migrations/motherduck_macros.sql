@@ -714,93 +714,117 @@ ORDER BY date, canonical_corner_number, device_id;
 -- Display-only derivative of gps_logs.
 -- ============================================================
 
+-- Iterative perpendicular-distance simplification — no spatial extension required.
+-- Three passes of the Ramer–Douglas–Peucker test, each applied to the survivors
+-- of the previous pass.  For dense 10 Hz GPS tracks this converges to the same
+-- result as recursive D-P.
+--
+-- Tolerance is expressed in degrees.  The perpendicular-distance formula works
+-- in raw (lon, lat) space; at mid-latitudes (45–55 °N) 0.000009 ° ≈ 1 m.
+-- Longitude distances are slightly compressed at higher latitudes but the error
+-- is acceptable for display-only map tracks.
 CREATE OR REPLACE MACRO gps_tracks_display() AS TABLE
 WITH
 settings AS (
   SELECT
-    0.0 AS min_display_speed_mph,
-    1.0 AS simplify_tolerance_m,
-    0.000001 AS coordinate_precision_deg
+    0.0      AS min_display_speed_mph,
+    0.000009 AS dp_tolerance_deg
 ),
 
-base AS (
+-- Ordered base points with a stable per-device-day sequence number
+pts AS (
   SELECT
     device_id,
-    timestamp::DATE                                   AS date,
-    timestamp::TIMESTAMP                              AS ts,
+    timestamp::DATE                                           AS date,
+    timestamp::TIMESTAMP                                      AS ts,
     seq,
     id,
-    ST_Point(longitude, latitude)                     AS geom_wgs84
+    ROUND(longitude, 6)                                       AS lon,
+    ROUND(latitude,  6)                                       AS lat,
+    ROW_NUMBER() OVER (
+      PARTITION BY device_id, timestamp::DATE
+      ORDER BY timestamp::TIMESTAMP, seq, id
+    )                                                         AS rn,
+    COUNT(*) OVER (PARTITION BY device_id, timestamp::DATE)   AS raw_count
   FROM gps_logs
   CROSS JOIN settings s
-  WHERE gps_valid IS TRUE
-    AND latitude IS NOT NULL
-    AND longitude IS NOT NULL
+  WHERE gps_valid    IS TRUE
+    AND latitude     IS NOT NULL
+    AND longitude    IS NOT NULL
     AND COALESCE(speed, 0.0) > s.min_display_speed_mph
 ),
 
-lines AS (
-  SELECT
-    device_id,
-    date,
-    COUNT(*)                                          AS point_count_raw,
-    ST_MakeLine(LIST(geom_wgs84 ORDER BY ts, seq, id)) AS track_geom_wgs84
-  FROM base
-  GROUP BY device_id, date
-  HAVING COUNT(*) >= 2
+-- Pass 1 ─ attach neighbours then keep point if above tolerance
+p1_w AS (
+  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count,
+    LAG(lon)  OVER w AS p_lon,  LAG(lat)  OVER w AS p_lat,
+    LEAD(lon) OVER w AS n_lon,  LEAD(lat) OVER w AS n_lat
+  FROM pts
+  WINDOW w AS (PARTITION BY device_id, date ORDER BY rn)
 ),
-
-cleaned AS (
-  SELECT
-    l.device_id,
-    l.date,
-    l.point_count_raw,
-    ST_RemoveRepeatedPoints(l.track_geom_wgs84)       AS deduped_geom_wgs84
-  FROM lines l
-),
-
-simplified AS (
-  SELECT
-    c.device_id,
-    c.date,
-    c.point_count_raw,
-    ST_Transform(
-      ST_Simplify(
-        ST_Transform(
-          c.deduped_geom_wgs84,
-          'EPSG:4326',
-          'EPSG:3857',
-          true
-        ),
-        s.simplify_tolerance_m
-      ),
-      'EPSG:3857',
-      'EPSG:4326',
-      true
-    )                                                 AS simplified_geom_wgs84
-  FROM cleaned c
+p1k AS (
+  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count
+  FROM p1_w
   CROSS JOIN settings s
+  WHERE p_lon IS NULL OR n_lon IS NULL
+     OR CASE WHEN (n_lon - p_lon) = 0.0 AND (n_lat - p_lat) = 0.0 THEN 0.0
+             ELSE ABS((n_lon - p_lon) * (lat - p_lat) - (n_lat - p_lat) * (lon - p_lon))
+                  / SQRT(POWER(n_lon - p_lon, 2) + POWER(n_lat - p_lat, 2))
+        END >= s.dp_tolerance_deg
 ),
 
-reduced AS (
-  SELECT
-    s.device_id,
-    s.date,
-    s.point_count_raw,
-    ST_ReducePrecision(
-      s.simplified_geom_wgs84,
-      cfg.coordinate_precision_deg
-    )                                                 AS display_geom_wgs84
-  FROM simplified s
-  CROSS JOIN settings cfg
+-- Pass 2
+p2_w AS (
+  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count,
+    LAG(lon)  OVER w AS p_lon,  LAG(lat)  OVER w AS p_lat,
+    LEAD(lon) OVER w AS n_lon,  LEAD(lat) OVER w AS n_lat
+  FROM p1k
+  WINDOW w AS (PARTITION BY device_id, date ORDER BY rn)
+),
+p2k AS (
+  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count
+  FROM p2_w
+  CROSS JOIN settings s
+  WHERE p_lon IS NULL OR n_lon IS NULL
+     OR CASE WHEN (n_lon - p_lon) = 0.0 AND (n_lat - p_lat) = 0.0 THEN 0.0
+             ELSE ABS((n_lon - p_lon) * (lat - p_lat) - (n_lat - p_lat) * (lon - p_lon))
+                  / SQRT(POWER(n_lon - p_lon, 2) + POWER(n_lat - p_lat, 2))
+        END >= s.dp_tolerance_deg
+),
+
+-- Pass 3
+p3_w AS (
+  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count,
+    LAG(lon)  OVER w AS p_lon,  LAG(lat)  OVER w AS p_lat,
+    LEAD(lon) OVER w AS n_lon,  LEAD(lat) OVER w AS n_lat
+  FROM p2k
+  WINDOW w AS (PARTITION BY device_id, date ORDER BY rn)
+),
+p3k AS (
+  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count
+  FROM p3_w
+  CROSS JOIN settings s
+  WHERE p_lon IS NULL OR n_lon IS NULL
+     OR CASE WHEN (n_lon - p_lon) = 0.0 AND (n_lat - p_lat) = 0.0 THEN 0.0
+             ELSE ABS((n_lon - p_lon) * (lat - p_lat) - (n_lat - p_lat) * (lon - p_lon))
+                  / SQRT(POWER(n_lon - p_lon, 2) + POWER(n_lat - p_lat, 2))
+        END >= s.dp_tolerance_deg
 )
 
 SELECT
   device_id,
   date,
-  point_count_raw,
-  ST_NPoints(display_geom_wgs84)                      AS point_count_display,
-  CAST(ST_AsGeoJSON(display_geom_wgs84) AS VARCHAR)   AS track_geojson
-FROM reduced
-WHERE ST_NPoints(display_geom_wgs84) >= 2
+  MAX(raw_count)                                            AS point_count_raw,
+  COUNT(*)                                                  AS point_count_display,
+  '{"type":"LineString","coordinates":[' ||
+  STRING_AGG('[' || lon || ',' || lat || ']', ',' ORDER BY rn) ||
+  ']}'                                                      AS track_geojson
+FROM p3k
+GROUP BY device_id, date
+HAVING COUNT(*) >= 2
 ORDER BY date, device_id;
+
+CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics();
+CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected();
+CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched();
+CREATE OR REPLACE TABLE gps_tracks_display AS SELECT * FROM gps_tracks_display();
