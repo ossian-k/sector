@@ -18,6 +18,7 @@ const GPS_LOGS_COLUMNS = [
   "gyro_x", "gyro_y", "gyro_z", "longitudinal_g", "lateral_g", "vertical_g",
   "yaw_rate_dps", "mount_yaw_offset_deg", "mount_roll_offset_deg",
   "mount_pitch_offset_deg", "mount_status_bits", "peak_jerk",
+  "fused_heading_deg", "roll_deg", "pitch_deg", "orientation_confidence",
 ];
 
 const GPS_LOGS_COLUMN_TYPES = [
@@ -26,7 +27,18 @@ const GPS_LOGS_COLUMN_TYPES = [
   "FLOAT", "FLOAT", "BOOLEAN", "FLOAT", "FLOAT", "FLOAT",
   "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT",
   "FLOAT", "FLOAT", "FLOAT", "FLOAT", "INTEGER", "FLOAT",
+  "FLOAT", "FLOAT", "FLOAT", "FLOAT",
 ];
+
+const GPS_LOGS_CONFLICT_KEY = new Set(["device_id", "seq", "timestamp"]);
+
+function buildGpsLogsUpsert() {
+  const updateSet = GPS_LOGS_COLUMNS
+    .filter((col) => !GPS_LOGS_CONFLICT_KEY.has(col))
+    .map((col) => `${col} = EXCLUDED.${col}`)
+    .join(", ");
+  return `ON CONFLICT (device_id, seq, timestamp) DO UPDATE SET ${updateSet}`;
+}
 
 export async function markSessionReadyForSync(db, queue, sessionId) {
   await db.batch([
@@ -316,7 +328,7 @@ async function syncGpsLogs(db, client, start) {
         GPS_LOGS_COLUMNS,
         GPS_LOGS_COLUMN_TYPES,
         chunk,
-        "ON CONFLICT DO NOTHING"
+        buildGpsLogsUpsert()
       );
       await client.query(sql);
     }
