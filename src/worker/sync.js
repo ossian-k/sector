@@ -55,6 +55,8 @@ export async function handleSyncWakeup(env) {
   try {
     const start = Date.now();
     await client.connect();
+    await client.query(`SET autoinstall_known_extensions = true`);
+    await client.query(`SET autoload_known_extensions = true`);
     await syncDevices(env.DB, client, start);
     await syncGpsLogs(env.DB, client, start);
     await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
