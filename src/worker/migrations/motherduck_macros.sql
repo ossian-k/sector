@@ -714,115 +714,126 @@ ORDER BY date, canonical_corner_number, device_id;
 -- Display-only derivative of gps_logs.
 -- ============================================================
 
--- Iterative perpendicular-distance simplification — no spatial extension required.
--- Three passes of the Ramer–Douglas–Peucker test, each applied to the survivors
--- of the previous pass.  For dense 10 Hz GPS tracks this converges to the same
--- result as recursive D-P.
---
--- Tolerance is expressed in degrees.  The perpendicular-distance formula works
--- in raw (lon, lat) space; at mid-latitudes (45–55 °N) 0.000009 ° ≈ 1 m.
--- Longitude distances are slightly compressed at higher latitudes but the error
--- is acceptable for display-only map tracks.
+-- Ramer-Douglas-Peucker simplification via WITH RECURSIVE.
+-- Perpendicular distance is computed in metric space: longitude differences
+-- are scaled by cos(avg_lat) before the cross-product, matching the effect
+-- of ST_Transform→EPSG:3857.  Tolerance is in metres.
+-- Consecutive duplicate coordinates are stripped first (ST_RemoveRepeatedPoints).
 CREATE OR REPLACE MACRO gps_tracks_display() AS TABLE
-WITH
+WITH RECURSIVE
 settings AS (
   SELECT
-    0.0      AS min_display_speed_mph,
-    0.000009 AS dp_tolerance_deg
+    1.0 AS tol_m,
+    0.5 AS min_speed_mph
 ),
 
--- Ordered base points with a stable per-device-day sequence number
-pts AS (
+raw_pts AS (
   SELECT
     device_id,
-    timestamp::DATE                                           AS date,
-    timestamp::TIMESTAMP                                      AS ts,
-    seq,
-    id,
-    ROUND(longitude, 6)                                       AS lon,
-    ROUND(latitude,  6)                                       AS lat,
-    ROW_NUMBER() OVER (
-      PARTITION BY device_id, timestamp::DATE
-      ORDER BY timestamp::TIMESTAMP, seq, id
-    )                                                         AS rn,
-    COUNT(*) OVER (PARTITION BY device_id, timestamp::DATE)   AS raw_count
-  FROM gps_logs
-  CROSS JOIN settings s
-  WHERE gps_valid    IS TRUE
-    AND latitude     IS NOT NULL
-    AND longitude    IS NOT NULL
-    AND COALESCE(speed, 0.0) > s.min_display_speed_mph
+    timestamp::DATE      AS date,
+    timestamp::TIMESTAMP AS ts,
+    seq, id,
+    longitude            AS lon,
+    latitude             AS lat,
+    COUNT(*) OVER (PARTITION BY device_id, timestamp::DATE) AS raw_count
+  FROM gps_logs CROSS JOIN settings
+  WHERE gps_valid IS TRUE
+    AND latitude   IS NOT NULL
+    AND longitude  IS NOT NULL
+    AND COALESCE(speed, 0.0) > min_speed_mph
 ),
 
--- Pass 1 ─ attach neighbours then keep point if above tolerance
-p1_w AS (
-  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count,
-    LAG(lon)  OVER w AS p_lon,  LAG(lat)  OVER w AS p_lat,
-    LEAD(lon) OVER w AS n_lon,  LEAD(lat) OVER w AS n_lat
+-- Strip consecutive duplicate coordinates
+pts AS (
+  SELECT
+    device_id, date, lon, lat, raw_count,
+    ROW_NUMBER() OVER (PARTITION BY device_id, date ORDER BY ts, seq, id) AS rn
+  FROM (
+    SELECT *,
+      LAG(lon) OVER (PARTITION BY device_id, date ORDER BY ts, seq, id) AS prev_lon,
+      LAG(lat) OVER (PARTITION BY device_id, date ORDER BY ts, seq, id) AS prev_lat
+    FROM raw_pts
+  )
+  WHERE prev_lon IS NULL OR lon != prev_lon OR lat != prev_lat
+),
+
+rdp(device_id, date, lo, hi, depth) AS (
+  SELECT device_id, date, MIN(rn) AS lo, MAX(rn) AS hi, 0
   FROM pts
-  WINDOW w AS (PARTITION BY device_id, date ORDER BY rn)
-),
-p1k AS (
-  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count
-  FROM p1_w
-  CROSS JOIN settings s
-  WHERE p_lon IS NULL OR n_lon IS NULL
-     OR CASE WHEN (n_lon - p_lon) = 0.0 AND (n_lat - p_lat) = 0.0 THEN 0.0
-             ELSE ABS((n_lon - p_lon) * (lat - p_lat) - (n_lat - p_lat) * (lon - p_lon))
-                  / SQRT(POWER(n_lon - p_lon, 2) + POWER(n_lat - p_lat, 2))
-        END >= s.dp_tolerance_deg
+  GROUP BY device_id, date
+  HAVING COUNT(*) >= 2
+
+  UNION ALL
+
+  SELECT
+    c.device_id, c.date,
+    CASE side WHEN 1 THEN c.lo     ELSE c.mid_rn END,
+    CASE side WHEN 1 THEN c.mid_rn ELSE c.hi    END,
+    c.depth + 1
+  FROM (
+    SELECT
+      rdp.device_id, rdp.date, rdp.lo, rdp.hi, rdp.depth,
+      p.rn AS mid_rn,
+      -- Mercator-equivalent perpendicular distance: matches ST_Simplify on EPSG:3857.
+      -- cos(avg_lat) scales the lon component of the chord denominator but NOT the
+      -- numerator cross-product, producing distances 1/cos(lat) larger than true metric,
+      -- matching the Mercator projection scale factor at that latitude.
+      ABS(
+        (hi_pt.lon - lo_pt.lon) * (p.lat - lo_pt.lat) -
+        (hi_pt.lat - lo_pt.lat) * (p.lon - lo_pt.lon)
+      ) / NULLIF(SQRT(
+        POWER((hi_pt.lon - lo_pt.lon) * COS(RADIANS((lo_pt.lat + hi_pt.lat) / 2.0)), 2) +
+        POWER( hi_pt.lat - lo_pt.lat, 2)
+      ), 0) * 111320.0                                    AS dist_m,
+      ROW_NUMBER() OVER (
+        PARTITION BY rdp.device_id, rdp.date, rdp.lo, rdp.hi
+        ORDER BY
+          ABS(
+            (hi_pt.lon - lo_pt.lon) * (p.lat - lo_pt.lat) -
+            (hi_pt.lat - lo_pt.lat) * (p.lon - lo_pt.lon)
+          ) / NULLIF(SQRT(
+            POWER((hi_pt.lon - lo_pt.lon) * COS(RADIANS((lo_pt.lat + hi_pt.lat) / 2.0)), 2) +
+            POWER( hi_pt.lat - lo_pt.lat, 2)
+          ), 0) DESC,
+          p.rn
+      )                                                   AS dist_rank
+    FROM rdp
+    JOIN pts p     ON p.device_id     = rdp.device_id AND p.date     = rdp.date
+                   AND p.rn > rdp.lo  AND p.rn < rdp.hi
+    JOIN pts lo_pt ON lo_pt.device_id = rdp.device_id AND lo_pt.date = rdp.date
+                   AND lo_pt.rn = rdp.lo
+    JOIN pts hi_pt ON hi_pt.device_id = rdp.device_id AND hi_pt.date = rdp.date
+                   AND hi_pt.rn = rdp.hi
+  ) c
+  CROSS JOIN (VALUES (1), (2)) sides(side)
+  WHERE c.dist_rank = 1
+    AND c.dist_m > (SELECT tol_m FROM settings)
+    AND c.depth < 25
+    AND (
+      (side = 1 AND c.mid_rn > c.lo     + 1) OR
+      (side = 2 AND c.hi     > c.mid_rn + 1)
+    )
 ),
 
--- Pass 2
-p2_w AS (
-  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count,
-    LAG(lon)  OVER w AS p_lon,  LAG(lat)  OVER w AS p_lat,
-    LEAD(lon) OVER w AS n_lon,  LEAD(lat) OVER w AS n_lat
-  FROM p1k
-  WINDOW w AS (PARTITION BY device_id, date ORDER BY rn)
-),
-p2k AS (
-  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count
-  FROM p2_w
-  CROSS JOIN settings s
-  WHERE p_lon IS NULL OR n_lon IS NULL
-     OR CASE WHEN (n_lon - p_lon) = 0.0 AND (n_lat - p_lat) = 0.0 THEN 0.0
-             ELSE ABS((n_lon - p_lon) * (lat - p_lat) - (n_lat - p_lat) * (lon - p_lon))
-                  / SQRT(POWER(n_lon - p_lon, 2) + POWER(n_lat - p_lat, 2))
-        END >= s.dp_tolerance_deg
-),
-
--- Pass 3
-p3_w AS (
-  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count,
-    LAG(lon)  OVER w AS p_lon,  LAG(lat)  OVER w AS p_lat,
-    LEAD(lon) OVER w AS n_lon,  LEAD(lat) OVER w AS n_lat
-  FROM p2k
-  WINDOW w AS (PARTITION BY device_id, date ORDER BY rn)
-),
-p3k AS (
-  SELECT device_id, date, ts, seq, id, lon, lat, rn, raw_count
-  FROM p3_w
-  CROSS JOIN settings s
-  WHERE p_lon IS NULL OR n_lon IS NULL
-     OR CASE WHEN (n_lon - p_lon) = 0.0 AND (n_lat - p_lat) = 0.0 THEN 0.0
-             ELSE ABS((n_lon - p_lon) * (lat - p_lat) - (n_lat - p_lat) * (lon - p_lon))
-                  / SQRT(POWER(n_lon - p_lon, 2) + POWER(n_lat - p_lat, 2))
-        END >= s.dp_tolerance_deg
+kept AS (
+  SELECT device_id, date, lo AS rn FROM rdp
+  UNION
+  SELECT device_id, date, hi AS rn FROM rdp
 )
 
 SELECT
-  device_id,
-  date,
-  MAX(raw_count)                                            AS point_count_raw,
-  COUNT(*)                                                  AS point_count_display,
+  p.device_id,
+  p.date,
+  MAX(p.raw_count)  AS point_count_raw,
+  COUNT(*)          AS point_count_display,
   '{"type":"LineString","coordinates":[' ||
-  STRING_AGG('[' || lon || ',' || lat || ']', ',' ORDER BY rn) ||
-  ']}'                                                      AS track_geojson
-FROM p3k
-GROUP BY device_id, date
+  STRING_AGG('[' || ROUND(p.lon, 6) || ',' || ROUND(p.lat, 6) || ']', ',' ORDER BY p.rn) ||
+  ']}'              AS track_geojson
+FROM kept k
+JOIN pts p ON p.device_id = k.device_id AND p.date = k.date AND p.rn = k.rn
+GROUP BY p.device_id, p.date
 HAVING COUNT(*) >= 2
-ORDER BY date, device_id;
+ORDER BY p.date, p.device_id;
 
 CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics();
 CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected();
