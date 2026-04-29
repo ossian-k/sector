@@ -1,9 +1,9 @@
 import { createMotherDuckClient } from "./motherduck.js";
 
 const GPS_LOGS_BATCH_SIZE = 5000;
-const GPS_LOGS_INSERT_CHUNK = 150;
+const GPS_LOGS_INSERT_CHUNK = 5000;
 const DEVICES_INSERT_CHUNK = 500;
-const CPU_LIMIT_MS = 25_000;
+const CPU_LIMIT_MS = 200_000;
 const DEBOUNCE_DELAY_SECONDS = 60;
 const FOLLOW_UP_DELAY_SECONDS = 1;
 const SYNC_WAKEUP_KIND = "sync-wakeup";
