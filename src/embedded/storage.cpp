@@ -152,7 +152,19 @@ static String normalizeEntryPath(const String &dirPath, const String &name) {
 }
 
 static bool pathExists(const String &path) {
-    return SD.exists(path.c_str());
+    if (SD.exists(path.c_str())) {
+        return true;
+    }
+
+#ifndef UNIT_TEST
+    File file = SD.open(path.c_str(), FILE_READ);
+    if (file) {
+        file.close();
+        return true;
+    }
+#endif
+
+    return false;
 }
 
 #ifndef UNIT_TEST

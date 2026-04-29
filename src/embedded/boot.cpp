@@ -278,7 +278,7 @@ static void runBootWifiSync(const ProvisioningState &provisioning,
         }
 
         WiFi.disconnect();
-        Serial.println("WiFi disconnected (radio active for background sync)");
+        Serial.println("WiFi disconnected");
         setStatusLedLoggingMode();
         ledOff();
     } else {

@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   mount_roll_offset_deg FLOAT,       -- debug roll component of the session mount estimate (deg)
   mount_pitch_offset_deg FLOAT,      -- debug pitch component of the session mount estimate (deg)
   mount_status_bits INTEGER,         -- session verification + calibration phase flags
+  peak_jerk         FLOAT,           -- peak jerk magnitude (G/s) per record
   UNIQUE (device_id, seq, timestamp)
 );
 

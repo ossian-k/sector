@@ -55,7 +55,6 @@ export async function handleSyncWakeup(env) {
   try {
     const start = Date.now();
     await client.connect();
-    await client.query(`INSTALL spatial`);
     await client.query(`LOAD spatial`);
     await syncDevices(env.DB, client, start);
     await syncGpsLogs(env.DB, client, start);
