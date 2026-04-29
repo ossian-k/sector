@@ -30,11 +30,8 @@ const GPS_LOGS_COLUMN_TYPES = [
   "FLOAT", "FLOAT", "FLOAT", "FLOAT",
 ];
 
-const GPS_LOGS_CONFLICT_KEY = new Set(["device_id", "seq", "timestamp"]);
-
 function buildGpsLogsUpsert() {
   const updateSet = GPS_LOGS_COLUMNS
-    .filter((col) => !GPS_LOGS_CONFLICT_KEY.has(col))
     .map((col) => `${col} = EXCLUDED.${col}`)
     .join(", ");
   return `ON CONFLICT (device_id, seq, timestamp) DO UPDATE SET ${updateSet}`;
