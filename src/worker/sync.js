@@ -56,7 +56,7 @@ export async function handleSyncWakeup(env) {
     const start = Date.now();
     await client.connect();
     await syncDevices(env.DB, client, start);
-    await syncGpsLogs(env.DB, client, start);
+    const gpsLogsPaused = await syncGpsLogs(env.DB, client, start);
     await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
     await client.query(`CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected()`);
     await client.query(`CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched()`);
@@ -64,7 +64,7 @@ export async function handleSyncWakeup(env) {
     await markDirtyScopesProcessed(env.DB, pendingScopes);
     const hasRemaining = await hasPendingDirtyScopes(env.DB);
     await finishWave(env.DB, null);
-    if (hasRemaining) {
+    if (hasRemaining || gpsLogsPaused) {
       await scheduleFollowUpWakeup(env.DB, env.UPLOAD_INGEST_QUEUE);
     }
   } catch (err) {
@@ -283,7 +283,7 @@ async function syncGpsLogs(db, client, start) {
   while (true) {
     if (Date.now() - start >= CPU_LIMIT_MS) {
       console.warn(`gps_logs sync paused at id ${lastId} - CPU limit approaching`);
-      break;
+      return true;
     }
 
     const { results } = await db.prepare(
