@@ -181,9 +181,8 @@ async function ingestBinaryRecords(db, deviceId, mac, records) {
         satellites, hdop, max_g_force, max_lateral_g, rms_vibration, avg_g_force,
         gps_valid, avg_x, avg_y, avg_z, gyro_x, gyro_y, gyro_z, longitudinal_g, lateral_g,
         vertical_g, yaw_rate_dps, mount_yaw_offset_deg, mount_roll_offset_deg,
-        mount_pitch_offset_deg, mount_status_bits, peak_jerk,
-        fused_heading_deg, roll_deg, pitch_deg, orientation_confidence)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        mount_pitch_offset_deg, mount_status_bits, peak_jerk)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
   );
 
   let inserted = 0;
@@ -197,8 +196,7 @@ async function ingestBinaryRecords(db, deviceId, mac, records) {
           r.rms_vibration, r.avg_g_force, r.gps_valid, r.avg_x, r.avg_y, r.avg_z,
           r.gyro_x, r.gyro_y, r.gyro_z, r.longitudinal_g, r.lateral_g,
           r.vertical_g, r.yaw_rate_dps, r.mount_yaw_offset_deg, r.mount_roll_offset_deg,
-          r.mount_pitch_offset_deg, r.mount_status_bits, r.peak_jerk ?? null,
-          r.fused_heading_deg ?? null, r.roll_deg ?? null, r.pitch_deg ?? null, r.orientation_confidence ?? null
+          r.mount_pitch_offset_deg, r.mount_status_bits, r.peak_jerk ?? null
         )
       )
     );

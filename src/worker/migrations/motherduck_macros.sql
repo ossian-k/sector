@@ -1,6 +1,6 @@
 -- ============================================================
 -- Sector — MotherDuck analytics macros
--- Run once in MotherDuck to register all three macros.
+-- Run once in MotherDuck to register all four macros.
 -- The Worker calls these via CREATE OR REPLACE TABLE ... AS SELECT * FROM macro().
 -- ============================================================
 
@@ -241,10 +241,10 @@ WITH
 settings AS (
   SELECT
     15.0 AS min_speed_mph,
-    2 AS heading_smooth_rows,
+    2 AS yaw_smooth_rows,
     0.15 AS min_lateral_g,
-    3.0 AS min_heading_rate_with_lat_g,
-    15.0 AS min_heading_rate,
+    3.0 AS min_yaw_rate_with_lat_g,
+    15.0 AS min_yaw_rate,
     4 AS corner_open_lookback_rows,
     2 AS corner_close_lookahead_rows,
     1.5 AS max_corner_gap_sec,
@@ -269,6 +269,7 @@ base AS (
       ELSE 0
     END                                               AS braking_g,
     max_lateral_g,
+    yaw_rate_dps,
     LAG(heading) OVER w                               AS prev_heading
   FROM gps_logs
   CROSS JOIN settings s
@@ -295,14 +296,14 @@ heading_smoothed AS (
     AVG(raw_heading_delta_deg) OVER (
       PARTITION BY device_id
       ORDER BY ts
-      ROWS BETWEEN s.heading_smooth_rows PRECEDING AND s.heading_smooth_rows FOLLOWING
+      ROWS BETWEEN s.yaw_smooth_rows PRECEDING AND s.yaw_smooth_rows FOLLOWING
     )                                                 AS smoothed_heading_delta_deg,
     ABS(
-      AVG(raw_heading_delta_deg) OVER (
+      AVG(yaw_rate_dps) OVER (
         PARTITION BY device_id
         ORDER BY ts
-        ROWS BETWEEN s.heading_smooth_rows PRECEDING AND s.heading_smooth_rows FOLLOWING
-      ) * 10.0
+        ROWS BETWEEN s.yaw_smooth_rows PRECEDING AND s.yaw_smooth_rows FOLLOWING
+      )
     )                                                 AS heading_rate
   FROM heading_deltas
   CROSS JOIN settings s
@@ -312,8 +313,8 @@ flagged AS (
   SELECT
     *,
     CASE WHEN
-      (ABS(lateral_g) > s.min_lateral_g AND heading_rate > s.min_heading_rate_with_lat_g)
-      OR heading_rate > s.min_heading_rate
+      (ABS(lateral_g) > s.min_lateral_g AND heading_rate > s.min_yaw_rate_with_lat_g)
+      OR heading_rate > s.min_yaw_rate
     THEN 1 ELSE 0 END                                 AS in_corner_raw
   FROM heading_smoothed
   CROSS JOIN settings s
