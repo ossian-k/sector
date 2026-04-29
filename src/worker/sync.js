@@ -46,7 +46,9 @@ export async function handleSyncWakeup(env) {
   }
 
   const pendingScopes = await claimDirtyScopes(env.DB);
-  if (pendingScopes.length === 0) {
+  const moreGpsLogs = await hasUnsyncedGpsLogs(env.DB);
+
+  if (pendingScopes.length === 0 && !moreGpsLogs) {
     await finishWave(env.DB, null);
     return;
   }
@@ -57,11 +59,13 @@ export async function handleSyncWakeup(env) {
     await client.connect();
     await syncDevices(env.DB, client, start);
     const gpsLogsPaused = await syncGpsLogs(env.DB, client, start);
-    await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
-    await client.query(`CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected()`);
-    await client.query(`CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched()`);
-    await client.query(`CREATE OR REPLACE TABLE gps_tracks_display AS SELECT * FROM gps_tracks_display()`);
-    await markDirtyScopesProcessed(env.DB, pendingScopes);
+    if (pendingScopes.length > 0) {
+      await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
+      await client.query(`CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected()`);
+      await client.query(`CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched()`);
+      await client.query(`CREATE OR REPLACE TABLE gps_tracks_display AS SELECT * FROM gps_tracks_display()`);
+      await markDirtyScopesProcessed(env.DB, pendingScopes);
+    }
     const hasRemaining = await hasPendingDirtyScopes(env.DB);
     await finishWave(env.DB, null);
     if (hasRemaining || gpsLogsPaused) {
@@ -239,6 +243,17 @@ async function hasPendingDirtyScopes(db) {
       WHERE status = 'pending'`
   ).first();
   return Number(row?.pending_count ?? 0) > 0;
+}
+
+async function hasUnsyncedGpsLogs(db) {
+  const stateRow = await db.prepare(
+    `SELECT last_synced_id FROM sync_state WHERE table_name = 'gps_logs'`
+  ).first();
+  const lastId = stateRow?.last_synced_id ?? 0;
+  const row = await db.prepare(
+    `SELECT id FROM gps_logs WHERE id > ? LIMIT 1`
+  ).bind(lastId).first();
+  return row != null;
 }
 
 async function syncDevices(db, client, start) {
