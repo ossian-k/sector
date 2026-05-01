@@ -112,6 +112,7 @@ void setUp() {
     _mock_http_code = 200;
     _mock_http_reset_queue();
     _mock_client_connect_ok = true;
+    _mock_client_connected = false;
     _mock_client_written = String();
     _mock_client_response = "HTTP/1.1 200 OK\r\n\r\n";
     _mock_client_host = String();

@@ -277,7 +277,7 @@ static void runBootWifiSync(const ProvisioningState &provisioning,
             delay(1500);
         }
 
-        WiFi.disconnect();
+        disconnectWiFi();
         Serial.println("WiFi disconnected");
         setStatusLedLoggingMode();
         ledOff();

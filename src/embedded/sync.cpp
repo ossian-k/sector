@@ -347,6 +347,16 @@ static bool writeStringFully(WiFiClientSecure &client, const String &value, unsi
                       timeoutMs);
 }
 
+static void drainHttpResponseHeaders(WiFiClientSecure &client, unsigned long timeoutMs) {
+    unsigned long deadline = millis() + timeoutMs;
+    while (millis() < deadline) {
+        if (!client.connected() && !client.available()) break;
+        if (!client.available()) { delay(1); continue; }
+        String line = client.readStringUntil('\n');
+        if (line == "\r" || line.length() == 0) break;
+    }
+}
+
 static bool extractJsonString(const String &json, const char *key, String &valueOut) {
     String pattern = String("\"") + key + "\":\"";
     int start = json.indexOf(pattern.c_str());
@@ -527,13 +537,16 @@ static void addJsonHeaders(HTTPClient &http) {
     http.addHeader("Content-Type", "application/json");
 }
 
-static bool requestChallenge(const String &deviceId, String &challengeOut) {
+static bool requestChallenge(const String &deviceId, String &challengeOut,
+                             WiFiClientSecure *sharedClient = nullptr) {
     const String body = String("{\"device_id\":\"") + escapeJson(deviceId) + "\"}";
-    WiFiClientSecure client;
-    configureSecureClient(client);
+    WiFiClientSecure localClient;
+    WiFiClientSecure &clientRef = sharedClient ? *sharedClient : localClient;
+    if (!sharedClient) configureSecureClient(localClient);
 
     HTTPClient http;
-    http.begin(client, SYNC_CHALLENGE_ENDPOINT);
+    http.begin(clientRef, SYNC_CHALLENGE_ENDPOINT);
+    if (sharedClient) http.setReuse(true);
     http.setTimeout(SYNC_HTTP_TIMEOUT_MS);
     addJsonHeaders(http);
 
@@ -552,7 +565,8 @@ static bool requestChallenge(const String &deviceId, String &challengeOut) {
 }
 
 static bool buildSignedRequestContext(const String &deviceId, const String &path,
-                                      const String &body, SignedRequestContext &ctxOut) {
+                                      const String &body, SignedRequestContext &ctxOut,
+                                      WiFiClientSecure *sharedClient = nullptr) {
     if (!loadAuthKey()) {
         return false;
     }
@@ -560,7 +574,7 @@ static bool buildSignedRequestContext(const String &deviceId, const String &path
     ctxOut = SignedRequestContext();
     ctxOut.deviceId = deviceId;
     ctxOut.bodyHashHex = computeSha256Hex(body);
-    if (!requestChallenge(deviceId, ctxOut.challenge)) {
+    if (!requestChallenge(deviceId, ctxOut.challenge, sharedClient)) {
         return false;
     }
 
@@ -576,18 +590,21 @@ static bool buildSignedRequestContext(const String &deviceId, const String &path
 }
 
 static int postJson(const String &url, const String &path, const String &deviceId,
-                    const String &body, String *responseBody, bool requireAuth = true) {
-    WiFiClientSecure client;
-    configureSecureClient(client);
+                    const String &body, String *responseBody, bool requireAuth = true,
+                    WiFiClientSecure *sharedClient = nullptr) {
+    WiFiClientSecure localClient;
+    WiFiClientSecure &clientRef = sharedClient ? *sharedClient : localClient;
+    if (!sharedClient) configureSecureClient(localClient);
 
     HTTPClient http;
-    http.begin(client, url);
+    http.begin(clientRef, url);
+    if (sharedClient) http.setReuse(true);
     http.setTimeout(SYNC_HTTP_TIMEOUT_MS);
     addJsonHeaders(http);
 
     if (requireAuth) {
         SignedRequestContext requestContext;
-        if (!buildSignedRequestContext(deviceId, path, body, requestContext)) {
+        if (!buildSignedRequestContext(deviceId, path, body, requestContext, sharedClient)) {
             if (responseBody != nullptr) *responseBody = "";
             return -1;
         }
@@ -663,7 +680,8 @@ static bool parseUrl(const String &url, String &hostOut, String &pathOut, uint16
     return hostOut.length() > 0 && pathOut.length() > 0;
 }
 
-static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) {
+static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath,
+                                  WiFiClientSecure *sharedR2Client = nullptr) {
     String host;
     String path;
     uint16_t port = 443;
@@ -684,22 +702,48 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) 
     Serial.printf("Sync upload heap before %s: %lu bytes free\n",
                   filePath.c_str(), getFreeHeapBytes());
 
-    WiFiClientSecure client;
-    configureSecureClient(client);
+    WiFiClientSecure localClient;
+    WiFiClientSecure *clientPtr = nullptr;
+    bool usingShared = false;
+    bool freshConnect = false;
+
     unsigned long connectStartMs = millis();
-    if (!client.connect(host.c_str(), port)) {
-        Serial.printf("Sync TLS connect failed for %s\n", filePath.c_str());
-        file.close();
-        return false;
+    if (sharedR2Client != nullptr) {
+        if (!sharedR2Client->connected()) {
+            configureSecureClient(*sharedR2Client);
+            if (sharedR2Client->connect(host.c_str(), port)) {
+                clientPtr = sharedR2Client;
+                usingShared = true;
+                freshConnect = true;
+            } else {
+                configureSecureClient(localClient);
+                clientPtr = &localClient;
+            }
+        } else {
+            clientPtr = sharedR2Client;
+            usingShared = true;
+        }
+    } else {
+        configureSecureClient(localClient);
+        clientPtr = &localClient;
     }
-    unsigned long connectMs = millis() - connectStartMs;
+    WiFiClientSecure &client = *clientPtr;
+
+    if (!usingShared) {
+        if (!client.connect(host.c_str(), port)) {
+            Serial.printf("Sync TLS connect failed for %s\n", filePath.c_str());
+            file.close();
+            return false;
+        }
+    }
+    unsigned long connectMs = (usingShared && !freshConnect) ? 0UL : (millis() - connectStartMs);
 
     const String headers =
         String("PUT ") + path + " HTTP/1.1\r\n" +
         "Host: " + host + "\r\n" +
         "Content-Length: " + String(fileSize) + "\r\n" +
         "Content-Type: application/octet-stream\r\n" +
-        "Connection: close\r\n\r\n";
+        "Connection: " + String(usingShared ? "keep-alive" : "close") + "\r\n\r\n";
     if (!writeStringFully(client, headers, SYNC_HTTP_TIMEOUT_MS)) {
         Serial.printf("Sync header write failed while uploading %s connected=%d heap=%lu\n",
                       filePath.c_str(), client.connected() ? 1 : 0, getFreeHeapBytes());
@@ -747,7 +791,13 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) 
     unsigned long responseStartMs = millis();
     String statusLine = client.readStringUntil('\n');
     unsigned long responseMs = millis() - responseStartMs;
-    client.stop();
+
+    if (usingShared) {
+        drainHttpResponseHeaders(client, SYNC_HTTP_TIMEOUT_MS);
+    } else {
+        client.stop();
+    }
+
     const bool ok =
         statusLine.indexOf("200") >= 0 || statusLine.indexOf("201") >= 0 || statusLine.indexOf("204") >= 0;
     double kibPerSec = 0.0;
@@ -758,6 +808,9 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath) 
                   filePath.c_str(), connectMs, uploadMs, responseMs, kibPerSec, SYNC_UPLOAD_BUFFER_SIZE);
     Serial.printf("Sync upload %s for %s: %s\n",
                   ok ? "succeeded" : "failed", filePath.c_str(), statusLine.c_str());
+    if (!ok && usingShared) {
+        sharedR2Client->stop();
+    }
     return ok;
 }
 
@@ -791,7 +844,8 @@ static bool parseBatchAssignmentForPath(const String &response, const String &pa
 }
 
 static int requestUploadAssignmentsBatch(const String &deviceId, const String &mac,
-                                         const String &type, UploadEntry **entries, int entryCount) {
+                                         const String &type, UploadEntry **entries, int entryCount,
+                                         WiFiClientSecure *sharedClient = nullptr) {
     if (entryCount <= 0) return 0;
 
     String body = String("{\"device_id\":\"") + escapeJson(deviceId) +
@@ -809,7 +863,8 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
     body += "]}";
 
     String response;
-    int code = postJson(SYNC_SESSION_ENDPOINT, "/sync/session", deviceId, body, &response);
+    int code = postJson(SYNC_SESSION_ENDPOINT, "/sync/session", deviceId, body, &response,
+                        true, sharedClient);
     if (code != 200) {
         for (int i = 0; i < entryCount; i++) {
             UploadEntry &entry = *entries[i];
@@ -852,7 +907,8 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
     return readyCount;
 }
 
-static bool commitUploadBatch(const String &deviceId, const String &type, UploadEntry **entries, int entryCount) {
+static bool commitUploadBatch(const String &deviceId, const String &type, UploadEntry **entries, int entryCount,
+                              WiFiClientSecure *sharedClient = nullptr) {
     if (entryCount <= 0) return true;
 
     const String sessionId = entries[0]->sessionId;
@@ -872,7 +928,8 @@ static bool commitUploadBatch(const String &deviceId, const String &type, Upload
     }
     body += "]}";
 
-    int code = postJson(SYNC_COMMIT_ENDPOINT, "/sync/commit", deviceId, body, nullptr, false);
+    int code = postJson(SYNC_COMMIT_ENDPOINT, "/sync/commit", deviceId, body, nullptr, false,
+                        sharedClient);
     if (code != 200) {
         for (int i = 0; i < entryCount; i++) {
             Serial.printf("Sync %s commit failed for %s: HTTP %d\n",
@@ -918,6 +975,12 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
     int total = 0;
     SyncRunStats stats = {};
     stats.startedAtMs = millis();
+
+    WiFiClientSecure workerClient;
+    configureSecureClient(workerClient);
+    WiFiClientSecure r2Client;
+    configureSecureClient(r2Client);
+
     for (int i = 0; i < entryCount; i++) {
         if (gUploadEntries[i].type == type && gUploadEntries[i].state != UPLOAD_COMMITTED) {
             total++;
@@ -963,7 +1026,8 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
         }
 
         unsigned long sessionStartMs = millis();
-        int readyCount = requestUploadAssignmentsBatch(deviceId, mac, type, batchEntries, batchCount);
+        int readyCount = requestUploadAssignmentsBatch(deviceId, mac, type, batchEntries, batchCount,
+                                                        &workerClient);
         unsigned long sessionElapsedMs = millis() - sessionStartMs;
         stats.sessionMs += sessionElapsedMs;
         for (int i = 0; i < batchCount; i++) {
@@ -981,7 +1045,7 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
             appendManifestEntry(entry);
 
             unsigned long putStartMs = millis();
-            bool putOk = uploadFileToSignedUrl(entry.putUrl, entry.path);
+            bool putOk = uploadFileToSignedUrl(entry.putUrl, entry.path, &r2Client);
             unsigned long putElapsedMs = millis() - putStartMs;
             stats.putMs += putElapsedMs;
             Serial.printf("Sync %s put stage took %lums for %s\n",
@@ -1000,7 +1064,8 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
 
         if (commitCount > 0) {
             unsigned long commitStartMs = millis();
-            bool commitOk = commitUploadBatch(deviceId, type, commitEntries, commitCount);
+            bool commitOk = commitUploadBatch(deviceId, type, commitEntries, commitCount,
+                                              &workerClient);
             unsigned long commitElapsedMs = millis() - commitStartMs;
             stats.commitMs += commitElapsedMs;
             for (int i = 0; i < commitCount; i++) {

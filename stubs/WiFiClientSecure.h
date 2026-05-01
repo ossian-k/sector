@@ -54,5 +54,7 @@ public:
         return String(result);
     }
 
+    bool connected() { return _mock_client_connected; }
+    int available() { return (int)(_mock_client_response.length() - _mock_client_response_pos); }
     void stop() { _mock_client_connected = false; }
 };

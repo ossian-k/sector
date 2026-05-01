@@ -97,6 +97,7 @@ public:
         }
     }
     void setTimeout(int /*ms*/) {}
+    void setReuse(bool /*reuse*/) {}
 
     int POST(const String& body) {
         _mock_http_last_body = body;
