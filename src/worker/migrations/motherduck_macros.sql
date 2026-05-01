@@ -33,12 +33,15 @@ ordered AS (
     max_lateral_g,
     peak_jerk,
     longitudinal_g,
+    lateral_g,
     LAG(timestamp::TIMESTAMP) OVER w AS prev_ts,
     LAG(latitude)             OVER w AS prev_lat,
     LAG(longitude)            OVER w AS prev_lon,
     LAG(speed)                OVER w AS prev_speed,
     LAG(gps_valid)            OVER w AS prev_gps_valid,
-    LAG(max_g_force)          OVER w AS prev_max_g_force
+    LAG(max_g_force)          OVER w AS prev_max_g_force,
+    LAG(longitudinal_g)       OVER w AS prev_longitudinal_g,
+    LAG(lateral_g)            OVER w AS prev_lateral_g
   FROM gps_logs
   WINDOW w AS (
     PARTITION BY device_id, timestamp::DATE
@@ -67,6 +70,23 @@ deltas AS (
       ))
     END AS dist_m_raw,
     peak_jerk AS peak_jerk_sample,
+    CASE
+      WHEN prev_longitudinal_g IS NULL OR dt_sec <= 0
+        OR longitudinal_g >= 0 OR prev_longitudinal_g >= 0
+      THEN NULL
+      ELSE ABS(longitudinal_g - prev_longitudinal_g) / dt_sec
+    END AS braking_jerk_sample,
+    CASE
+      WHEN prev_longitudinal_g IS NULL OR dt_sec <= 0
+        OR longitudinal_g <= 0 OR prev_longitudinal_g <= 0
+      THEN NULL
+      ELSE ABS(longitudinal_g - prev_longitudinal_g) / dt_sec
+    END AS accel_jerk_sample,
+    CASE
+      WHEN prev_lateral_g IS NULL OR dt_sec <= 0
+      THEN NULL
+      ELSE ABS(lateral_g - prev_lateral_g) / dt_sec
+    END AS lateral_jerk_sample,
     CASE
       WHEN prev_speed IS NULL
         OR (epoch_ms(ts) - epoch_ms(prev_ts)) <= 0
@@ -192,6 +212,9 @@ daily AS (
     MAX(COALESCE(max_lateral_g, 0.0))                                                            AS peak_lateral_g,
     MAX(CASE WHEN longitudinal_g < 0 THEN ABS(longitudinal_g) ELSE 0.0 END)                     AS peak_braking_g,
     MAX(COALESCE(peak_jerk_sample,     0.0))                                                     AS peak_jerk,
+    AVG(braking_jerk_sample)                                                                     AS mean_braking_jerk,
+    AVG(accel_jerk_sample)                                                                       AS mean_accel_jerk,
+    AVG(lateral_jerk_sample)                                                                     AS mean_lateral_jerk,
     MAX(COALESCE(throttle_sample,      0.0))                                                     AS peak_throttle_aggression,
     CAST(ROUND(SUM(CASE WHEN gps_valid IS TRUE AND speed <  s.launch_start_speed_mph                                THEN dt_sec ELSE 0.0 END)) AS INTEGER) AS stationary_seconds,
     CAST(ROUND(SUM(CASE WHEN gps_valid IS TRUE AND speed >= s.launch_start_speed_mph                                THEN dt_sec ELSE 0.0 END)) AS INTEGER) AS moving_seconds,
@@ -218,6 +241,9 @@ SELECT
   ROUND(d.peak_braking_g,            3)          AS peak_braking_g,
   ROUND(d.peak_lateral_g,            3)          AS peak_lateral_g,
   ROUND(d.peak_jerk,                 2)          AS peak_jerk,
+  ROUND(d.mean_braking_jerk,         3)          AS mean_braking_jerk,
+  ROUND(d.mean_accel_jerk,           3)          AS mean_accel_jerk,
+  ROUND(d.mean_lateral_jerk,         3)          AS mean_lateral_jerk,
   ROUND(d.peak_throttle_aggression,  2)          AS peak_throttle_aggression,
   d.seconds_under_30,
   d.seconds_30_to_60,

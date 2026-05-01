@@ -83,6 +83,9 @@ CREATE TABLE IF NOT EXISTS trip_metrics (
   peak_lateral_g           FLOAT,
   peak_jerk                FLOAT,    -- G/s
   peak_throttle_aggression FLOAT,    -- mph/s
+  mean_braking_jerk        FLOAT,    -- G/s, AVG rate of change of longitudinal_g when braking
+  mean_accel_jerk          FLOAT,    -- G/s, AVG rate of change of longitudinal_g when accelerating
+  mean_lateral_jerk        FLOAT,    -- G/s, AVG rate of change of lateral_g (steering smoothness)
   seconds_under_30         INTEGER,  -- speed band time (mph ranges)
   seconds_30_to_60         INTEGER,
   seconds_60_to_100        INTEGER,
