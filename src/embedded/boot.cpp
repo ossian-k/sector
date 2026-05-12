@@ -92,6 +92,25 @@ static void initDisplaySwitch(DisplaySwitchState &displaySwitch) {
 }
 
 static void initI2CAndDisplay(HardwareState &hardware) {
+    // If the supercap kept the IMU/OLED powered across a reset, a slave may be
+    // holding SDA low mid-transaction. Clock SCL 9 times to let it finish its
+    // byte, then send a STOP, before handing the bus to the Wire peripheral.
+    pinMode(I2C_SCL_PIN, OUTPUT);
+    pinMode(I2C_SDA_PIN, INPUT_PULLUP);
+    for (int i = 0; i < 9; i++) {
+        digitalWrite(I2C_SCL_PIN, HIGH);
+        delayMicroseconds(5);
+        digitalWrite(I2C_SCL_PIN, LOW);
+        delayMicroseconds(5);
+    }
+    pinMode(I2C_SDA_PIN, OUTPUT);
+    digitalWrite(I2C_SDA_PIN, LOW);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SCL_PIN, HIGH);
+    delayMicroseconds(5);
+    digitalWrite(I2C_SDA_PIN, HIGH);
+    delayMicroseconds(5);
+
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
     Wire.setClock(I2C_BUS_HZ);
 #if GPS_ISOLATION_MODE && !GPS_TEST_ENABLE_DISPLAY
