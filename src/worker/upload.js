@@ -444,14 +444,27 @@ export async function handleUploadQueue(batch, env) {
     }
 
     if (Array.isArray(payload)) {
-      try {
-        for (const item of payload) {
+      let transientErr = null;
+      for (const item of payload) {
+        try {
           await processUpload(item, env);
+        } catch (err) {
+          if (isPermanentIngestError(err)) {
+            console.error(`batch requeue: permanent error skipped for ${item.objectKey}:`, err.message);
+            await env.DB.prepare(
+              `UPDATE upload_objects SET ingest_status = 'failed', error_text = ? WHERE device_id = ? AND object_key = ?`
+            ).bind(String(err.message), item.deviceId, item.objectKey).run();
+          } else {
+            transientErr = err;
+            break;
+          }
         }
-        message.ack();
-      } catch (err) {
-        console.error("batch requeue failed:", err);
+      }
+      if (transientErr) {
+        console.error("batch requeue transient error:", transientErr.message);
         message.retry();
+      } else {
+        message.ack();
       }
       continue;
     }
