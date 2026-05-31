@@ -20,25 +20,27 @@ TwoWire Wire;
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-// Row 3 is the sync/sensor-warning line, drawn at y=44 in displayMainScreen.
-static const int ROW3_Y = 44;
+// Failure banner is drawn at y=11 (centered inside the inverted bar).
+static const int FAIL_BANNER_Y = 11;
+// Row 4 (voltage/distance) is at y=56 when sensors are OK, y=60 when failing.
+static const int ROW4_Y_OK   = 56;
+static const int ROW4_Y_FAIL = 60;
 
 // Convenience: call displayMainScreen with neutral values, overriding only the
-// sensor flags under test.
-static void callMainScreen(bool imuOk, bool gpsOk, float voltage = 5.0f) {
+// flags under test.
+static void callMainScreen(bool imuOk, bool gpsOk,
+                           bool sdOk = true, bool sdLoggingDisabled = false,
+                           float voltage = 5.0f) {
     displayMainScreen(
-        /*satellites*/   8,
-        /*fixType*/      3,
-        /*elapsedSec*/   0,
-        /*syncedCount*/  0,
-        /*pendingCount*/ 0,
-        /*sdFreeGB*/     16.0f,
-        /*speedMph*/     0.0f,
-        /*distanceMiles*/0.0f,
-        /*bgSyncActive*/ false,
-        /*recordsSynced*/0,
+        /*satellites*/        8,
+        /*elapsedSec*/        0,
+        /*sdFreeGB*/          16.0f,
+        /*speedMph*/          0.0f,
+        /*distanceMiles*/     0.0f,
         imuOk,
         gpsOk,
+        sdOk,
+        sdLoggingDisabled,
         voltage
     );
 }
@@ -56,50 +58,73 @@ void tearDown() {}
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-void test_both_sensors_ok_shows_sync_info() {
+void test_both_sensors_ok_no_fail_banner() {
     callMainScreen(/*imuOk*/true, /*gpsOk*/true);
-    const char* row3 = U8G2::drawnAtY(ROW3_Y);
-    TEST_ASSERT_NOT_NULL(row3);
-    TEST_ASSERT_NULL(strstr(row3, "FAIL"));
-    TEST_ASSERT_NOT_NULL(strstr(row3, "SYNC"));
+    TEST_ASSERT_FALSE(U8G2::drawnContains("FAIL"));
 }
 
 void test_imu_fail_shows_warning() {
     callMainScreen(/*imuOk*/false, /*gpsOk*/true);
-    const char* row3 = U8G2::drawnAtY(ROW3_Y);
-    TEST_ASSERT_NOT_NULL(row3);
-    TEST_ASSERT_NOT_NULL(strstr(row3, "FAIL"));
-    TEST_ASSERT_NOT_NULL(strstr(row3, "IMU"));
+    const char* banner = U8G2::drawnAtY(FAIL_BANNER_Y);
+    TEST_ASSERT_NOT_NULL(banner);
+    TEST_ASSERT_NOT_NULL(strstr(banner, "FAIL"));
+    TEST_ASSERT_NOT_NULL(strstr(banner, "IMU"));
 }
 
 void test_gps_fail_shows_warning() {
     callMainScreen(/*imuOk*/true, /*gpsOk*/false);
-    const char* row3 = U8G2::drawnAtY(ROW3_Y);
-    TEST_ASSERT_NOT_NULL(row3);
-    TEST_ASSERT_NOT_NULL(strstr(row3, "FAIL"));
-    TEST_ASSERT_NOT_NULL(strstr(row3, "GPS"));
+    const char* banner = U8G2::drawnAtY(FAIL_BANNER_Y);
+    TEST_ASSERT_NOT_NULL(banner);
+    TEST_ASSERT_NOT_NULL(strstr(banner, "FAIL"));
+    TEST_ASSERT_NOT_NULL(strstr(banner, "GPS"));
 }
 
 void test_both_fail_shows_both_warnings() {
     callMainScreen(/*imuOk*/false, /*gpsOk*/false);
-    const char* row3 = U8G2::drawnAtY(ROW3_Y);
-    TEST_ASSERT_NOT_NULL(row3);
-    TEST_ASSERT_NOT_NULL(strstr(row3, "GPS"));
-    TEST_ASSERT_NOT_NULL(strstr(row3, "IMU"));
+    const char* banner = U8G2::drawnAtY(FAIL_BANNER_Y);
+    TEST_ASSERT_NOT_NULL(banner);
+    TEST_ASSERT_NOT_NULL(strstr(banner, "GPS"));
+    TEST_ASSERT_NOT_NULL(strstr(banner, "IMU"));
 }
 
 void test_imu_fail_does_not_show_gps_warning() {
     callMainScreen(/*imuOk*/false, /*gpsOk*/true);
-    const char* row3 = U8G2::drawnAtY(ROW3_Y);
-    TEST_ASSERT_NOT_NULL(row3);
-    TEST_ASSERT_NULL(strstr(row3, "GPS"));
+    const char* banner = U8G2::drawnAtY(FAIL_BANNER_Y);
+    TEST_ASSERT_NOT_NULL(banner);
+    TEST_ASSERT_NULL(strstr(banner, "GPS"));
 }
 
 void test_gps_fail_does_not_show_imu_warning() {
     callMainScreen(/*imuOk*/true, /*gpsOk*/false);
-    const char* row3 = U8G2::drawnAtY(ROW3_Y);
-    TEST_ASSERT_NOT_NULL(row3);
-    TEST_ASSERT_NULL(strstr(row3, "IMU"));
+    const char* banner = U8G2::drawnAtY(FAIL_BANNER_Y);
+    TEST_ASSERT_NOT_NULL(banner);
+    TEST_ASSERT_NULL(strstr(banner, "IMU"));
+}
+
+void test_sd_not_detected_shows_no_sd() {
+    callMainScreen(/*imuOk*/true, /*gpsOk*/true, /*sdOk*/false);
+    const char* banner = U8G2::drawnAtY(FAIL_BANNER_Y);
+    TEST_ASSERT_NOT_NULL(banner);
+    TEST_ASSERT_NOT_NULL(strstr(banner, "NO SD"));
+}
+
+void test_sd_logging_disabled_shows_sd_err() {
+    callMainScreen(/*imuOk*/true, /*gpsOk*/true, /*sdOk*/true, /*sdLoggingDisabled*/true);
+    const char* banner = U8G2::drawnAtY(FAIL_BANNER_Y);
+    TEST_ASSERT_NOT_NULL(banner);
+    TEST_ASSERT_NOT_NULL(strstr(banner, "SD ERR"));
+}
+
+void test_sd_logging_disabled_does_not_show_no_sd() {
+    callMainScreen(/*imuOk*/true, /*gpsOk*/true, /*sdOk*/true, /*sdLoggingDisabled*/true);
+    const char* banner = U8G2::drawnAtY(FAIL_BANNER_Y);
+    TEST_ASSERT_NOT_NULL(banner);
+    TEST_ASSERT_NULL(strstr(banner, "NO SD"));
+}
+
+void test_all_ok_no_fail_banner() {
+    callMainScreen(/*imuOk*/true, /*gpsOk*/true, /*sdOk*/true, /*sdLoggingDisabled*/false);
+    TEST_ASSERT_FALSE(U8G2::drawnContains("FAIL"));
 }
 
 void test_error_screen_shows_message() {
@@ -113,9 +138,8 @@ void test_error_screen_shows_error_badge() {
 }
 
 void test_main_screen_shows_voltage() {
-    callMainScreen(/*imuOk*/true, /*gpsOk*/true, /*voltage*/5.1f);
-    // Row 4 (y=60) should contain the voltage string
-    const char* row4 = U8G2::drawnAtY(60);
+    callMainScreen(/*imuOk*/true, /*gpsOk*/true, /*sdOk*/true, /*sdLoggingDisabled*/false, /*voltage*/5.1f);
+    const char* row4 = U8G2::drawnAtY(ROW4_Y_OK);
     TEST_ASSERT_NOT_NULL(row4);
     TEST_ASSERT_NOT_NULL(strstr(row4, "5.1V"));
 }
@@ -151,12 +175,16 @@ void test_display_main_screen_returns_early_when_disabled() {
 
 int main(int /*argc*/, char** /*argv*/) {
     UNITY_BEGIN();
-    RUN_TEST(test_both_sensors_ok_shows_sync_info);
+    RUN_TEST(test_both_sensors_ok_no_fail_banner);
     RUN_TEST(test_imu_fail_shows_warning);
     RUN_TEST(test_gps_fail_shows_warning);
     RUN_TEST(test_both_fail_shows_both_warnings);
     RUN_TEST(test_imu_fail_does_not_show_gps_warning);
     RUN_TEST(test_gps_fail_does_not_show_imu_warning);
+    RUN_TEST(test_sd_not_detected_shows_no_sd);
+    RUN_TEST(test_sd_logging_disabled_shows_sd_err);
+    RUN_TEST(test_sd_logging_disabled_does_not_show_no_sd);
+    RUN_TEST(test_all_ok_no_fail_banner);
     RUN_TEST(test_error_screen_shows_message);
     RUN_TEST(test_error_screen_shows_error_badge);
     RUN_TEST(test_main_screen_shows_voltage);

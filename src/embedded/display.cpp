@@ -19,17 +19,14 @@ enum IncrementalScreen {
 
 struct MainScreenState {
     int satellites;
-    int fixType;
     unsigned long elapsedSec;
-    int syncedCount;
-    int pendingCount;
     float sdFreeGB;
     float speedMph;
     float distanceMiles;
-    bool bgSyncActive;
-    uint32_t recordsSynced;
     bool imuOk;
     bool gpsOk;
+    bool sdOk;
+    bool sdLoggingDisabled;
     float inputVoltage;
 };
 
@@ -44,25 +41,21 @@ static IncrementalFrameState activeFrame;
 static bool hasPendingFrame = false;
 static bool renderInProgress = false;
 
-static MainScreenState makeMainScreenState(int satellites, int fixType, unsigned long elapsedSec,
-                                           int syncedCount, int pendingCount, float sdFreeGB,
-                                           float speedMph, float distanceMiles,
-                                           bool bgSyncActive, uint32_t recordsSynced,
+static MainScreenState makeMainScreenState(int satellites, unsigned long elapsedSec,
+                                           float sdFreeGB, float speedMph, float distanceMiles,
                                            bool imuOk, bool gpsOk,
+                                           bool sdOk, bool sdLoggingDisabled,
                                            float inputVoltage) {
     MainScreenState state;
     state.satellites = satellites;
-    state.fixType = fixType;
     state.elapsedSec = elapsedSec;
-    state.syncedCount = syncedCount;
-    state.pendingCount = pendingCount;
     state.sdFreeGB = sdFreeGB;
     state.speedMph = speedMph;
     state.distanceMiles = distanceMiles;
-    state.bgSyncActive = bgSyncActive;
-    state.recordsSynced = recordsSynced;
     state.imuOk = imuOk;
     state.gpsOk = gpsOk;
+    state.sdOk = sdOk;
+    state.sdLoggingDisabled = sdLoggingDisabled;
     state.inputVoltage = inputVoltage;
     return state;
 }
@@ -75,47 +68,58 @@ static IncrementalFrameState makeEmptyFrame() {
 }
 
 static void drawMainScreenFrame(const MainScreenState &state) {
-    u8g2.setFont(u8g2_font_helvB14_tr);
-    char satBuf[8];
-    snprintf(satBuf, sizeof(satBuf), "%d", state.satellites);
-    u8g2.drawStr(0, 15, satBuf);
+    bool anyFail = !state.gpsOk || !state.imuOk || !state.sdOk || state.sdLoggingDisabled;
 
+    if (anyFail) {
+        char failStr[32];
+        snprintf(failStr, sizeof(failStr), "FAIL:%s%s%s%s",
+                 !state.gpsOk                            ? " GPS"    : "",
+                 !state.imuOk                            ? " IMU"    : "",
+                 !state.sdOk                             ? " NO SD"  : "",
+                 (state.sdOk && state.sdLoggingDisabled) ? " SD ERR" : "");
+        u8g2.setFont(u8g2_font_helvB08_tr);
+        u8g2.setDrawColor(1);
+        u8g2.drawBox(0, 0, 128, 14);
+        u8g2.setDrawColor(0);
+        int fw = u8g2.getStrWidth(failStr);
+        u8g2.drawStr((128 - fw) / 2, 11, failStr);
+        u8g2.setDrawColor(1);
+    }
+
+    int yRow1  = anyFail ? 26 : 12;
+    int ySpeed = anyFail ? 48 : 40;
+    int yRow4  = anyFail ? 60 : 56;
+
+    // Row 1: satellites, REC disc, elapsed time
     u8g2.setFont(u8g2_font_helvR08_tr);
-    u8g2.drawStr(u8g2.getStrWidth(satBuf) + 4, 10, "SAT");
-
-    const char *fixStr = (state.fixType == 3) ? "[3D]" : (state.fixType == 2) ? "[2D]" : "[--]";
-    u8g2.drawStr(100, 10, fixStr);
-
-    u8g2.drawDisc(4, 26, 3);
-    u8g2.drawStr(12, 29, "REC");
-
+    char satBuf[12];
+    snprintf(satBuf, sizeof(satBuf), "%d SAT", state.satellites);
+    u8g2.drawStr(0, yRow1, satBuf);
+    u8g2.drawDisc(68, yRow1 - 3, 3);
     char timeBuf[12];
     unsigned long h = state.elapsedSec / 3600;
     unsigned long m = (state.elapsedSec % 3600) / 60;
     unsigned long s = state.elapsedSec % 60;
     snprintf(timeBuf, sizeof(timeBuf), "%02lu:%02lu:%02lu", h, m, s);
-    u8g2.drawStr(76, 29, timeBuf);
+    u8g2.drawStr(76, yRow1, timeBuf);
 
-    char row3Buf[28];
-    if (!state.imuOk || !state.gpsOk) {
-        snprintf(row3Buf, sizeof(row3Buf), "FAIL:%s%s",
-                 !state.gpsOk ? " GPS" : "",
-                 !state.imuOk ? " IMU" : "");
-    } else if (state.bgSyncActive) {
-        if (state.recordsSynced >= 1000) {
-            snprintf(row3Buf, sizeof(row3Buf), "SYNCING... %uk rec", (unsigned)(state.recordsSynced / 1000));
-        } else {
-            snprintf(row3Buf, sizeof(row3Buf), "SYNCING...");
-        }
-    } else {
-        snprintf(row3Buf, sizeof(row3Buf), "SYNC %d done %d left", state.syncedCount, state.pendingCount);
-    }
-    u8g2.drawStr(0, 44, row3Buf);
+    // Row 2: speed (large font)
+    char speedBuf[12];
+    snprintf(speedBuf, sizeof(speedBuf), "%d mph", (int)state.speedMph);
+    u8g2.setFont(!anyFail ? u8g2_font_helvB24_tr : u8g2_font_helvB18_tr);
+    u8g2.drawStr(0, ySpeed, speedBuf);
 
+    // Row 4: distance, voltage; SD warning only when < 1 GB
+    u8g2.setFont(u8g2_font_helvR08_tr);
     char row4Buf[32];
-    snprintf(row4Buf, sizeof(row4Buf), "%.1fV SD%.1fG %dmph %dmi",
-             state.inputVoltage, state.sdFreeGB, (int)state.speedMph, (int)state.distanceMiles);
-    u8g2.drawStr(0, 60, row4Buf);
+    if (state.sdFreeGB < 1.0f) {
+        snprintf(row4Buf, sizeof(row4Buf), "%.1fmi  %.1fV  SD LOW",
+                 state.distanceMiles, state.inputVoltage);
+    } else {
+        snprintf(row4Buf, sizeof(row4Buf), "%.1fmi  %.1fV",
+                 state.distanceMiles, state.inputVoltage);
+    }
+    u8g2.drawStr(0, yRow4, row4Buf);
 }
 
 static void drawNoFixFrame(int satellites) {
@@ -153,11 +157,13 @@ static void renderBlocking(void (*drawFn)()) {
     } while (u8g2.nextPage());
 }
 
+static const char *bootSplashDeviceId = "";
+
 static void renderBootSplashFrame() {
-    u8g2.setFont(u8g2_font_helvB12_tr);
-    u8g2.drawStr(10, 28, "GPS Logger");
+    u8g2.setFont(u8g2_font_helvB18_tr);
+    u8g2.drawStr(10, 28, "sector");
     u8g2.setFont(u8g2_font_helvR08_tr);
-    u8g2.drawStr(30, 48, "Booting...");
+    u8g2.drawStr(10, 44, bootSplashDeviceId);
 }
 
 static const char *bootSyncWifiStatus = nullptr;
@@ -307,26 +313,22 @@ bool serviceDisplay() {
     return true;
 }
 
-void displayBootSplash() {
+void displayBootSplash(const char *deviceId) {
     if (!displayEnabled) return;
+    if (deviceId && deviceId[0]) bootSplashDeviceId = deviceId;
     renderBlocking(renderBootSplashFrame);
 }
 
-void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
-                       int syncedCount, int pendingCount, float sdFreeGB,
+void displayMainScreen(int satellites, unsigned long elapsedSec, float sdFreeGB,
                        float speedMph, float distanceMiles,
-                       bool bgSyncActive, uint32_t recordsSynced,
                        bool imuOk, bool gpsOk,
-                       float inputVoltage) {
+                       bool sdOk, bool sdLoggingDisabled, float inputVoltage) {
     if (!displayOk || !displayEnabled) return;
 
     MainScreenState state = makeMainScreenState(
-        satellites, fixType, elapsedSec,
-        syncedCount, pendingCount, sdFreeGB,
+        satellites, elapsedSec, sdFreeGB,
         speedMph, distanceMiles,
-        bgSyncActive, recordsSynced,
-        imuOk, gpsOk,
-        inputVoltage
+        imuOk, gpsOk, sdOk, sdLoggingDisabled, inputVoltage
     );
 
     activeFrame.screen = SCREEN_MAIN;
@@ -334,23 +336,18 @@ void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
     renderBlocking(drawActiveIncrementalFrame);
 }
 
-void queueDisplayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
-                            int syncedCount, int pendingCount, float sdFreeGB,
+void queueDisplayMainScreen(int satellites, unsigned long elapsedSec, float sdFreeGB,
                             float speedMph, float distanceMiles,
-                            bool bgSyncActive, uint32_t recordsSynced,
                             bool imuOk, bool gpsOk,
-                            float inputVoltage) {
+                            bool sdOk, bool sdLoggingDisabled, float inputVoltage) {
     if (!displayOk || !displayEnabled) return;
 
     IncrementalFrameState frame = makeEmptyFrame();
     frame.screen = SCREEN_MAIN;
     frame.main = makeMainScreenState(
-        satellites, fixType, elapsedSec,
-        syncedCount, pendingCount, sdFreeGB,
+        satellites, elapsedSec, sdFreeGB,
         speedMph, distanceMiles,
-        bgSyncActive, recordsSynced,
-        imuOk, gpsOk,
-        inputVoltage
+        imuOk, gpsOk, sdOk, sdLoggingDisabled, inputVoltage
     );
     queueFrame(frame);
 }

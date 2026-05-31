@@ -30,6 +30,7 @@ queue = "sector-upload-ingest"
 queue = "sector-upload-ingest"
 max_batch_size = 1
 max_batch_timeout = 1
+max_concurrency = 2
 
 # Secrets — set via `wrangler secret put` (never add values here):
 #   R2_ACCOUNT_ID        — Cloudflare account ID used for direct R2 presigned URLs

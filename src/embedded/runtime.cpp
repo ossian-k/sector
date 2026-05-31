@@ -296,23 +296,19 @@ static void handlePerSecondTasks(HardwareState &hardware,
     updateSpeedBands(gps.speed_mph);
 
     if (hardware.displayAvailable) {
-        const int unsyncedFiles = 0;
         const float freeSpaceGb = hardware.sdAvailable ? hardware.cachedSDFreeSpaceGb : 0.0f;
         if (hardware.gpsFixAcquired || gps.gps_valid) {
             const TripMetrics &m = getCurrentMetrics();
             queueDisplayMainScreen(
                 gps.satellites,
-                gps.fix_type,
                 getLoggingElapsedSec(),
-                recordsSyncedToday,
-                unsyncedFiles,
                 freeSpaceGb,
                 gps.speed_mph,
                 m.total_distance_miles,
-                backgroundSyncActive,
-                recordsSyncedToday,
                 hardware.imuAvailable,
                 hardware.gpsAvailable,
+                hardware.sdAvailable,
+                hardware.sdLoggingDisabledForSession,
                 readVoltage()
             );
         } else {

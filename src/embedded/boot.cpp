@@ -119,9 +119,7 @@ static void initI2CAndDisplay(HardwareState &hardware) {
 #else
     hardware.displayAvailable = initDisplay();
     if (hardware.displayAvailable) {
-        if (displayEnabled) {
-            displayBootSplash();
-        } else {
+        if (!displayEnabled) {
             setDisplayPower(false);
         }
         Serial.println("OLED OK");
@@ -272,6 +270,10 @@ static void runBootWifiSync(const ProvisioningState &provisioning,
         Serial.printf("Stored WiFi %u: %s\n",
                       static_cast<unsigned int>(i + 1),
                       provisioning.wifiNetworks[i].ssid.c_str());
+    }
+
+    if (hardware.displayAvailable) {
+        displayBootSync("searching...", "", 0, 0);
     }
 
     String connectedSSID;
@@ -481,6 +483,9 @@ void run(AppState &state) {
 
     initI2CAndDisplay(state.hardware);
     loadProvisioning(state.provisioning);
+    if (state.hardware.displayAvailable && displayEnabled) {
+        displayBootSplash(state.provisioning.deviceId.c_str());
+    }
     deriveDeviceMac(state.provisioning);
     initEncryptionOrFail(state.provisioning, state.hardware);
     initPowerOrFail(state.hardware);

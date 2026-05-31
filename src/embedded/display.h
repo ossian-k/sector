@@ -21,28 +21,24 @@ extern bool displayEnabled;
 bool initDisplay();
 bool setDisplayPower(bool enabled);
 
-// Show boot splash screen
-void displayBootSplash();
+// Show boot splash screen. Pass deviceId once provisioning is loaded to show it.
+void displayBootSplash(const char *deviceId = "");
 
 // Advance one incremental OLED update step. Returns true if work was done.
 bool serviceDisplay();
 
-// State 1 — Main screen: satellites, REC, sync status, SD free space, speed, distance, voltage
-// bgSyncActive: true = show "SYNCING... Nk rec"; false = show "SYNC X done Y left"
-void displayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
-                       int syncedCount, int pendingCount, float sdFreeGB,
+// State 1 — Main screen: satellites, REC, speed (large), distance, voltage.
+// Persistent inverted failure banner shown for any of: !imuOk, !gpsOk, !sdOk, sdLoggingDisabled.
+void displayMainScreen(int satellites, unsigned long elapsedSec, float sdFreeGB,
                        float speedMph, float distanceMiles,
-                       bool bgSyncActive, uint32_t recordsSynced,
                        bool imuOk, bool gpsOk,
-                       float inputVoltage);
+                       bool sdOk, bool sdLoggingDisabled, float inputVoltage);
 
 // Queue a main-screen redraw and let serviceDisplay() flush it incrementally.
-void queueDisplayMainScreen(int satellites, int fixType, unsigned long elapsedSec,
-                            int syncedCount, int pendingCount, float sdFreeGB,
+void queueDisplayMainScreen(int satellites, unsigned long elapsedSec, float sdFreeGB,
                             float speedMph, float distanceMiles,
-                            bool bgSyncActive, uint32_t recordsSynced,
                             bool imuOk, bool gpsOk,
-                            float inputVoltage);
+                            bool sdOk, bool sdLoggingDisabled, float inputVoltage);
 
 // State 2 — Boot sync screen: WiFi status, current file, progress
 void displayBootSync(const char *wifiStatus, const char *currentFile,

@@ -1,7 +1,7 @@
 import { createMotherDuckClient } from "./motherduck.js";
 
 const GPS_LOGS_BATCH_SIZE = 5000;
-const GPS_LOGS_INSERT_CHUNK = 5000;
+const GPS_LOGS_INSERT_CHUNK = 500;
 const DEVICES_INSERT_CHUNK = 500;
 const CPU_LIMIT_MS = 200_000;
 const DEBOUNCE_DELAY_SECONDS = 60;
@@ -64,13 +64,20 @@ export async function handleSyncWakeup(env) {
   const client = createMotherDuckClient(env);
   try {
     const start = Date.now();
+    console.log("MotherDuck: connecting");
     await client.connect();
+    console.log("MotherDuck: syncing devices");
     await syncDevices(env.DB, client, start);
+    console.log("MotherDuck: syncing gps_logs");
     const gpsLogsPaused = await syncGpsLogs(env.DB, client, start);
     if (pendingScopes.length > 0) {
+      console.log("MotherDuck: rebuilding trip_metrics");
       await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
+      console.log("MotherDuck: rebuilding corners_detected");
       await client.query(`CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected()`);
+      console.log("MotherDuck: rebuilding corners_matched");
       await client.query(`CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched()`);
+      console.log("MotherDuck: rebuilding gps_tracks_display");
       await client.query(`CREATE OR REPLACE TABLE gps_tracks_display AS SELECT * FROM gps_tracks_display()`);
       await markDirtyScopesProcessed(env.DB, pendingScopes);
     }

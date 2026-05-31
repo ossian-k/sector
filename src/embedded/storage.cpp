@@ -372,21 +372,23 @@ bool initSD() {
     // complete the card's internal power-on reset. The Arduino SD library
     // skips this when the SPI bus is pre-initialised with custom pins, causing
     // init failures on cards whose power-on reset tolerance has degraded with
-    // age. We send 80 clocks (10 × 0xFF) then CMD0 to put the card cleanly
-    // into SPI mode before handing off to SD.begin().
+    // age. We retry CMD0 up to 10 times to tolerate marginal contacts.
     {
-        spiSD.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
-        for (int i = 0; i < 10; i++) spiSD.transfer(0xFF);
-        digitalWrite(SD_CS_PIN, LOW);
-        uint8_t cmd0[] = { 0x40, 0x00, 0x00, 0x00, 0x00, 0x95 };
-        for (uint8_t b : cmd0) spiSD.transfer(b);
         uint8_t r1 = 0xFF;
-        for (int i = 0; i < 8 && r1 == 0xFF; i++) r1 = spiSD.transfer(0xFF);
-        digitalWrite(SD_CS_PIN, HIGH);
-        spiSD.transfer(0xFF);
-        spiSD.endTransaction();
+        for (int attempt = 0; attempt < 10 && r1 == 0xFF; attempt++) {
+            if (attempt > 0) delay(50);
+            spiSD.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
+            for (int i = 0; i < 10; i++) spiSD.transfer(0xFF);
+            digitalWrite(SD_CS_PIN, LOW);
+            uint8_t cmd0[] = { 0x40, 0x00, 0x00, 0x00, 0x00, 0x95 };
+            for (uint8_t b : cmd0) spiSD.transfer(b);
+            for (int i = 0; i < 8 && r1 == 0xFF; i++) r1 = spiSD.transfer(0xFF);
+            digitalWrite(SD_CS_PIN, HIGH);
+            spiSD.transfer(0xFF);
+            spiSD.endTransaction();
+        }
         if (r1 == 0xFF) {
-            Serial.println("SD pre-init: no CMD0 response (card absent or open circuit)");
+            Serial.println("SD pre-init: no CMD0 response after 10 attempts (card absent or open circuit)");
             return false;
         }
         Serial.printf("SD pre-init: CMD0 R1=0x%02X\n", r1);
