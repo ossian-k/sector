@@ -395,6 +395,39 @@ export async function handleSyncCommit(request, env) {
   return json({ committed });
 }
 
+async function processUpload(payload, env) {
+  await env.DB.prepare(
+    `UPDATE upload_objects
+        SET ingest_status = 'processing'
+      WHERE device_id = ? AND object_key = ?`
+  ).bind(payload.deviceId, payload.objectKey).run();
+
+  const object = await env.RAW_UPLOADS.get(payload.objectKey);
+  if (!object) {
+    throw new Error("Uploaded object not found in R2");
+  }
+
+  const keyRow = await env.DB.prepare(
+    `SELECT aes_key_hex FROM device_keys WHERE device_id = ?`
+  ).bind(payload.deviceId).first();
+  if (!keyRow?.aes_key_hex) {
+    throw new Error(`Missing device key for ${payload.deviceId}`);
+  }
+
+  const records = await decryptLogObject(await object.arrayBuffer(), keyRow.aes_key_hex);
+  const result = await ingestBinaryRecords(env.DB, payload.deviceId, payload.mac, records);
+
+  await env.DB.prepare(
+    `UPDATE upload_objects
+        SET ingest_status = 'ingested', ingested_row_count = ?
+      WHERE device_id = ? AND object_key = ?`
+  ).bind(result.inserted, payload.deviceId, payload.objectKey).run();
+
+  if (await isSessionComplete(env.DB, payload.deviceId, payload.sessionId)) {
+    await markSessionReadyForSync(env.DB, env.UPLOAD_INGEST_QUEUE, payload.sessionId);
+  }
+}
+
 export async function handleUploadQueue(batch, env) {
   for (const message of batch.messages) {
     const payload = message.body;
@@ -410,38 +443,21 @@ export async function handleUploadQueue(batch, env) {
       continue;
     }
 
+    if (Array.isArray(payload)) {
+      try {
+        for (const item of payload) {
+          await processUpload(item, env);
+        }
+        message.ack();
+      } catch (err) {
+        console.error("batch requeue failed:", err);
+        message.retry();
+      }
+      continue;
+    }
+
     try {
-      await env.DB.prepare(
-        `UPDATE upload_objects
-            SET ingest_status = 'processing'
-          WHERE device_id = ? AND object_key = ?`
-      ).bind(payload.deviceId, payload.objectKey).run();
-
-      const object = await env.RAW_UPLOADS.get(payload.objectKey);
-      if (!object) {
-        throw new Error("Uploaded object not found in R2");
-      }
-
-      const keyRow = await env.DB.prepare(
-        `SELECT aes_key_hex FROM device_keys WHERE device_id = ?`
-      ).bind(payload.deviceId).first();
-      if (!keyRow?.aes_key_hex) {
-        throw new Error(`Missing device key for ${payload.deviceId}`);
-      }
-
-      const records = await decryptLogObject(await object.arrayBuffer(), keyRow.aes_key_hex);
-      const result = await ingestBinaryRecords(env.DB, payload.deviceId, payload.mac, records);
-
-      await env.DB.prepare(
-        `UPDATE upload_objects
-            SET ingest_status = 'ingested', ingested_row_count = ?
-          WHERE device_id = ? AND object_key = ?`
-      ).bind(result.inserted, payload.deviceId, payload.objectKey).run();
-
-      if (await isSessionComplete(env.DB, payload.deviceId, payload.sessionId)) {
-        await markSessionReadyForSync(env.DB, env.UPLOAD_INGEST_QUEUE, payload.sessionId);
-      }
-
+      await processUpload(payload, env);
       message.ack();
     } catch (err) {
       await env.DB.prepare(
