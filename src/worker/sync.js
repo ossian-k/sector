@@ -71,15 +71,19 @@ export async function handleSyncWakeup(env) {
     console.log("MotherDuck: syncing gps_logs");
     const gpsLogsPaused = await syncGpsLogs(env.DB, client, start);
     if (pendingScopes.length > 0) {
-      console.log("MotherDuck: rebuilding trip_metrics");
-      await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
-      console.log("MotherDuck: rebuilding corners_detected");
-      await client.query(`CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected()`);
-      console.log("MotherDuck: rebuilding corners_matched");
-      await client.query(`CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched()`);
-      console.log("MotherDuck: rebuilding gps_tracks_display");
-      await client.query(`CREATE OR REPLACE TABLE gps_tracks_display AS SELECT * FROM gps_tracks_display()`);
-      await markDirtyScopesProcessed(env.DB, pendingScopes);
+      if (gpsLogsPaused) {
+        await releaseDirtyScopes(env.DB, pendingScopes);
+      } else {
+        console.log("MotherDuck: rebuilding trip_metrics");
+        await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
+        console.log("MotherDuck: rebuilding corners_detected");
+        await client.query(`CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected()`);
+        console.log("MotherDuck: rebuilding corners_matched");
+        await client.query(`CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched()`);
+        console.log("MotherDuck: rebuilding gps_tracks_display");
+        await client.query(`CREATE OR REPLACE TABLE gps_tracks_display AS SELECT * FROM gps_tracks_display()`);
+        await markDirtyScopesProcessed(env.DB, pendingScopes);
+      }
     }
     const hasRemaining = await hasPendingDirtyScopes(env.DB);
     await finishWave(env.DB, null);
