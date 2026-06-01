@@ -1,7 +1,7 @@
 import { createMotherDuckClient } from "./motherduck.js";
 
 const GPS_LOGS_BATCH_SIZE = 5000;
-const GPS_LOGS_INSERT_CHUNK = 500;
+const GPS_LOGS_INSERT_CHUNK = 2500;
 const DEVICES_INSERT_CHUNK = 500;
 const CPU_LIMIT_MS = 200_000;
 const DEBOUNCE_DELAY_SECONDS = 60;
@@ -88,8 +88,8 @@ export async function handleSyncWakeup(env) {
     }
   } catch (err) {
     console.error("MotherDuck sync wave failed:", err.message);
-    await releaseDirtyScopes(env.DB, pendingScopes);
-    await failWave(env.DB, err);
+    try { await releaseDirtyScopes(env.DB, pendingScopes); } catch (e) { console.error("releaseDirtyScopes failed:", e.message); }
+    try { await failWave(env.DB, err); } catch (e) { console.error("failWave failed:", e.message); }
   } finally {
     await client.end();
   }
