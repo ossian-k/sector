@@ -154,9 +154,9 @@ void test_write_record_binary_format() {
     // mount_status_bits
     TEST_ASSERT_EQUAL_HEX8(0x0B, b[65]);
 
-    // peak_jerk: 2.5 × 1000 = 2500
+    // peak_jerk: 2.5 × 10 = 25
     int16_t peak_jerk = (int16_t)((uint16_t)b[66] | ((uint16_t)b[67] << 8));
-    TEST_ASSERT_EQUAL(2500, peak_jerk);
+    TEST_ASSERT_EQUAL(25, peak_jerk);
 }
 
 void test_write_record_preserves_missing_hdop_sentinel() {

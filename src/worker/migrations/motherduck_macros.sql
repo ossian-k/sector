@@ -30,19 +30,19 @@ ordered AS (
     speed,
     gps_valid,
     max_g_force,
-    max_lateral_g,
+    ABS(corrected_lateral_g)         AS max_lateral_g,
     peak_jerk,
-    longitudinal_g,
-    lateral_g,
+    corrected_longitudinal_g         AS longitudinal_g,
+    corrected_lateral_g              AS lateral_g,
     LAG(timestamp::TIMESTAMP) OVER w AS prev_ts,
     LAG(latitude)             OVER w AS prev_lat,
     LAG(longitude)            OVER w AS prev_lon,
     LAG(speed)                OVER w AS prev_speed,
     LAG(gps_valid)            OVER w AS prev_gps_valid,
     LAG(max_g_force)          OVER w AS prev_max_g_force,
-    LAG(longitudinal_g)       OVER w AS prev_longitudinal_g,
-    LAG(lateral_g)            OVER w AS prev_lateral_g
-  FROM gps_logs
+    LAG(corrected_longitudinal_g) OVER w AS prev_longitudinal_g,
+    LAG(corrected_lateral_g)      OVER w AS prev_lateral_g
+  FROM gps_logs_corrected
   WINDOW w AS (
     PARTITION BY device_id, timestamp::DATE
     ORDER BY timestamp::TIMESTAMP, seq, id
@@ -288,16 +288,16 @@ base AS (
     longitude,
     speed,
     heading,
-    lateral_g,
-    longitudinal_g,
+    corrected_lateral_g                               AS lateral_g,
+    corrected_longitudinal_g                          AS longitudinal_g,
     CASE
-      WHEN longitudinal_g < 0 THEN ABS(longitudinal_g)
+      WHEN corrected_longitudinal_g < 0 THEN ABS(corrected_longitudinal_g)
       ELSE 0
     END                                               AS braking_g,
-    max_lateral_g,
+    ABS(corrected_lateral_g)                          AS max_lateral_g,
     yaw_rate_dps,
     LAG(heading) OVER w                               AS prev_heading
-  FROM gps_logs
+  FROM gps_logs_corrected
   CROSS JOIN settings s
   WHERE gps_valid = 1
     AND speed > s.min_speed_mph
@@ -507,9 +507,8 @@ CREATE OR REPLACE MACRO corners_matched() AS TABLE
 WITH RECURSIVE
 settings AS (
   SELECT
-    40 AS max_apex_dist_m,
-    2 AS max_sequence_delta,
-    2 AS min_cars_required
+    50 AS max_apex_dist_m,
+    2  AS min_cars_required
 ),
 
 nodes AS (
@@ -532,8 +531,7 @@ candidate_links AS (
       POWER(SIN(RADIANS(COALESCE(b.apex_lat, b.lat) - COALESCE(a.apex_lat, a.lat)) / 2), 2) +
       COS(RADIANS(COALESCE(a.apex_lat, a.lat))) * COS(RADIANS(COALESCE(b.apex_lat, b.lat))) *
       POWER(SIN(RADIANS(COALESCE(b.apex_lon, b.lon) - COALESCE(a.apex_lon, a.lon)) / 2), 2)
-    ))                                               AS apex_dist_m,
-    ABS(a.route_corner_index - b.route_corner_index) AS sequence_delta
+    ))                                               AS apex_dist_m
   FROM nodes a
   JOIN nodes b
     ON  a.date           = b.date
@@ -545,8 +543,7 @@ valid_links AS (
   SELECT *
   FROM candidate_links
   CROSS JOIN settings s
-  WHERE apex_dist_m    <= s.max_apex_dist_m
-    AND sequence_delta <= s.max_sequence_delta
+  WHERE apex_dist_m <= s.max_apex_dist_m
 ),
 
 edges AS (
@@ -745,7 +742,11 @@ ORDER BY date, canonical_corner_number, device_id;
 -- Perpendicular distance is computed in metric space: longitude differences
 -- are scaled by cos(avg_lat) before the cross-product, matching the effect
 -- of ST_Transform→EPSG:3857.  Tolerance is in metres.
--- Consecutive duplicate coordinates are stripped first (ST_RemoveRepeatedPoints).
+-- Consecutive duplicate coordinates are stripped first, then the stream is
+-- subsampled to every 3rd point before RDP (~3.3 Hz effective) to keep
+-- query time within MotherDuck's pg-wire connection window.
+-- NOTE: ST_Simplify cannot be used here — MotherDuck blocks spatial extension
+-- autoinstall over the pg wire protocol used by the Cloudflare Worker.
 CREATE OR REPLACE MACRO gps_tracks_display() AS TABLE
 WITH RECURSIVE
 settings AS (
@@ -770,7 +771,8 @@ raw_pts AS (
     AND COALESCE(speed, 0.0) > min_speed_mph
 ),
 
--- Strip consecutive duplicate coordinates
+-- Strip consecutive duplicate coordinates, then subsample to every 3rd point
+-- before RDP to bound query time (~9x speedup, negligible display difference).
 pts AS (
   SELECT
     device_id, date, lon, lat, raw_count,
@@ -778,10 +780,12 @@ pts AS (
   FROM (
     SELECT *,
       LAG(lon) OVER (PARTITION BY device_id, date ORDER BY ts, seq, id) AS prev_lon,
-      LAG(lat) OVER (PARTITION BY device_id, date ORDER BY ts, seq, id) AS prev_lat
+      LAG(lat) OVER (PARTITION BY device_id, date ORDER BY ts, seq, id) AS prev_lat,
+      ROW_NUMBER() OVER (PARTITION BY device_id, date ORDER BY ts, seq, id) AS raw_rn
     FROM raw_pts
   )
-  WHERE prev_lon IS NULL OR lon != prev_lon OR lat != prev_lat
+  WHERE (prev_lon IS NULL OR lon != prev_lon OR lat != prev_lat)
+    AND raw_rn % 3 = 1
 ),
 
 rdp(device_id, date, lo, hi, depth) AS (
@@ -801,10 +805,6 @@ rdp(device_id, date, lo, hi, depth) AS (
     SELECT
       rdp.device_id, rdp.date, rdp.lo, rdp.hi, rdp.depth,
       p.rn AS mid_rn,
-      -- Mercator-equivalent perpendicular distance: matches ST_Simplify on EPSG:3857.
-      -- cos(avg_lat) scales the lon component of the chord denominator but NOT the
-      -- numerator cross-product, producing distances 1/cos(lat) larger than true metric,
-      -- matching the Mercator projection scale factor at that latitude.
       ABS(
         (hi_pt.lon - lo_pt.lon) * (p.lat - lo_pt.lat) -
         (hi_pt.lat - lo_pt.lat) * (p.lon - lo_pt.lon)
@@ -862,6 +862,90 @@ GROUP BY p.device_id, p.date
 HAVING COUNT(*) >= 2
 ORDER BY p.date, p.device_id;
 
+-- ============================================================
+-- Macro 5: gps_logs_corrected
+-- Post-hoc correction for the firmware gravity-nudge bug.
+--
+-- The firmware's roll estimate drifts during driving because
+-- the gravity nudge fires during mild cornering, treating lateral
+-- inertial force as a gravity tilt. This corrupts lateral_g and
+-- longitudinal_g for all sessions.
+--
+-- Correction approach:
+--   1. Gravity bias: per-device-day median of avg_y / avg_x removes
+--      the constant gravity projection from physical mount tilt.
+--   2. Physical yaw: estimated per-device-day from the correlation
+--      between yaw_rate_dps and the raw axes during active turning
+--      (|yaw_rate_dps| > 5 dps). atan2(corr_x, corr_y) gives the
+--      angle of the device's lateral axis relative to the vehicle.
+--   3. Inverse rotation recovers vehicle-frame lateral and longitudinal:
+--        corrected_lateral    =  cos(θ) × (avg_y − bias_y) − sin(θ) × (avg_x − bias_x)
+--        corrected_longitudinal = sin(θ) × (avg_y − bias_y) + cos(θ) × (avg_x − bias_x)
+--
+-- avg_y and avg_x are the raw 10Hz sensor averages logged before
+-- any firmware rotation is applied, so they are unaffected by the bug.
+-- ============================================================
+
+CREATE OR REPLACE MACRO gps_logs_corrected() AS TABLE
+WITH
+
+-- Per-device-day physical yaw from yaw_rate vs raw axis correlation.
+-- Restricted to active-turning records so the regression captures
+-- cornering dynamics rather than noise during straight driving.
+yaw_cal AS (
+  SELECT
+    device_id,
+    timestamp::DATE                                    AS day,
+    DEGREES(ATAN2(
+      CORR(yaw_rate_dps, avg_x),
+      CORR(yaw_rate_dps, avg_y)
+    ))                                                 AS est_yaw_deg
+  FROM gps_logs
+  WHERE avg_y        IS NOT NULL
+    AND avg_x        IS NOT NULL
+    AND yaw_rate_dps IS NOT NULL
+    AND ABS(yaw_rate_dps) > 5
+  GROUP BY device_id, timestamp::DATE
+),
+
+-- Per-device-day gravity bias from median of raw axes.
+-- Median resists skew from route asymmetry (more left vs right turns).
+gravity AS (
+  SELECT
+    device_id,
+    timestamp::DATE                                    AS day,
+    APPROX_QUANTILE(avg_y, 0.5)                        AS bias_y,
+    APPROX_QUANTILE(avg_x, 0.5)                        AS bias_x
+  FROM gps_logs
+  WHERE avg_y IS NOT NULL
+    AND avg_x IS NOT NULL
+  GROUP BY device_id, timestamp::DATE
+)
+
+SELECT
+  g.*,
+  ROUND(yc.est_yaw_deg::NUMERIC,  2)                  AS mount_physical_yaw_deg,
+  ROUND(gb.bias_y::NUMERIC,       4)                  AS gravity_bias_y,
+  ROUND(gb.bias_x::NUMERIC,       4)                  AS gravity_bias_x,
+  ROUND((
+     COS(RADIANS(yc.est_yaw_deg)) * (g.avg_y - gb.bias_y)
+    -SIN(RADIANS(yc.est_yaw_deg)) * (g.avg_x - gb.bias_x)
+  )::NUMERIC, 3)                                      AS corrected_lateral_g,
+  ROUND((
+     SIN(RADIANS(yc.est_yaw_deg)) * (g.avg_y - gb.bias_y)
+    +COS(RADIANS(yc.est_yaw_deg)) * (g.avg_x - gb.bias_x)
+  )::NUMERIC, 3)                                      AS corrected_longitudinal_g
+FROM gps_logs g
+JOIN yaw_cal yc
+  ON  yc.device_id = g.device_id
+  AND yc.day       = g.timestamp::DATE
+JOIN gravity gb
+  ON  gb.device_id = g.device_id
+  AND gb.day       = g.timestamp::DATE
+ORDER BY g.device_id, g.timestamp, g.seq;
+
+
+CREATE OR REPLACE TABLE gps_logs_corrected AS SELECT * FROM gps_logs_corrected();
 CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics();
 CREATE OR REPLACE TABLE corners_detected AS SELECT * FROM corners_detected();
 CREATE OR REPLACE TABLE corners_matched AS SELECT * FROM corners_matched();

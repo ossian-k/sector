@@ -82,8 +82,8 @@ void saveWiFiNetworks(Preferences &preferences, const WiFiCredential *networks, 
     }
 }
 
-void runWiFiProvisioning(Preferences &preferences, String &deviceId, WiFiCredential *networks,
-                         size_t maxNetworks, size_t &networkCount) {
+void runWiFiProvisioning(Preferences &preferences, String &deviceId, String &deviceIdAlt,
+                         WiFiCredential *networks, size_t maxNetworks, size_t &networkCount) {
     Serial.println("\n=== GPS Logger Device Provisioning ===");
     Serial.println("No device configuration found. Please enter the following:\n");
 
@@ -92,6 +92,12 @@ void runWiFiProvisioning(Preferences &preferences, String &deviceId, WiFiCredent
     deviceId = Serial.readStringUntil('\n');
     deviceId.trim();
     Serial.println(deviceId);
+
+    Serial.print("Alt Device ID for driver 2 (press Enter to skip): ");
+    while (!Serial.available()) { delay(10); }
+    deviceIdAlt = Serial.readStringUntil('\n');
+    deviceIdAlt.trim();
+    Serial.println(deviceIdAlt.empty() ? "(skipped)" : deviceIdAlt);
 
     clearWiFiNetworks(networks, maxNetworks, networkCount);
     Serial.printf("Number of WiFi networks to store (1-%d): ", (int)maxNetworks);
@@ -121,8 +127,26 @@ void runWiFiProvisioning(Preferences &preferences, String &deviceId, WiFiCredent
 
     preferences.begin(NVS_NAMESPACE, false);
     preferences.putString(NVS_KEY_DEVICE_ID, deviceId);
+    if (deviceIdAlt.length() > 0) {
+        preferences.putString(NVS_KEY_DEVICE_ID_ALT, deviceIdAlt);
+    }
     saveWiFiNetworks(preferences, networks, networkCount, maxNetworks);
     preferences.end();
 
     Serial.println("\nConfiguration saved to NVS. Continuing boot...\n");
+}
+
+void runAltIdProvisioning(Preferences &preferences, String &deviceIdAlt) {
+    Serial.println("\n=== Driver 2 Setup ===");
+    Serial.print("Alt Device ID for driver 2 (press Enter to skip): ");
+    while (!Serial.available()) { delay(10); }
+    deviceIdAlt = Serial.readStringUntil('\n');
+    deviceIdAlt.trim();
+    Serial.println(deviceIdAlt.empty() ? "(skipped)" : deviceIdAlt);
+    if (deviceIdAlt.length() > 0) {
+        preferences.begin(NVS_NAMESPACE, false);
+        preferences.putString(NVS_KEY_DEVICE_ID_ALT, deviceIdAlt);
+        preferences.end();
+        Serial.println("Alt device ID saved.");
+    }
 }

@@ -1109,6 +1109,7 @@ static bool waitForConnection(unsigned long timeoutMs) {
 enum BackgroundSyncState : uint8_t {
     BG_SYNC_IDLE = 0,
     BG_SYNC_WAIT_STATIONARY,
+    BG_SYNC_WIFI_SCAN,
     BG_SYNC_WIFI_CONNECT,
     BG_SYNC_SESSION_REQUEST,
     BG_SYNC_FILE_OPEN,
@@ -1310,6 +1311,24 @@ static void maybeUpdateStationaryTimer() {
     }
 }
 
+static int pickNetworkFromScan(const WiFiCredential *networks, size_t count) {
+    int n = WiFi.scanComplete();
+    if (n <= 0) return -1;
+    int bestIdx = -1;
+    int bestRssi = INT_MIN;
+    for (int s = 0; s < n; s++) {
+        String visible = WiFi.SSID(s);
+        int rssi = WiFi.RSSI(s);
+        for (size_t i = 0; i < count; i++) {
+            if (networks[i].ssid == visible && rssi > bestRssi) {
+                bestIdx = (int)i;
+                bestRssi = rssi;
+            }
+        }
+    }
+    return bestIdx;
+}
+
 }  // namespace
 
 bool connectWiFi(const WiFiCredential *networks, size_t count, String *connectedSsidOut) {
@@ -1321,17 +1340,26 @@ bool connectWiFi(const WiFiCredential *networks, size_t count, String *connected
     }
 
     WiFi.mode(WIFI_STA);
-    for (size_t i = 0; i < count; i++) {
-        Serial.printf("Trying WiFi: %s\n", networks[i].ssid.c_str());
-        setStatusLedSyncMode();
-        WiFi.disconnect(false);
-        WiFi.begin(networks[i].ssid.c_str(), networks[i].password.c_str());
-        if (waitForConnection(WIFI_CONNECT_TIMEOUT_MS)) {
-            if (connectedSsidOut != nullptr) {
-                *connectedSsidOut = networks[i].ssid;
-            }
-            return true;
+    WiFi.disconnect(false);
+
+    Serial.println("Scanning for WiFi networks...");
+    WiFi.scanNetworks();
+    int idx = pickNetworkFromScan(networks, count);
+    WiFi.scanDelete();
+
+    if (idx < 0) {
+        Serial.println("No known networks in range.");
+        return false;
+    }
+
+    Serial.printf("Connecting to: %s (best signal)\n", networks[idx].ssid.c_str());
+    setStatusLedSyncMode();
+    WiFi.begin(networks[idx].ssid.c_str(), networks[idx].password.c_str());
+    if (waitForConnection(WIFI_CONNECT_TIMEOUT_MS)) {
+        if (connectedSsidOut != nullptr) {
+            *connectedSsidOut = networks[idx].ssid;
         }
+        return true;
     }
 
     return false;
@@ -1379,7 +1407,7 @@ void syncTick() {
     if (gBgSync.networkCount == 0 || !isSDMounted()) return;
     if (sdBusy) return;
 
-    if (gBgSync.state >= BG_SYNC_WIFI_CONNECT && shouldAbortForMovement()) {
+    if (gBgSync.state >= BG_SYNC_WIFI_SCAN && shouldAbortForMovement()) {
         markPendingFailure("aborted_motion");
         startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
         return;
@@ -1405,20 +1433,32 @@ void syncTick() {
                 setBackgroundState(BG_SYNC_IDLE);
                 return;
             }
+            WiFi.mode(WIFI_STA);
+            WiFi.disconnect(false);
+            WiFi.scanNetworks(true);
+            setBackgroundState(BG_SYNC_WIFI_SCAN);
+            return;
+        }
+
+        case BG_SYNC_WIFI_SCAN: {
+            int result = WiFi.scanComplete();
+            if (result == WIFI_SCAN_RUNNING) return;
+
+            int idx = pickNetworkFromScan(gBgSync.networks, gBgSync.networkCount);
+            WiFi.scanDelete();
+
+            if (idx < 0) {
+                startBackoff(backoffMs(SYNC_CONNECT_BACKOFF_S));
+                return;
+            }
+            gBgSync.wifiIndex = (size_t)idx;
             gBgSync.wifiAttemptStarted = false;
-            gBgSync.wifiIndex = 0;
             setBackgroundState(BG_SYNC_WIFI_CONNECT);
             return;
         }
 
         case BG_SYNC_WIFI_CONNECT: {
             if (!gBgSync.wifiAttemptStarted) {
-                if (gBgSync.wifiIndex >= gBgSync.networkCount) {
-                    startBackoff(backoffMs(SYNC_CONNECT_BACKOFF_S));
-                    return;
-                }
-                WiFi.mode(WIFI_STA);
-                WiFi.disconnect(false);
                 WiFi.begin(gBgSync.networks[gBgSync.wifiIndex].ssid.c_str(),
                            gBgSync.networks[gBgSync.wifiIndex].password.c_str());
                 gBgSync.wifiAttemptStarted = true;
@@ -1432,8 +1472,7 @@ void syncTick() {
             }
 
             if ((millis() - gBgSync.stateStartedMs) >= BACKGROUND_SYNC_CONNECT_TIMEOUT_MS) {
-                gBgSync.wifiIndex++;
-                gBgSync.wifiAttemptStarted = false;
+                startBackoff(backoffMs(SYNC_CONNECT_BACKOFF_S));
             }
             return;
         }

@@ -12,6 +12,7 @@ platformio.local.ini
 
 # NVS provisioning — credentials and generated binaries
 provisioning/nvs_*.csv
+!provisioning/nvs_example.csv
 provisioning/*.bin
 
 # Generated ESP-IDF sdkconfig artifacts

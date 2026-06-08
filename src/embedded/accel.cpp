@@ -59,7 +59,8 @@ static constexpr float CALIBRATION_ALPHA = 0.05f;
 static constexpr float GPS_YAW_CORRECTION_ALPHA = 0.10f;
 static constexpr float MAX_ACCEL_TRUST_DEVIATION_G = 0.15f;
 static constexpr float MAX_STATIONARY_GYRO_DPS = 2.0f;
-static constexpr float MAX_GRAVITY_NUDGE_GYRO_DPS = 5.0f;
+static constexpr float MAX_GRAVITY_NUDGE_GYRO_DPS = 1.0f;
+static constexpr float MAX_GRAVITY_NUDGE_INERTIAL_G = 0.04f;
 static constexpr float YAW_ALIGNMENT_MAX_RATE_DPS = 5.0f;
 static constexpr float YAW_ALIGNMENT_MAX_LATERAL_G = 0.08f;
 static constexpr float YAW_ALIGNMENT_MAX_LONGITUDINAL_G = 0.15f;
@@ -72,7 +73,6 @@ static constexpr float DYNAMIC_FREEZE_EXIT_YAW_DPS = 5.0f;
 static constexpr int DYNAMIC_FREEZE_EXIT_SUMMARIES = 20;  // 2s at 10Hz summaries
 static constexpr float MAX_MOUNT_TILT_RAD = 0.78539816339f;  // 45 degrees
 static constexpr float GRAVITY_RESIDUAL_REINIT_G = 0.15f;
-static constexpr float YAW_RESIDUAL_REINIT_DEG = 15.0f;
 static constexpr float DEG_TO_RAD_F = 0.01745329251994329577f;
 static constexpr float RAD_TO_DEG_F = 57.295779513082320876f;
 static constexpr float DEFAULT_SAMPLE_DT_S = 1.0f / ACCEL_SAMPLE_RATE_HZ;
@@ -279,7 +279,8 @@ static bool isYawCalibrationEligible(const AccelSummary &summary, bool gpsValid,
 static bool isDynamicFreezeTrigger(const AccelSummary &summary) {
     return fabsf(summary.lateral_g) > DYNAMIC_FREEZE_ENTER_LATERAL_G ||
            fabsf(summary.longitudinal_g) > DYNAMIC_FREEZE_ENTER_LONGITUDINAL_G ||
-           fabsf(summary.yaw_rate_dps) > DYNAMIC_FREEZE_ENTER_YAW_DPS;
+           fabsf(summary.yaw_rate_dps) > DYNAMIC_FREEZE_ENTER_YAW_DPS ||
+           summary.rms_vibration > CALIBRATION_MAX_RMS_VIBRATION_G;
 }
 
 static bool isDynamicFreezeCalm(const AccelSummary &summary) {
@@ -415,13 +416,14 @@ AccelSummary computeAccelSummary(bool gpsValid, float speedMph, float gpsHeading
     float sumGx = 0.0f, sumGy = 0.0f, sumGz = 0.0f;
     float maxJerk = 0.0f;
     bool hasPrevG = false;
-    float prevTotalG = 0.0f;
+    float prevHorizG = 0.0f;
 
     for (int i = 0; i < sampleCount; i++) {
         const float ax = sampleBuffer[i].x;
         const float ay = sampleBuffer[i].y;
         const float az = sampleBuffer[i].z;
-        const float totalG = sqrtf(ax * ax + ay * ay + az * az);
+        const float totalG  = sqrtf(ax * ax + ay * ay + az * az);
+        const float horizG  = sqrtf(ax * ax + ay * ay);
 
         if (totalG > maxG) maxG = totalG;
         sumG += totalG;
@@ -437,10 +439,10 @@ AccelSummary computeAccelSummary(bool gpsValid, float speedMph, float gpsHeading
         if (hasPrevG) {
             uint32_t dtMs = sampleBuffer[i].ts - sampleBuffer[i - 1].ts;
             if (dtMs == 0) dtMs = (uint32_t)(DEFAULT_SAMPLE_DT_S * 1000.0f);
-            float jerk = fabsf(totalG - prevTotalG) / (dtMs / 1000.0f);
+            float jerk = fabsf(horizG - prevHorizG) / (dtMs / 1000.0f);
             if (jerk > maxJerk) maxJerk = jerk;
         }
-        prevTotalG = totalG;
+        prevHorizG = horizG;
         hasPrevG = true;
     }
 
@@ -489,13 +491,22 @@ AccelSummary computeAccelSummary(bool gpsValid, float speedMph, float gpsHeading
         eulerFromQuaternion(q, lastRollRad, lastPitchRad, lastYawRad);
 
         const float accelMag = sqrtf(rawAx * rawAx + rawAy * rawAy + rawAz * rawAz);
+        // Estimate inertial (non-gravity) component using current roll/pitch from quaternion.
+        // If this exceeds the threshold, the accel reading is contaminated by motion and
+        // must not be used to update the gravity/tilt estimate.
+        const float expectedGravLat = sinf(lastRollRad) * cosf(lastPitchRad);
+        const float expectedGravLong = -sinf(lastPitchRad);
+        const float inertialLat = fabsf(rawAy - expectedGravLat);
+        const float inertialLong = fabsf(rawAx - expectedGravLong);
         const bool canApplyGravityNudge =
             gravityVerifiedThisSession &&
             !dynamicFreezeActive &&
             fabsf(accelMag - 1.0f) <= MAX_ACCEL_TRUST_DEVIATION_G &&
             fabsf(correctedGx) <= MAX_GRAVITY_NUDGE_GYRO_DPS &&
             fabsf(correctedGy) <= MAX_GRAVITY_NUDGE_GYRO_DPS &&
-            fabsf(correctedGz) <= MAX_GRAVITY_NUDGE_GYRO_DPS;
+            fabsf(correctedGz) <= MAX_GRAVITY_NUDGE_GYRO_DPS &&
+            inertialLat <= MAX_GRAVITY_NUDGE_INERTIAL_G &&
+            inertialLong <= MAX_GRAVITY_NUDGE_INERTIAL_G;
         if (canApplyGravityNudge) {
             const float accelRollRad = atan2f(rawAy, rawAz);
             const float accelPitchRad = atan2f(-rawAx, sqrtf(rawAy * rawAy + rawAz * rawAz));
@@ -580,11 +591,10 @@ AccelSummary computeAccelSummary(bool gpsValid, float speedMph, float gpsHeading
 
             const float averageGpsHeadingDeg = averageHeadingDeg(yawHeadingSinSum, yawHeadingCosSum);
             const float currentYawDeg = wrapAngleDeg(currentYawRad * RAD_TO_DEG_F);
-            const float yawResidual = fabsf(wrapDeltaDeg(averageGpsHeadingDeg - currentYawDeg));
-            const float targetYawDeg =
-                (yawResidual >= YAW_RESIDUAL_REINIT_DEG)
-                    ? averageGpsHeadingDeg
-                    : blendAngleDeg(currentYawDeg, averageGpsHeadingDeg, GPS_YAW_CORRECTION_ALPHA);
+            // Always blend softly — never hard-reset yaw to GPS heading, since that
+            // assumes 0° mount yaw offset and would corrupt the quaternion for any
+            // device that isn't perfectly aligned with the car.
+            const float targetYawDeg = blendAngleDeg(currentYawDeg, averageGpsHeadingDeg, GPS_YAW_CORRECTION_ALPHA);
 
             q = quaternionFromEuler(currentRollRad, currentPitchRad, targetYawDeg * DEG_TO_RAD_F);
             orientationQ = q;

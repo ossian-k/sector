@@ -319,7 +319,7 @@ static int binaryRecordToCsv(const uint8_t *pt, char *outBuf, size_t outBufLen) 
         longG / 1000.0f, latG / 1000.0f, vertG / 1000.0f,
         yaw / 10.0f, mountYaw / 10.0f,
         mountRoll / 100.0f, mountPitch / 100.0f,
-        (unsigned int)mountBits, peakJerk / 1000.0f);
+        (unsigned int)mountBits, peakJerk / 10.0f);
     return (n > 0 && n < (int)outBufLen) ? n : -1;
 }
 
@@ -719,7 +719,7 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     writeI16(pt, 61, (int16_t)((accel.valid ? accel.mount_roll_offset_deg  : 0.0f) * 100.0f));
     writeI16(pt, 63, (int16_t)((accel.valid ? accel.mount_pitch_offset_deg : 0.0f) * 100.0f));
     writeU8 (pt, 65, accel.valid ? accel.mount_status_bits : 0);
-    writeI16(pt, 66, (int16_t)((accel.valid ? accel.peak_jerk : 0.0f) * 1000.0f));
+    writeI16(pt, 66, (int16_t)((accel.valid ? accel.peak_jerk : 0.0f) * 10.0f));
 
 #ifdef UNIT_TEST
     // Native test build: write raw binary (no encryption)

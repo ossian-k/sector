@@ -90,7 +90,7 @@ static bool isNewLogSegment(const LogClockState &logClock, const GPSRecord &gps)
             gps.hour != logClock.currentHour);
 }
 
-static void pollDisplaySwitch(HardwareState &hardware, DisplaySwitchState &displaySwitch) {
+static bool pollDisplaySwitch(HardwareState &hardware, DisplaySwitchState &displaySwitch) {
     const int rawState = digitalRead(DISPLAY_SWITCH_PIN);
     const unsigned long now = millis();
 
@@ -107,9 +107,45 @@ static void pollDisplaySwitch(HardwareState &hardware, DisplaySwitchState &displ
     if (nextDisplayEnabled != displaySwitch.stableHigh) {
         displaySwitch.stableHigh = nextDisplayEnabled;
         applyDisplayEnabledState(hardware, nextDisplayEnabled);
+        return true;
     } else {
         displayEnabled = displaySwitch.stableHigh;
+        return false;
     }
+}
+
+static void handleDriverSwitch(AppState &state) {
+    const String &newId = state.displaySwitch.stableHigh
+        ? state.provisioning.deviceId
+        : state.provisioning.deviceIdAlt;
+
+    if (newId.isEmpty()) {
+        Serial.println("Driver switch ignored: alt device ID not configured");
+        return;
+    }
+
+    state.provisioning.activeDeviceId = newId;
+    Serial.printf("Driver switched to: %s\n", newId.c_str());
+
+    closeLogFile();
+    configureStoragePaths(newId);
+
+    if (state.hardware.sdAvailable && !state.hardware.sdLoggingDisabledForSession) {
+        state.logClock.currentLogPath = getAvailableLogPath(
+            state.logClock.currentYear,
+            state.logClock.currentMonth,
+            state.logClock.currentDay,
+            state.logClock.currentHour,
+            state.provisioning.bootSessionId);
+        Serial.printf("New log path: %s\n", state.logClock.currentLogPath.c_str());
+    }
+
+#if ENABLE_BACKGROUND_SYNC
+    initBackgroundSync(newId,
+                       state.provisioning.deviceMac,
+                       state.provisioning.wifiNetworks,
+                       state.provisioning.wifiNetworkCount);
+#endif
 }
 
 static void handlePowerLoss() {
@@ -358,7 +394,9 @@ void tick(AppState &state) {
 #endif
 
     unsigned long loopStart = millis();
-    pollDisplaySwitch(state.hardware, state.displaySwitch);
+    if (pollDisplaySwitch(state.hardware, state.displaySwitch)) {
+        handleDriverSwitch(state);
+    }
     handlePowerLoss();
     tickBackgroundSync(state.backgroundSync, state.logClock);
 

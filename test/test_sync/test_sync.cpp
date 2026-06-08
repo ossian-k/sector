@@ -97,6 +97,7 @@ void setUp() {
     _mock_wifi_status = WL_CONNECTED;
     _mock_scan_result = 0;
     _mock_scan_ssid_count = 0;
+    for (int i = 0; i < 8; i++) { _mock_scan_ssids[i] = String(); _mock_scan_rssis[i] = 0; }
     _mock_scan_running = false;
     _mock_wifi_began = false;
     _mock_wifi_ssid_arg = String();
@@ -223,51 +224,58 @@ void test_sync_fails_when_aes_key_missing() {
     TEST_ASSERT_EQUAL(0, _mock_http_request_count);
 }
 
-void test_connect_wifi_prefers_first_configured_network() {
+void test_connect_wifi_picks_visible_network_from_scan() {
     WiFiCredential networks[2] = {
         { "HiddenHotspot", "secret1" },
         { "PhoneHotspot", "secret2" },
     };
-    _mock_wifi_status = WL_CONNECTED;
+    _mock_scan_result = 1;
+    _mock_scan_ssid_count = 1;
+    _mock_scan_ssids[0] = "PhoneHotspot";
+    _mock_scan_rssis[0] = -65;
 
     String connectedSSID;
     bool connected = connectWiFi(networks, 2, &connectedSSID);
 
     TEST_ASSERT_TRUE(connected);
     TEST_ASSERT_EQUAL(1, _mock_wifi_begin_calls);
-    TEST_ASSERT_EQUAL_STRING("HiddenHotspot", _mock_wifi_ssid_arg.c_str());
-    TEST_ASSERT_EQUAL_STRING("HiddenHotspot", connectedSSID.c_str());
+    TEST_ASSERT_EQUAL_STRING("PhoneHotspot", _mock_wifi_ssid_arg.c_str());
+    TEST_ASSERT_EQUAL_STRING("PhoneHotspot", connectedSSID.c_str());
 }
 
-void test_connect_wifi_returns_false_when_all_attempts_fail() {
+void test_connect_wifi_returns_false_when_no_known_networks_in_range() {
     WiFiCredential networks[2] = {
         { "PhoneHotspot", "secret1" },
         { "HomeWifi", "secret2" },
     };
-    _mock_wifi_status = WL_DISCONNECTED;
-    _mock_wifi_status_on_begin = WL_DISCONNECTED;
+    _mock_scan_result = 1;
+    _mock_scan_ssid_count = 1;
+    _mock_scan_ssids[0] = "SomeOtherNetwork";
+    _mock_scan_rssis[0] = -50;
 
     bool connected = connectWiFi(networks, 2, nullptr);
 
     TEST_ASSERT_FALSE(connected);
-    TEST_ASSERT_EQUAL(2, _mock_wifi_begin_calls);
+    TEST_ASSERT_EQUAL(0, _mock_wifi_begin_calls);
 }
 
-void test_connect_wifi_tries_next_network_when_first_fails() {
+void test_connect_wifi_prefers_strongest_signal() {
     WiFiCredential networks[2] = {
         { "PhoneHotspot", "secret1" },
         { "HomeWifi", "secret2" },
     };
-    _mock_wifi_status = WL_DISCONNECTED;
-    _mock_wifi_status_on_begin_seq[0] = WL_DISCONNECTED;
-    _mock_wifi_status_on_begin_seq[1] = WL_CONNECTED;
-    _mock_wifi_status_on_begin_seq_count = 2;
+    _mock_scan_result = 2;
+    _mock_scan_ssid_count = 2;
+    _mock_scan_ssids[0] = "PhoneHotspot";
+    _mock_scan_rssis[0] = -80;
+    _mock_scan_ssids[1] = "HomeWifi";
+    _mock_scan_rssis[1] = -50;
 
     String connectedSSID;
     bool connected = connectWiFi(networks, 2, &connectedSSID);
 
     TEST_ASSERT_TRUE(connected);
-    TEST_ASSERT_EQUAL(2, _mock_wifi_begin_calls);
+    TEST_ASSERT_EQUAL(1, _mock_wifi_begin_calls);
     TEST_ASSERT_EQUAL_STRING("HomeWifi", _mock_wifi_ssid_arg.c_str());
     TEST_ASSERT_EQUAL_STRING("HomeWifi", connectedSSID.c_str());
 }
@@ -281,6 +289,10 @@ void test_background_sync_excludes_active_log_and_commits_closed_file() {
 
     WiFiCredential networks[1] = { { "PhoneHotspot", "secret1" } };
     initBackgroundSync("device-1", "AA11", networks, 1);
+    _mock_scan_result = 1;
+    _mock_scan_ssid_count = 1;
+    _mock_scan_ssids[0] = "PhoneHotspot";
+    _mock_scan_rssis[0] = -60;
 
     _mock_http_queue_response(200, "{\"challenge\":\"bgc1\"}");
     _mock_http_queue_response(200, "{\"session_id\":\"bg1\",\"commit_token\":\"bgtok1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
@@ -291,7 +303,8 @@ void test_background_sync_excludes_active_log_and_commits_closed_file() {
     syncTick(); // establish stationary start
     _mock_millis_val = (STATIONARY_ENTER_SECONDS * 1000UL) + 2;
     updateBackgroundSyncInputs(0.0f, true, activeLogPath, 5);
-    syncTick(); // wait -> wifi_connect
+    syncTick(); // wait -> wifi_scan (starts async scan)
+    syncTick(); // wifi_scan complete -> wifi_connect
     syncTick(); // start wifi
     syncTick(); // wifi connected -> session
     syncTick(); // session
@@ -321,6 +334,10 @@ void test_background_sync_aborts_when_motion_resumes() {
 
     WiFiCredential networks[1] = { { "PhoneHotspot", "secret1" } };
     initBackgroundSync("device-1", "AA11", networks, 1);
+    _mock_scan_result = 1;
+    _mock_scan_ssid_count = 1;
+    _mock_scan_ssids[0] = "PhoneHotspot";
+    _mock_scan_rssis[0] = -60;
 
     _mock_http_queue_response(200, "{\"challenge\":\"bgc3\"}");
     _mock_http_queue_response(200, "{\"session_id\":\"bg2\",\"commit_token\":\"bgtok2\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-15.logenc\",\"object_key\":\"device-1/log/2026-03-18-15.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-15.logenc\"}]}");
@@ -330,7 +347,8 @@ void test_background_sync_aborts_when_motion_resumes() {
     syncTick(); // establish stationary start
     _mock_millis_val = (STATIONARY_ENTER_SECONDS * 1000UL) + 2;
     updateBackgroundSyncInputs(0.0f, true, "", 5);
-    syncTick(); // wait -> wifi_connect
+    syncTick(); // wait -> wifi_scan (starts async scan)
+    syncTick(); // wifi_scan complete -> wifi_connect
     syncTick(); // start wifi
     syncTick(); // wifi connected -> session
     syncTick(); // session
@@ -358,9 +376,9 @@ int main(int, char**) {
     RUN_TEST(test_sync_log_files_marks_already_committed_when_session_returns_no_put);
     RUN_TEST(test_sync_log_files_records_put_failure);
     RUN_TEST(test_sync_fails_when_aes_key_missing);
-    RUN_TEST(test_connect_wifi_prefers_first_configured_network);
-    RUN_TEST(test_connect_wifi_returns_false_when_all_attempts_fail);
-    RUN_TEST(test_connect_wifi_tries_next_network_when_first_fails);
+    RUN_TEST(test_connect_wifi_picks_visible_network_from_scan);
+    RUN_TEST(test_connect_wifi_returns_false_when_no_known_networks_in_range);
+    RUN_TEST(test_connect_wifi_prefers_strongest_signal);
     RUN_TEST(test_background_sync_excludes_active_log_and_commits_closed_file);
     RUN_TEST(test_background_sync_aborts_when_motion_resumes);
     return UNITY_END();

@@ -99,7 +99,7 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define OLED_HEIGHT         64
 
 // ── Sync Configuration ──────────────────────────────────────────────
-#define WIFI_MAX_NETWORKS      4     // Maximum stored WiFi credential pairs
+#define WIFI_MAX_NETWORKS      10    // Maximum stored WiFi credential pairs
 #define WIFI_CONNECT_TIMEOUT_MS 10000 // 10s WiFi connection timeout
 #define SYNC_HTTP_TIMEOUT_MS   30000
 #define SYNC_MAX_RETRIES       3
@@ -167,6 +167,7 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 // ── NVS Namespace ───────────────────────────────────────────────────
 #define NVS_NAMESPACE       "sector"
 #define NVS_KEY_DEVICE_ID   "device_id"
+#define NVS_KEY_DEVICE_ID_ALT "device_id_alt"
 #define NVS_KEY_WIFI_SSID   "wifi_ssid"
 #define NVS_KEY_WIFI_PASS   "wifi_pass"
 #define NVS_KEY_BOOT_COUNT  "boot_count"

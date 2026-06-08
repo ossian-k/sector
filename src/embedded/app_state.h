@@ -11,6 +11,8 @@
 struct ProvisioningState {
     Preferences preferences;
     String deviceId;
+    String deviceIdAlt;
+    String activeDeviceId;
     String deviceMac;
     WiFiCredential wifiNetworks[WIFI_MAX_NETWORKS];
     size_t wifiNetworkCount = 0;

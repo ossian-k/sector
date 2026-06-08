@@ -15,6 +15,7 @@
 static int    _mock_wifi_status        = WL_DISCONNECTED;
 static int    _mock_scan_result        = 0;   // number of networks found (or 0)
 static String _mock_scan_ssids[8]      = {};
+static int    _mock_scan_rssis[8]      = {};
 static int    _mock_scan_ssid_count    = 0;
 static bool   _mock_scan_running       = false;
 static bool   _mock_wifi_began         = false;
@@ -68,6 +69,11 @@ public:
     String SSID(int i) const {
         if (i >= 0 && i < _mock_scan_ssid_count) return _mock_scan_ssids[i];
         return String();
+    }
+
+    int RSSI(int i) const {
+        if (i >= 0 && i < _mock_scan_ssid_count) return _mock_scan_rssis[i];
+        return -100;
     }
 
     void scanDelete() {}

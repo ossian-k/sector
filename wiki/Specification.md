@@ -51,7 +51,7 @@ This is the live pin map from [`src/embedded/config.h`](src/embedded/config.h).
 | I2C SDA | 6 | BMI160 + OLED shared bus |
 | I2C SCL | 7 | BMI160 + OLED shared bus |
 | Status LED | 8 | RGB LED data |
-| Display switch | 10 | Pulled up; low/high controls display enable state |
+| Display switch | 10 | Pulled up; HIGH = driver 1 + display on, LOW = driver 2 + display off |
 
 ### 2.3 Power handling
 
@@ -70,17 +70,18 @@ Current boot order from [`src/embedded/boot.cpp`](src/embedded/boot.cpp):
 
 1. Start Serial and read the display switch.
 2. Start I2C and probe the OLED.
-3. Load provisioning from NVS.
-4. Derive a per-boot session id and device MAC string.
-5. Load and validate the AES key used for log encryption and sync auth.
-6. Start the power monitor and status LED.
-7. Start SD and create per-device directories.
-8. Start the IMU.
-9. Attempt boot-time WiFi sync of closed log files.
-10. Initialise optional background sync state.
-11. Start GPS and configure the receiver for 10 Hz UBX output.
-12. Wait up to 5 minutes for an initial fix.
-13. Initialise metrics and begin the main logging loop.
+3. Load provisioning from NVS (`device_id`, `device_id_alt`, WiFi credentials, AES key).
+4. Select the active driver: switch HIGH → `device_id` (driver 1); switch LOW → `device_id_alt` (driver 2). Falls back to driver 1 if no alt ID is stored.
+5. Derive a per-boot session id and device MAC string.
+6. Load and validate the AES key used for log encryption and sync auth.
+7. Start the power monitor and status LED.
+8. Start SD and create per-device directories.
+9. Start the IMU.
+10. Attempt boot-time WiFi sync of closed log files.
+11. Initialise optional background sync state.
+12. Start GPS and configure the receiver for 10 Hz UBX output.
+13. Wait up to 5 minutes for an initial fix.
+14. Initialise metrics and begin the main logging loop.
 
 ### 3.2 Runtime loop
 
@@ -88,7 +89,7 @@ The main loop runs every `100 ms` in [`src/embedded/runtime.cpp`](src/embedded/r
 
 Per tick it:
 
-- polls the display switch with debounce
+- polls the display switch with debounce; on a stable transition, switches the active driver (closes current log, reconfigures storage paths, opens new log, restarts background sync with the new ID)
 - aborts immediately on power loss
 - advances background sync if enabled
 - reads GPS bytes and consumes fresh UBX solutions
@@ -127,7 +128,7 @@ Current display states implemented in [`src/embedded/display.cpp`](src/embedded/
 - error screen
 - shutdown screen
 
-GPIO 10 can disable the OLED at runtime. When the display is disabled, the status LED is also suppressed.
+GPIO 10 controls both the OLED and the active driver at runtime. HIGH = driver 1 selected and display on; LOW = driver 2 selected and display off. The driver switch takes effect immediately on a debounced transition while the device is logging.
 
 ### 3.6 Status LED
 
@@ -276,11 +277,14 @@ This is queue-driven, not cron-driven.
 
 Firmware provisioning currently requires:
 
-- `device_id`
+- `device_id` — driver 1 identifier
+- `device_id_alt` — driver 2 identifier (optional)
 - one or more WiFi credential pairs in NVS
 - `aes_key` as a 32-character hex string
 
-If `device_id` or WiFi credentials are missing, the firmware falls back to serial provisioning via [`src/embedded/wifi_config.cpp`](src/embedded/wifi_config.cpp).
+If `device_id` or WiFi credentials are missing, the firmware falls back to serial provisioning via [`src/embedded/wifi_config.cpp`](src/embedded/wifi_config.cpp). During this flow the user is also prompted for an optional `device_id_alt`; pressing Enter skips it.
+
+If the device is already provisioned but has no `device_id_alt`, a lighter serial prompt fires once at the next boot to collect only the alt ID.
 
 ---
 
@@ -298,4 +302,5 @@ If `device_id` or WiFi credentials are missing, the firmware falls back to seria
 
 | Version | Date | Notes |
 |---|---|---|
+| 4.1 | June 8, 2026 | Added dual-driver support: `device_id_alt` NVS key, boot-time and live driver selection via GPIO 10, alt-ID serial provisioning. |
 | 4.0 | April 16, 2026 | Rewritten to match the current embedded firmware, storage format, pin map, and Cloudflare/MotherDuck pipeline. |

@@ -1,0 +1,9 @@
+key,type,encoding,value
+sector,namespace,,
+device_id,data,string,driver1-name
+device_id_alt,data,string,driver2-name
+wifi_ssid_0,data,string,HomeNetwork
+wifi_pass_0,data,string,wifipassword
+wifi_ssid_1,data,string,Driver1 iPhone
+wifi_pass_1,data,string,hotspotpassword
+aes_key,data,string,00000000000000000000000000000000

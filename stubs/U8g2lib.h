@@ -76,7 +76,9 @@ public:
 };
 
 // ── Font stubs ────────────────────────────────────────────────────────
-static const uint8_t u8g2_font_helvB12_tr[] = {0};
-static const uint8_t u8g2_font_helvR08_tr[] = {0};
-static const uint8_t u8g2_font_helvB14_tr[] = {0};
 static const uint8_t u8g2_font_helvB08_tr[] = {0};
+static const uint8_t u8g2_font_helvB12_tr[] = {0};
+static const uint8_t u8g2_font_helvB14_tr[] = {0};
+static const uint8_t u8g2_font_helvB18_tr[] = {0};
+static const uint8_t u8g2_font_helvB24_tr[] = {0};
+static const uint8_t u8g2_font_helvR08_tr[] = {0};

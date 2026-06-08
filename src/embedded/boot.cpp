@@ -131,7 +131,8 @@ static void initI2CAndDisplay(HardwareState &hardware) {
 
 static void loadProvisioning(ProvisioningState &provisioning) {
     provisioning.preferences.begin(NVS_NAMESPACE, true);
-    provisioning.deviceId = provisioning.preferences.getString(NVS_KEY_DEVICE_ID, "");
+    provisioning.deviceId    = provisioning.preferences.getString(NVS_KEY_DEVICE_ID, "");
+    provisioning.deviceIdAlt = provisioning.preferences.getString(NVS_KEY_DEVICE_ID_ALT, "");
     loadWiFiNetworks(provisioning.preferences,
                      provisioning.wifiNetworks,
                      WIFI_MAX_NETWORKS,
@@ -145,9 +146,12 @@ static void loadProvisioning(ProvisioningState &provisioning) {
     if (provisioning.deviceId.length() == 0 || provisioning.wifiNetworkCount == 0) {
         runWiFiProvisioning(provisioning.preferences,
                             provisioning.deviceId,
+                            provisioning.deviceIdAlt,
                             provisioning.wifiNetworks,
                             WIFI_MAX_NETWORKS,
                             provisioning.wifiNetworkCount);
+    } else if (provisioning.deviceIdAlt.length() == 0) {
+        runAltIdProvisioning(provisioning.preferences, provisioning.deviceIdAlt);
     }
 }
 
@@ -160,9 +164,9 @@ static void deriveDeviceMac(ProvisioningState &provisioning) {
     provisioning.deviceMac = String(macBuf);
 
     Serial.printf("Device: %s (MAC: %s)\n",
-                  provisioning.deviceId.c_str(),
+                  provisioning.activeDeviceId.c_str(),
                   provisioning.deviceMac.c_str());
-    configureStoragePaths(provisioning.deviceId);
+    configureStoragePaths(provisioning.activeDeviceId);
 }
 
 static void initEncryptionOrFail(const ProvisioningState &provisioning,
@@ -288,7 +292,7 @@ static void runBootWifiSync(const ProvisioningState &provisioning,
         if (hardware.displayAvailable) {
             displayBootSync("connected", "", 0, 0);
         }
-        int synced = syncLogFiles(provisioning.deviceId,
+        int synced = syncLogFiles(provisioning.activeDeviceId,
                                   provisioning.deviceMac,
                                   hardware.displayAvailable ? syncDisplayCallback : nullptr);
         Serial.printf("Synced %d log files\n", synced);
@@ -317,7 +321,7 @@ static void runBootWifiSync(const ProvisioningState &provisioning,
 
 static void initBackgroundSyncState(const ProvisioningState &provisioning) {
 #if ENABLE_BACKGROUND_SYNC
-    initBackgroundSync(provisioning.deviceId,
+    initBackgroundSync(provisioning.activeDeviceId,
                        provisioning.deviceMac,
                        provisioning.wifiNetworks,
                        provisioning.wifiNetworkCount);
@@ -483,8 +487,17 @@ void run(AppState &state) {
 
     initI2CAndDisplay(state.hardware);
     loadProvisioning(state.provisioning);
+
+    if (state.displaySwitch.rawState == LOW && state.provisioning.deviceIdAlt.length() > 0) {
+        state.provisioning.activeDeviceId = state.provisioning.deviceIdAlt;
+        Serial.printf("Driver 2 selected (switch DOWN): %s\n", state.provisioning.activeDeviceId.c_str());
+    } else {
+        state.provisioning.activeDeviceId = state.provisioning.deviceId;
+        Serial.printf("Driver 1 selected (switch UP): %s\n", state.provisioning.activeDeviceId.c_str());
+    }
+
     if (state.hardware.displayAvailable && displayEnabled) {
-        displayBootSplash(state.provisioning.deviceId.c_str());
+        displayBootSplash(state.provisioning.activeDeviceId.c_str());
     }
     deriveDeviceMac(state.provisioning);
     initEncryptionOrFail(state.provisioning, state.hardware);
