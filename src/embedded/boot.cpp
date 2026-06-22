@@ -150,8 +150,6 @@ static void loadProvisioning(ProvisioningState &provisioning) {
                             provisioning.wifiNetworks,
                             WIFI_MAX_NETWORKS,
                             provisioning.wifiNetworkCount);
-    } else if (provisioning.deviceIdAlt.length() == 0) {
-        runAltIdProvisioning(provisioning.preferences, provisioning.deviceIdAlt);
     }
 }
 

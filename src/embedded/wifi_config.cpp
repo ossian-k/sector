@@ -97,7 +97,7 @@ void runWiFiProvisioning(Preferences &preferences, String &deviceId, String &dev
     while (!Serial.available()) { delay(10); }
     deviceIdAlt = Serial.readStringUntil('\n');
     deviceIdAlt.trim();
-    Serial.println(deviceIdAlt.empty() ? "(skipped)" : deviceIdAlt);
+    Serial.println(deviceIdAlt.isEmpty() ? "(skipped)" : deviceIdAlt);
 
     clearWiFiNetworks(networks, maxNetworks, networkCount);
     Serial.printf("Number of WiFi networks to store (1-%d): ", (int)maxNetworks);
@@ -142,7 +142,7 @@ void runAltIdProvisioning(Preferences &preferences, String &deviceIdAlt) {
     while (!Serial.available()) { delay(10); }
     deviceIdAlt = Serial.readStringUntil('\n');
     deviceIdAlt.trim();
-    Serial.println(deviceIdAlt.empty() ? "(skipped)" : deviceIdAlt);
+    Serial.println(deviceIdAlt.isEmpty() ? "(skipped)" : deviceIdAlt);
     if (deviceIdAlt.length() > 0) {
         preferences.begin(NVS_NAMESPACE, false);
         preferences.putString(NVS_KEY_DEVICE_ID_ALT, deviceIdAlt);

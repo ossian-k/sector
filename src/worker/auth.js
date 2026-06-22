@@ -82,11 +82,12 @@ export async function issueSyncChallenge(request, env) {
     return new Response("Unauthorized", { status: 401 });
   }
 
-  await env.DB.prepare(
-    `DELETE FROM sync_auth_challenges
-      WHERE used_at IS NOT NULL OR expires_at <= ?`
-  ).bind(new Date().toISOString()).run();
-
+  // NOTE: challenge GC is intentionally NOT done here. This endpoint is on the
+  // device's critical path, and D1 is a single-writer store that is frequently
+  // saturated by the gps_logs ingest queue. Adding a DELETE write here made the
+  // challenge request queue behind ingest (observed ~26s wall / 2ms CPU).
+  // Expired/used challenges are still purged in verifySignedSyncRequest after a
+  // successful session, which runs the same TTL DELETE off the hot path.
   const challenge = crypto.randomUUID().replace(/-/g, "");
   const expiresAt = isoNowPlus(CHALLENGE_TTL_MS);
   await env.DB.prepare(

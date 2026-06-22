@@ -8,3 +8,19 @@ CONFIG_FATFS_MAX_LFN=128
 CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 CONFIG_LOG_MAXIMUM_LEVEL_WARN=y
 CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+# ── TLS bulk-cipher: force HW-accelerated AES-GCM on the ESP32-C3 ────────────
+# The C3 has a hardware AES accelerator (and GCM support) but NO hardware
+# ChaCha20. When the TLS handshake with Cloudflare/R2 negotiates
+# ChaCha20-Poly1305, the entire upload body is encrypted in software on the
+# single 160 MHz RISC-V core, which is the suspected cause of the very low
+# (~35 KiB/s) sync upload throughput. The Arduino WiFiClientSecure API exposes
+# no way to pin the cipher suite at runtime, so we remove ChaCha20-Poly1305
+# from the mbedTLS build entirely. Cloudflare always offers AES-GCM, so the
+# handshake falls back to the hardware-accelerated path.
+# To revert (e.g. if a handshake fails), delete these lines.
+CONFIG_MBEDTLS_HARDWARE_AES=y
+CONFIG_MBEDTLS_HARDWARE_GCM=y
+CONFIG_MBEDTLS_CHACHA20_C=n
+CONFIG_MBEDTLS_POLY1305_C=n
+CONFIG_MBEDTLS_CHACHAPOLY_C=n
