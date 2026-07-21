@@ -22,8 +22,8 @@ sdkconfig.*
 # Personal post-trip analysis notebooks — contains real people/car/location data
 post_trip_analysis/
 
-# Pages proxy config — contains the real Worker domain
-src/web/_redirects
-!src/web/_redirects.example
+# Wrangler local dev vars and cache
+.dev.vars
+.wrangler/
 
 TODO.md

@@ -161,18 +161,27 @@ Then add one AES key row per device to D1 `device_keys` — without it the consu
 ### Web app (Cloudflare Pages)
 
 The dashboard in [`src/web`](src/web) is deployed to Cloudflare Pages
-separately from the Worker. It talks to the Worker through a same-origin
-proxy rather than a hardcoded Worker URL, so the real Worker domain never
-ships to the browser:
+separately from the Worker. It calls `/query` on its own origin rather than a
+hardcoded Worker URL, so the real Worker domain never ships to the browser.
+The proxy is a Pages Function, [`src/web/functions/query.js`](src/web/functions/query.js),
+which forwards the request to the Worker over a **Service binding** — the call
+stays inside Cloudflare's network, and no Worker URL appears anywhere. (A
+`_redirects` rewrite can't be used: Pages only proxies `GET` through `_redirects`
+and answers `405` to the app's `POST /query`.)
+
+The `SYNC_WORKER` binding is declared in [`src/web/wrangler.toml`](src/web/wrangler.toml)
+(`[[services]]` → the `sector` Worker), so both `wrangler pages deploy` and
+`wrangler pages dev` pick it up — no dashboard step needed.
+
+For local dev, run the Worker alongside the Pages site (the binding resolves to
+the locally running Worker):
 
 ```bash
-cp src/web/_redirects.example src/web/_redirects
+# terminal 1 — the Worker
+cd src/worker && wrangler dev
+# terminal 2 — the Pages site (reads the binding from src/web/wrangler.toml)
+cd src/web && wrangler pages dev
 ```
-
-Edit `src/web/_redirects` to point each rule at your deployed Worker URL
-(keep the trailing `200` on each line — that's what makes Pages proxy the
-request instead of issuing a real HTTP redirect that would expose the
-Worker's domain in the browser). This file is gitignored; never commit it.
 
 ### Bindings
 
