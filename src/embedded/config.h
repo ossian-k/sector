@@ -105,6 +105,21 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define SYNC_MAX_RETRIES       3
 #define SYNC_UPLOAD_BUFFER_SIZE 8192
 
+// Pipelined (producer/consumer) upload: a background task pre-reads SD chunks
+// while the main path writes the previous chunk to TLS, hiding SD-read latency
+// behind network stalls. Set to 1 to enable (or pass -DSYNC_PIPELINED_UPLOAD=1).
+#ifndef SYNC_PIPELINED_UPLOAD
+#define SYNC_PIPELINED_UPLOAD 1
+#endif
+// Number of 8KB buffers in the upload pipeline ring (RAM = N * SYNC_UPLOAD_BUFFER_SIZE).
+#ifndef SYNC_PIPELINE_BUFFERS
+#define SYNC_PIPELINE_BUFFERS 4
+#endif
+// Producer (SD reader) task stack, bytes. FatFs reads need a few KB of headroom.
+#ifndef SYNC_PIPELINE_TASK_STACK
+#define SYNC_PIPELINE_TASK_STACK 4096
+#endif
+
 // ── Background Sync Configuration ───────────────────────────────────
 #ifndef ENABLE_BACKGROUND_SYNC
 #define ENABLE_BACKGROUND_SYNC              0     // Opportunistic stationary-only closed-file sync

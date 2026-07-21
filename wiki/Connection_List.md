@@ -115,6 +115,8 @@ Recommended simple wiring:
 
 That gives a grounded input when the switch is closed and a pulled-up input when open. Confirm the desired physical on/off orientation against the live firmware before locking the enclosure design.
 
+GPIO `10` also selects the active driver at runtime: HIGH (open) = driver 1 with the display on, LOW (closed) = driver 2 with the display off. See Specification §3.5.
+
 ---
 
 ## 3. ESP32-C3 pin summary

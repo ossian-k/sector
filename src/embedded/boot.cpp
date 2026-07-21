@@ -177,7 +177,7 @@ static void initEncryptionOrFail(const ProvisioningState &provisioning,
         if (hardware.displayAvailable) displayError("ENCRYPT FAIL");
         bootError(hardware, "ENCRYPT FAIL", 7);
     }
-    Serial.println("AES-128-GCM encryption OK");
+    Serial.println("AES-128-CTR encryption OK");
 }
 
 static void initPowerOrFail(const HardwareState &hardware) {

@@ -12,6 +12,11 @@
 #ifndef UNIT_TEST
 #include <esp_system.h>
 #endif
+#if SYNC_PIPELINED_UPLOAD && !defined(UNIT_TEST)
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/queue.h>
+#endif
 
 namespace {
 
@@ -680,6 +685,239 @@ static bool parseUrl(const String &url, String &hostOut, String &pathOut, uint16
     return hostOut.length() > 0 && pathOut.length() > 0;
 }
 
+// Metrics for one file-body streaming pass. sdReadMs/netWriteMs are cumulative
+// per-phase times; with the serial implementation they sum to uploadMs. When
+// the pipelined (producer/consumer) path lands, these are replaced by
+// overlap-aware counters (see SYNC_PIPELINED_UPLOAD).
+struct StreamMetrics {
+    unsigned long uploadMs = 0;
+    unsigned long sdReadMs = 0;
+    unsigned long netWriteMs = 0;
+    unsigned long bytesSent = 0;
+};
+
+#if SYNC_PIPELINED_UPLOAD
+
+// ── Pipelined upload (producer/consumer) ────────────────────────────────────
+// A producer task pre-reads SD chunks into a small ring of buffers while the
+// consumer (this calling context) writes the previous chunk to TLS. On a single
+// core the producer runs during the consumer's TCP-backpressure stalls, hiding
+// SD-read latency behind network waits. The same structure is what the dual-core
+// ESP32-S3 needs for concurrent sync-while-logging (pin producer/consumer to
+// separate cores). NOTE: when logging runs concurrently (S3), SD bus access from
+// the producer and the logging task must be serialised with a mutex — not needed
+// today because foreground sync runs only while logging is paused.
+
+struct PipelineBuffer {
+    uint8_t data[SYNC_UPLOAD_BUFFER_SIZE];
+    size_t  len;
+    bool    eof;
+    bool    error;
+};
+
+static PipelineBuffer gPipelineBuffers[SYNC_PIPELINE_BUFFERS];
+static QueueHandle_t  gPipelineFreeQ  = nullptr;  // empty buffers -> producer
+static QueueHandle_t  gPipelineReadyQ = nullptr;  // filled buffers -> consumer
+
+struct PipelineProducer {
+    File *file = nullptr;
+    volatile bool stopRequested = false;
+    volatile bool done = false;
+    unsigned long sdReadMs = 0;
+};
+static PipelineProducer gPipelineProducer;
+
+// Creates the queues on first use, then drains them and loads every buffer into
+// the free queue so each upload starts from a known state. Returns false on
+// allocation failure.
+static bool pipelineReset() {
+    if (gPipelineFreeQ == nullptr) {
+        gPipelineFreeQ  = xQueueCreate(SYNC_PIPELINE_BUFFERS, sizeof(PipelineBuffer *));
+        gPipelineReadyQ = xQueueCreate(SYNC_PIPELINE_BUFFERS, sizeof(PipelineBuffer *));
+    }
+    if (gPipelineFreeQ == nullptr || gPipelineReadyQ == nullptr) {
+        return false;
+    }
+    PipelineBuffer *buf = nullptr;
+    while (xQueueReceive(gPipelineFreeQ,  &buf, 0) == pdTRUE) {}
+    while (xQueueReceive(gPipelineReadyQ, &buf, 0) == pdTRUE) {}
+    for (int i = 0; i < SYNC_PIPELINE_BUFFERS; i++) {
+        gPipelineBuffers[i].len = 0;
+        gPipelineBuffers[i].eof = false;
+        gPipelineBuffers[i].error = false;
+        PipelineBuffer *ptr = &gPipelineBuffers[i];
+        xQueueSend(gPipelineFreeQ, &ptr, 0);
+    }
+    return true;
+}
+
+// Producer task: pull a free buffer, fill it from SD, hand it to the consumer.
+// Exits after posting a terminal (eof or error) buffer, or when the consumer
+// requests stop during teardown.
+static void pipelineProducerTask(void *param) {
+    PipelineProducer *p = (PipelineProducer *)param;
+    for (;;) {
+        PipelineBuffer *buf = nullptr;
+        if (xQueueReceive(gPipelineFreeQ, &buf, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (p->stopRequested) {
+            break;  // abandon buffer; the static pool is owned by teardown
+        }
+        const unsigned long readStartMs = millis();
+        const int readBytes = p->file->available()
+                                  ? p->file->read(buf->data, SYNC_UPLOAD_BUFFER_SIZE)
+                                  : 0;
+        p->sdReadMs += millis() - readStartMs;
+
+        buf->len   = (readBytes > 0) ? (size_t)readBytes : 0;
+        buf->error = (readBytes < 0);
+        buf->eof   = (readBytes == 0);
+        xQueueSend(gPipelineReadyQ, &buf, portMAX_DELAY);
+        if (readBytes <= 0) {
+            break;  // terminal buffer posted; stop producing
+        }
+    }
+    p->done = true;
+    vTaskDelete(nullptr);
+}
+
+static bool streamFileBody(WiFiClientSecure &client, File &file,
+                           const String &filePath, StreamMetrics &metrics) {
+    const unsigned long uploadStartMs = millis();
+
+    if (!pipelineReset()) {
+        Serial.printf("Sync pipeline queue alloc failed for %s\n", filePath.c_str());
+        file.close();
+        client.stop();
+        metrics.uploadMs = millis() - uploadStartMs;
+        return false;
+    }
+
+    gPipelineProducer.file = &file;
+    gPipelineProducer.stopRequested = false;
+    gPipelineProducer.done = false;
+    gPipelineProducer.sdReadMs = 0;
+
+    TaskHandle_t producerTask = nullptr;
+    const UBaseType_t prio = uxTaskPriorityGet(nullptr);
+    if (xTaskCreatePinnedToCore(pipelineProducerTask, "sync_sd_rd",
+                                SYNC_PIPELINE_TASK_STACK, &gPipelineProducer,
+                                prio, &producerTask, tskNO_AFFINITY) != pdPASS) {
+        Serial.printf("Sync pipeline producer spawn failed for %s\n", filePath.c_str());
+        file.close();
+        client.stop();
+        metrics.uploadMs = millis() - uploadStartMs;
+        return false;
+    }
+
+    bool ok = true;
+    for (;;) {
+        serviceStatusLed();
+        PipelineBuffer *buf = nullptr;
+        if (xQueueReceive(gPipelineReadyQ, &buf, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        if (buf->error) {
+            Serial.printf("Sync read failed while uploading %s\n", filePath.c_str());
+            xQueueSend(gPipelineFreeQ, &buf, 0);
+            ok = false;
+            break;
+        }
+        if (buf->eof) {
+            xQueueSend(gPipelineFreeQ, &buf, 0);
+            break;  // success: whole file streamed
+        }
+        size_t accepted = 0;
+        size_t lastWrite = 0;
+        const unsigned long writeStartMs = millis();
+        const bool writeOk = writeFully(client, buf->data, buf->len,
+                                        SYNC_HTTP_TIMEOUT_MS, &accepted, &lastWrite);
+        metrics.netWriteMs += millis() - writeStartMs;
+        if (!writeOk) {
+            Serial.printf("Sync socket write failed while uploading %s offset=%lu chunk=%u accepted=%u lastWrite=%u connected=%d heap=%lu\n",
+                          filePath.c_str(), metrics.bytesSent, (unsigned)buf->len,
+                          (unsigned)accepted, (unsigned)lastWrite,
+                          client.connected() ? 1 : 0, getFreeHeapBytes());
+            xQueueSend(gPipelineFreeQ, &buf, 0);
+            ok = false;
+            break;
+        }
+        metrics.bytesSent += (unsigned long)buf->len;
+        xQueueSend(gPipelineFreeQ, &buf, 0);
+    }
+
+    // Teardown: request stop and drain readyQ back to freeQ until the producer
+    // exits, so a producer blocked on either queue can unblock and self-delete.
+    gPipelineProducer.stopRequested = true;
+    while (!gPipelineProducer.done) {
+        PipelineBuffer *buf = nullptr;
+        if (xQueueReceive(gPipelineReadyQ, &buf, pdMS_TO_TICKS(5)) == pdTRUE) {
+            xQueueSend(gPipelineFreeQ, &buf, 0);
+        }
+    }
+
+    file.close();
+    metrics.sdReadMs = gPipelineProducer.sdReadMs;
+    metrics.uploadMs = millis() - uploadStartMs;
+    if (!ok) {
+        client.stop();
+    }
+    return ok;
+}
+
+#else  // !SYNC_PIPELINED_UPLOAD
+
+// Streams the open file's body to the connected client. Owns the file for the
+// duration: closes it on every exit path, and stops the client on error.
+// Returns false on SD-read or socket-write failure (caller should abort).
+static bool streamFileBody(WiFiClientSecure &client, File &file,
+                           const String &filePath, StreamMetrics &metrics) {
+    const unsigned long uploadStartMs = millis();
+    bool ok = true;
+    while (file.available()) {
+        serviceStatusLed();
+        const unsigned long readStartMs = millis();
+        const int readBytes = file.read(gSyncUploadBuffer, sizeof(gSyncUploadBuffer));
+        metrics.sdReadMs += millis() - readStartMs;
+        if (readBytes <= 0) {
+            Serial.printf("Sync read failed while uploading %s\n", filePath.c_str());
+            client.stop();
+            ok = false;
+            break;
+        }
+        size_t accepted = 0;
+        size_t lastWrite = 0;
+        const unsigned long writeStartMs = millis();
+        const bool writeOk = writeFully(client,
+                                        gSyncUploadBuffer,
+                                        (size_t)readBytes,
+                                        SYNC_HTTP_TIMEOUT_MS,
+                                        &accepted,
+                                        &lastWrite);
+        metrics.netWriteMs += millis() - writeStartMs;
+        if (!writeOk) {
+            Serial.printf("Sync socket write failed while uploading %s offset=%lu chunk=%d accepted=%u lastWrite=%u connected=%d heap=%lu\n",
+                          filePath.c_str(),
+                          metrics.bytesSent,
+                          readBytes,
+                          (unsigned)accepted,
+                          (unsigned)lastWrite,
+                          client.connected() ? 1 : 0,
+                          getFreeHeapBytes());
+            client.stop();
+            ok = false;
+            break;
+        }
+        metrics.bytesSent += (unsigned long)readBytes;
+    }
+    file.close();
+    metrics.uploadMs = millis() - uploadStartMs;
+    return ok;
+}
+
+#endif  // SYNC_PIPELINED_UPLOAD
+
 static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath,
                                   WiFiClientSecure *sharedR2Client = nullptr) {
     String host;
@@ -752,41 +990,13 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath,
         return false;
     }
 
-    unsigned long uploadStartMs = millis();
-    unsigned long bytesSent = 0;
-    while (file.available()) {
-        serviceStatusLed();
-        int readBytes = file.read(gSyncUploadBuffer, sizeof(gSyncUploadBuffer));
-        if (readBytes <= 0) {
-            Serial.printf("Sync read failed while uploading %s\n", filePath.c_str());
-            file.close();
-            client.stop();
-            return false;
-        }
-        size_t accepted = 0;
-        size_t lastWrite = 0;
-        if (!writeFully(client,
-                        gSyncUploadBuffer,
-                        (size_t)readBytes,
-                        SYNC_HTTP_TIMEOUT_MS,
-                        &accepted,
-                        &lastWrite)) {
-            Serial.printf("Sync socket write failed while uploading %s offset=%lu chunk=%d accepted=%u lastWrite=%u connected=%d heap=%lu\n",
-                          filePath.c_str(),
-                          bytesSent,
-                          readBytes,
-                          (unsigned)accepted,
-                          (unsigned)lastWrite,
-                          client.connected() ? 1 : 0,
-                          getFreeHeapBytes());
-            file.close();
-            client.stop();
-            return false;
-        }
-        bytesSent += (unsigned long)readBytes;
+    StreamMetrics metrics;
+    if (!streamFileBody(client, file, filePath, metrics)) {
+        return false;
     }
-    file.close();
-    unsigned long uploadMs = millis() - uploadStartMs;
+    const unsigned long uploadMs = metrics.uploadMs;
+    const unsigned long sdReadMs = metrics.sdReadMs;
+    const unsigned long netWriteMs = metrics.netWriteMs;
 
     unsigned long responseStartMs = millis();
     String statusLine = client.readStringUntil('\n');
@@ -804,8 +1014,8 @@ static bool uploadFileToSignedUrl(const String &putUrl, const String &filePath,
     if (uploadMs > 0) {
         kibPerSec = ((double)fileSize / 1024.0) / ((double)uploadMs / 1000.0);
     }
-    Serial.printf("Sync upload timing for %s: connect=%lums upload=%lums response=%lums throughput=%.1f KiB/s buffer=%d\n",
-                  filePath.c_str(), connectMs, uploadMs, responseMs, kibPerSec, SYNC_UPLOAD_BUFFER_SIZE);
+    Serial.printf("Sync upload timing for %s: connect=%lums upload=%lums (sd_read=%lums net_write=%lums) response=%lums throughput=%.1f KiB/s buffer=%d\n",
+                  filePath.c_str(), connectMs, uploadMs, sdReadMs, netWriteMs, responseMs, kibPerSec, SYNC_UPLOAD_BUFFER_SIZE);
     Serial.printf("Sync upload %s for %s: %s\n",
                   ok ? "succeeded" : "failed", filePath.c_str(), statusLine.c_str());
     if (!ok && usingShared) {

@@ -18,3 +18,8 @@ provisioning/*.bin
 # Generated ESP-IDF sdkconfig artifacts
 sdkconfig.*
 !sdkconfig.defaults
+
+# Personal post-trip analysis notebooks — contains real people/car/location data
+post_trip_analysis/
+
+TODO.md
