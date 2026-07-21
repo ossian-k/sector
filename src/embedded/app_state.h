@@ -12,6 +12,7 @@ struct ProvisioningState {
     Preferences preferences;
     String deviceId;
     String deviceIdAlt;
+    String syncBaseUrl;
     String activeDeviceId;
     String deviceMac;
     WiFiCredential wifiNetworks[WIFI_MAX_NETWORKS];

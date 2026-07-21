@@ -171,18 +171,23 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define LOG_EXTENSION       ".logenc"
 #define UPLOAD_MANIFEST_PATH "/logs/upload_manifest.jsonl"
 
-// ── Sync endpoint (update with your Cloudflare Worker URL) ──────────
-#define SYNC_SESSION_ENDPOINT "https://sector.example.workers.dev/sync/session"
-#define SYNC_COMMIT_ENDPOINT  "https://sector.example.workers.dev/sync/commit"
-#define SYNC_CHALLENGE_ENDPOINT "https://sector.example.workers.dev/sync/challenge"
+// ── Sync endpoint ────────────────────────────────────────────────────
+// Base URL (e.g. https://sector.<your-subdomain>.workers.dev) is entered
+// during device provisioning and stored in NVS — see NVS_KEY_SYNC_BASE_URL.
 #define SYNC_AUTH_VERSION   "v1"
 #define SYNC_AUTH_CONTEXT   "sector-sync-auth-v1"
 #define SYNC_AUTH_CHALLENGE_TTL_S 300
+// How long to wait for a serial-entered sync URL when an already-provisioned
+// device is missing only sync_base_url (e.g. firmware reflashed over old NVS).
+// If no console is attached the boot continues with sync disabled rather than
+// blocking forever.
+#define SYNC_URL_PROMPT_TIMEOUT_MS 30000UL
 
 // ── NVS Namespace ───────────────────────────────────────────────────
 #define NVS_NAMESPACE       "sector"
 #define NVS_KEY_DEVICE_ID   "device_id"
 #define NVS_KEY_DEVICE_ID_ALT "device_id_alt"
+#define NVS_KEY_SYNC_BASE_URL "sync_base_url"
 #define NVS_KEY_WIFI_SSID   "wifi_ssid"
 #define NVS_KEY_WIFI_PASS   "wifi_pass"
 #define NVS_KEY_BOOT_COUNT  "boot_count"

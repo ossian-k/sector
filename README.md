@@ -1,19 +1,44 @@
-# Sector - GPS Data Logger
+# Sector
 
-A vehicle data logger built on the ESP32-C3 Super Mini. It records GPS position and speed at 10 Hz alongside IMU data from a BMI160 accelerometer, stores encrypted hourly files on SD card, and bulk-uploads those files to Cloudflare over a phone hotspot on boot.
+Sector logs GPS and motion data from a group of cars, encrypts it on the device, and syncs it to the cloud, where it gets turned into corner-by-corner comparisons and leaderboards and shown on a map-based web app.
 
-## Features
+It started as a way for a few of us to settle who's actually quicker on a road trip. I built it end to end: the carrier PCB, the ESP32 firmware, the Cloudflare backend and the front-end.
 
-- 10 Hz GPS logging via RushFPV GNSS Pro (u-blox M10050)
-- 50 Hz IMU sampling via BMI160 with per-second summaries
-- Daily performance metrics: 0-60, 0-100, quarter-mile, top speed, distance, speed-band timing
-- AES-128-GCM encrypted hourly log files named `YYYY-MM-DD-HH.logenc`
-- Daily metrics files named `YYYY-MM-DD.metrics`
-- Boot-time bulk sync using `session -> signed PUT -> commit`
-- Per-device SD layout: `/<device-id>/log`, `/<device-id>/metrics`, `/<device-id>/upload_manifest.jsonl`
-- OLED status display
-- Power-loss-safe shutdown path
-- First-boot provisioning via Serial, or pre-provisioning via NVS
+## What it does
+
+- Logs GPS at 10 Hz (u-blox M10050) alongside a 50 Hz IMU (BMI160), with per-second summaries.
+- Works out the usual numbers per day: 0–60, 0–100, quarter-mile, top speed, distance and speed-band timing.
+- Encrypts every hourly log file with AES-128-GCM and uploads it on the next boot.
+- Compares the same corner across different cars even though everyone drives the route slightly differently, by matching on position and timing in DuckDB rather than on fixed corner numbers.
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  A["ESP32-C3 logger<br/>GPS 10 Hz · IMU 50 Hz<br/>AES-128-GCM"] -->|"1 challenge / signed session"| B["Cloudflare Worker"]
+  A -->|"2 presigned PUT"| C[("R2<br/>raw uploads")]
+  A -->|"3 commit"| B
+  B --> D["Queue<br/>upload-ingest"]
+  D --> E["Consumer<br/>decrypt · parse"]
+  E --> F[("D1<br/>operational store")]
+  F -->|"debounced sync"| G[("MotherDuck<br/>DuckDB")]
+  G --> H["Web app<br/>Cloudflare Pages · MapLibre GL"]
+```
+
+The short version: on boot a device asks the Worker for a one-time challenge, signs a session with an HMAC derived from its AES key, and uploads its closed log files straight to R2 using presigned URLs. Committing the session drops a job on a queue. The consumer looks up that device's key in D1, decrypts and parses the files, and writes them into D1. A debounced sync then pushes D1 into MotherDuck and rebuilds the tables the web app reads from.
+
+The keys never leave the device or the server, and decryption happens server-side in the consumer rather than anywhere a browser can reach.
+
+## Stack
+
+| Layer | What I used |
+|---|---|
+| Hardware | Custom carrier PCB (EasyEDA Pro, JLCPCB 2-layer), ESP32-C3 Super Mini |
+| Sensors | u-blox M10050 GPS (RushFPV GNSS Pro), Bosch BMI160 IMU |
+| Firmware | C++ / Arduino, PlatformIO, AES-128-GCM, NVS provisioning |
+| Ingest | Cloudflare Workers, R2, Queues, D1 |
+| Analytics | MotherDuck (cloud DuckDB), DuckDB macros |
+| Web app | Cloudflare Pages, MapLibre GL JS, OpenFreeMap tiles, vanilla JS (no build step) |
 
 ## Hardware
 
@@ -22,17 +47,17 @@ A vehicle data logger built on the ESP32-C3 Super Mini. It records GPS position 
 | MCU | ESP32-C3 Super Mini |
 | GPS | RushFPV GNSS Pro (u-blox M10050) |
 | IMU | Bosch BMI160 |
-| Display | 128x64 I2C OLED (SSD1306/SSD1315 class) |
+| Display | 128×64 I²C OLED (SSD1306/SSD1315 class) |
 | Storage | MicroSD via SPI |
 
-## Pin Assignments
+### Pin assignments
 
 | Signal | GPIO |
 |---|---|
 | GPS RX | 20 |
 | GPS TX | 21 |
-| I2C SDA | 0 |
-| I2C SCL | 1 |
+| I²C SDA | 0 |
+| I²C SCL | 1 |
 | SD CS | 7 |
 | SD CLK | 4 |
 | SD MOSI | 6 |
@@ -40,99 +65,87 @@ A vehicle data logger built on the ESP32-C3 Super Mini. It records GPS position 
 | Power monitor | 3 |
 | Status LED (onboard RGB) | 8 |
 
-## Build & Flash
+## Firmware
 
-This project uses [PlatformIO](https://platformio.org/).
+The device logs to SD in encrypted hourly files, keeps a running set of daily metrics, and syncs on boot over a phone hotspot. A few things worth knowing:
 
-```bash
-pio run --target upload
-```
+- Encrypted hourly logs are named `YYYY-MM-DD-HH.logenc`; daily metrics are `YYYY-MM-DD.metrics`.
+- Sync is boot-time only, using `session → signed PUT → commit`.
+- The OLED shows status, and there's a power-loss-safe shutdown path so a yanked ignition doesn't corrupt the current file.
+- Provisioning is done over Serial on first boot, or up front via NVS.
 
-For a specific car environment:
+### Build and flash
 
-```bash
-pio run -e o --target upload
-```
-
-## Provisioning
-
-### 1. Create your local environment file
+Built with [PlatformIO](https://platformio.org/). The binary is the same for every car — only the NVS partition changes.
 
 ```bash
-cp platformio.local.ini.example platformio.local.ini
+pio run --target upload                # default
+pio run -e <car-env> --target upload   # a specific car
 ```
 
-Edit `platformio.local.ini` to use the real car names. Never commit this file.
+### Provisioning
 
-### 2. Fill in WiFi credentials and AES key
+1. Copy the local environment file (and never commit it):
 
-Edit the relevant `provisioning/nvs_<car>.csv` file and replace `CHANGE_ME` with the actual values:
+   ```bash
+   cp platformio.local.ini.example platformio.local.ini
+   ```
 
-```csv
-key,type,encoding,value
-sector,namespace,,
-device_id,data,string,my-car
-wifi_ssid_0,data,string,MyPhoneHotspot
-wifi_pass_0,data,string,mysecretpassword
-wifi_ssid_1,data,string,HomeWifi
-wifi_pass_1,data,string,myhomewifipassword
-aes_key,data,string,0123456789abcdef0123456789abcdef
-```
+2. Fill in the sync URL, WiFi credentials and AES key in `provisioning/nvs_<car>.csv`, replacing every `CHANGE_ME`:
 
-The firmware scans once at boot and only attempts stored SSIDs that are currently visible, in the order listed in the CSV.
+   ```csv
+   key,type,encoding,value
+   sector,namespace,,
+   device_id,data,string,my-car
+   sync_base_url,data,string,https://sector.<your-subdomain>.workers.dev
+   wifi_ssid_0,data,string,MyPhoneHotspot
+   wifi_pass_0,data,string,CHANGE_ME
+   wifi_ssid_1,data,string,HomeWifi
+   wifi_pass_1,data,string,CHANGE_ME
+   aes_key,data,string,CHANGE_ME
+   ```
 
-### 3. Install the NVS generation tool
+   At boot the firmware scans once and only tries stored SSIDs that are currently visible, in the order listed.
 
-```bat
-~\.platformio\penv\Scripts\pip install esp-idf-nvs-partition-gen
-```
+3. Generate the NVS binaries and flash:
 
-### 4. Generate NVS binaries
+   ```bash
+   ~/.platformio/penv/Scripts/pip install esp-idf-nvs-partition-gen
+   ~/.platformio/penv/Scripts/python provisioning/generate_nvs.py
+   pio run -e <car-env> --target upload
+   ```
 
-```bat
-~\.platformio\penv\Scripts\python provisioning/generate_nvs.py
-```
+### Sync URL
 
-### 5. Flash firmware + NVS
+The Worker base URL isn't compiled into the firmware — it lives in NVS as `sync_base_url`, next to `device_id` and the WiFi credentials, so it can change per device without reflashing. Set it either way:
 
-```bash
-pio run -e o --target upload
-```
+- **Interactively** — on a boot where NVS has no `sync_base_url`, the device prompts for it over serial. If the device is otherwise provisioned (device ID and WiFi already set), that prompt waits ~30s and then continues with sync disabled, so a car with no console attached still boots and logs rather than hanging.
+- **Bulk** — add the `sync_base_url` row to each car's `provisioning/nvs_<car>.csv` before running `generate_nvs.py` (see [`provisioning/nvs_example.csv`](provisioning/nvs_example.csv)).
 
-The firmware binary is identical for all cars. Only the NVS partition differs.
+### Boot sequence
 
-## Firmware Sync Configuration
+1. Load device credentials from NVS (first boot, or missing `sync_base_url`, prompts over serial here — see above).
+2. Initialise the power monitor, SD card, per-device directories, IMU and OLED.
+3. Connect to WiFi.
+4. Find closed `.logenc` and `.metrics` files (with a legacy `/logs` fallback).
+5. Run the `session → PUT → commit` upload flow.
+6. Disconnect WiFi.
+7. Initialise GPS and wait for a fix.
+8. Start logging at 10 Hz.
 
-Set the deployed Worker URLs in [`src/embedded/config.h`](src/embedded/config.h):
+## Backend
 
-```c
-#define SYNC_SESSION_ENDPOINT "https://your-worker.workers.dev/sync/session"
-#define SYNC_COMMIT_ENDPOINT  "https://your-worker.workers.dev/sync/commit"
-```
-
-## Cloud Architecture
-
-The current hot path is:
-
-```text
-ESP32 -> /sync/challenge -> signed /sync/session -> direct presigned PUT to R2 -> /sync/commit (with commit_token) -> Queue consumer
-```
-
-The queue consumer decrypts uploaded `.logenc` objects server-side using the per-device AES key stored in D1 `device_keys`, parses them, and writes the operational copy into D1. Session commit then triggers a debounced queue-driven sync wave that pushes D1 into MotherDuck and rebuilds the analytical materialized tables for query workloads.
-
-## Deploy
+### Deploy
 
 From [`src/worker`](src/worker):
 
 ```bash
-# Create cloud resources once
+# One-off resource creation
 wrangler r2 bucket create sector-raw-uploads
 wrangler queues create sector-upload-ingest
-
-# Apply D1 migrations
 wrangler d1 migrations apply sector-prod-db
 
-# Set Worker secrets
+# Secrets
 wrangler secret put R2_ACCOUNT_ID
 wrangler secret put R2_ACCESS_KEY_ID
 wrangler secret put R2_SECRET_ACCESS_KEY
@@ -140,47 +153,45 @@ wrangler secret put MOTHERDUCK_DATABASE
 wrangler secret put MOTHERDUCK_TOKEN
 wrangler secret put QUERY_PASSWORD
 
-# Deploy Worker
 wrangler deploy
 ```
 
-Then insert one AES key row per device into D1 `device_keys`. The async consumer cannot decrypt uploaded log objects without it.
+Then add one AES key row per device to D1 `device_keys` — without it the consumer can't decrypt that device's uploads.
 
-## Worker Bindings
+### Web app (Cloudflare Pages)
 
-Current bindings from [`src/worker/wrangler.toml`](src/worker/wrangler.toml):
+The dashboard in [`src/web`](src/web) is deployed to Cloudflare Pages
+separately from the Worker. It talks to the Worker through a same-origin
+proxy rather than a hardcoded Worker URL, so the real Worker domain never
+ships to the browser:
 
-- D1 binding: `DB`
-- R2 binding: `RAW_UPLOADS`
-- Queue producer binding: `UPLOAD_INGEST_QUEUE`
-- Queue consumer: `sector-upload-ingest`
+```bash
+cp src/web/_redirects.example src/web/_redirects
+```
 
-## Endpoints
+Edit `src/web/_redirects` to point each rule at your deployed Worker URL
+(keep the trailing `200` on each line — that's what makes Pages proxy the
+request instead of issuing a real HTTP redirect that would expose the
+Worker's domain in the browser). This file is gitignored; never commit it.
+
+### Bindings
+
+From [`src/worker/wrangler.toml`](src/worker/wrangler.toml): D1 as `DB`, R2 as `RAW_UPLOADS`, queue producer as `UPLOAD_INGEST_QUEUE`, consumer `sector-upload-ingest`.
+
+### Endpoints
 
 | Method | Path | Body | Auth |
 |---|---|---|---|
-| POST | `/sync/challenge` | JSON `{device_id}` | none; returns one-time challenge |
-| POST | `/sync/session` | JSON manifest of closed `.logenc` and `.metrics` files | HMAC headers derived from the device AES key |
-| PUT | presigned R2 URL | Raw file bytes | query-string signature |
-| POST | `/sync/commit` | JSON list of uploaded files plus `commit_token` from `/sync/session` | commit token tied to the authenticated session |
-| POST | `/metrics` | Single metrics CSV line | legacy endpoint; no longer used by firmware |
+| POST | `/sync/challenge` | `{device_id}` | none; returns a one-time challenge |
+| POST | `/sync/session` | manifest of closed `.logenc` / `.metrics` files | HMAC derived from the device AES key |
+| PUT | presigned R2 URL | raw file bytes | query-string signature |
+| POST | `/sync/commit` | uploaded files + `commit_token` | commit token tied to the session |
+| POST | `/metrics` | single metrics CSV line | legacy; no longer used by firmware |
 | POST | `/query` | SQL string (`text/plain`) | `X-Query-Password` |
 
-Signed upload URLs returned by `/sync/session` currently expire 15 minutes after issuance. The Worker also returns a short-lived `commit_token` bound to that authenticated session; `/sync/commit` uses that token and still verifies each uploaded object exists and matches the expected size before queueing ingest. The Worker no longer exposes a proxied `/upload/...` compatibility endpoint.
+Presigned upload URLs expire 15 minutes after they're issued, and `/sync/commit` checks each uploaded object exists and is the expected size before it queues ingest.
 
-## Storage Format
-
-- Hourly encrypted log files: `/<device-id>/log/YYYY-MM-DD-HH.logenc`
-- Daily metrics files: `/<device-id>/metrics/YYYY-MM-DD.metrics`
-- Upload manifest: `/<device-id>/upload_manifest.jsonl`
-
-Example for device `car1`:
-
-- `/car1/log/2026-03-31-14-b00000042.logenc`
-- `/car1/metrics/2026-03-31.metrics`
-- `/car1/upload_manifest.jsonl`
-
-The R2 object key now matches that normalized local path shape without the leading slash, for example `car1/log/2026-03-31-14-b00000042.logenc`.
+## Data format
 
 Each decrypted log record is a 17-field CSV row:
 
@@ -190,22 +201,28 @@ satellites,hdop,max_g_force,max_lateral_g,rms_vibration,avg_g_force,
 gps_valid,avg_x,avg_y,avg_z
 ```
 
-## Boot Sequence
+Storage layout (device `car1` as an example):
 
-1. Load device credentials from NVS.
-2. Initialise power monitor, SD card, per-device storage directories, IMU, and OLED.
-3. Connect to WiFi.
-4. Scan for closed `.logenc` and `.metrics` files in the per-device directories, with legacy `/logs` fallback.
-5. Run `session -> PUT -> commit` upload flow.
-6. Disconnect WiFi.
-7. Initialise GPS and wait for fix.
-8. Begin normal 10 Hz logging.
+```text
+car1/log/2026-03-31-14-b00000042.logenc
+car1/metrics/2026-03-31.metrics
+car1/upload_manifest.jsonl
+```
 
-## Current Caveat
+The R2 object key mirrors that path without the leading slash.
 
-The supported sync path is boot/catch-up sync of closed hourly files. The active current-hour `.logenc` file should not be relied on as uploadable until it has been closed by rollover or reboot.
+One caveat: only *closed* hourly files are synced (on boot or catch-up). The current-hour `.logenc` isn't safe to upload until it's been closed by rollover or a reboot.
+
+## Still to do
+
+- **Sync while logging.** The C3 is single-core, so it can't do a TLS upload without dropping samples from the 10 Hz loop. The fix is a dual-core ESP32-S3: keep logging on one core and handle uploads on the other.
+- **A natural-language query layer** over the MotherDuck data. Idea stage.
 
 ## Dependencies
 
 - `DFRobot/DFRobot_BMI160`
 - `olikraus/U8g2`
+
+## Licence
+
+MIT

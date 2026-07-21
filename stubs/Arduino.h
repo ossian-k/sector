@@ -92,6 +92,15 @@ public:
     int toInt() const {
         return empty() ? 0 : std::atoi(c_str());
     }
+
+    bool isEmpty() const { return empty(); }
+
+    void remove(unsigned int index) {
+        if (index < size()) erase(index);
+    }
+    void remove(unsigned int index, unsigned int count) {
+        if (index < size()) erase(index, count);
+    }
 };
 
 // millis() is backed by a global that unit tests control.

@@ -83,15 +83,24 @@ void saveWiFiNetworks(Preferences &preferences, const WiFiCredential *networks, 
 }
 
 void runWiFiProvisioning(Preferences &preferences, String &deviceId, String &deviceIdAlt,
+                         String &syncBaseUrl,
                          WiFiCredential *networks, size_t maxNetworks, size_t &networkCount) {
     Serial.println("\n=== GPS Logger Device Provisioning ===");
     Serial.println("No device configuration found. Please enter the following:\n");
 
-    Serial.print("Device ID (e.g. example-car): ");
+    Serial.print("Device ID (e.g. gt86-track-car): ");
     while (!Serial.available()) { delay(10); }
     deviceId = Serial.readStringUntil('\n');
     deviceId.trim();
     Serial.println(deviceId);
+
+    do {
+        Serial.print("Sync server base URL (e.g. https://sector.<your-subdomain>.workers.dev): ");
+        while (!Serial.available()) { delay(10); }
+        syncBaseUrl = Serial.readStringUntil('\n');
+        syncBaseUrl.trim();
+        Serial.println(syncBaseUrl);
+    } while (syncBaseUrl.length() == 0);
 
     Serial.print("Alt Device ID for driver 2 (press Enter to skip): ");
     while (!Serial.available()) { delay(10); }
@@ -130,10 +139,35 @@ void runWiFiProvisioning(Preferences &preferences, String &deviceId, String &dev
     if (deviceIdAlt.length() > 0) {
         preferences.putString(NVS_KEY_DEVICE_ID_ALT, deviceIdAlt);
     }
+    preferences.putString(NVS_KEY_SYNC_BASE_URL, syncBaseUrl);
     saveWiFiNetworks(preferences, networks, networkCount, maxNetworks);
     preferences.end();
 
     Serial.println("\nConfiguration saved to NVS. Continuing boot...\n");
+}
+
+void runSyncUrlProvisioning(Preferences &preferences, String &syncBaseUrl) {
+    Serial.println("\n=== Sync URL Setup ===");
+    Serial.printf("Sync server base URL (e.g. https://sector.<your-subdomain>.workers.dev)\n"
+                  "  Waiting up to %lus for serial input; skipping sync this boot if none: ",
+                  SYNC_URL_PROMPT_TIMEOUT_MS / 1000UL);
+    unsigned long deadline = millis() + SYNC_URL_PROMPT_TIMEOUT_MS;
+    while (!Serial.available()) {
+        if ((long)(millis() - deadline) >= 0) {
+            Serial.println("\nNo input received; continuing without sync.");
+            return;
+        }
+        delay(10);
+    }
+    syncBaseUrl = Serial.readStringUntil('\n');
+    syncBaseUrl.trim();
+    Serial.println(syncBaseUrl);
+    if (syncBaseUrl.length() > 0) {
+        preferences.begin(NVS_NAMESPACE, false);
+        preferences.putString(NVS_KEY_SYNC_BASE_URL, syncBaseUrl);
+        preferences.end();
+        Serial.println("Sync URL saved.");
+    }
 }
 
 void runAltIdProvisioning(Preferences &preferences, String &deviceIdAlt) {

@@ -133,6 +133,7 @@ static void loadProvisioning(ProvisioningState &provisioning) {
     provisioning.preferences.begin(NVS_NAMESPACE, true);
     provisioning.deviceId    = provisioning.preferences.getString(NVS_KEY_DEVICE_ID, "");
     provisioning.deviceIdAlt = provisioning.preferences.getString(NVS_KEY_DEVICE_ID_ALT, "");
+    provisioning.syncBaseUrl = provisioning.preferences.getString(NVS_KEY_SYNC_BASE_URL, "");
     loadWiFiNetworks(provisioning.preferences,
                      provisioning.wifiNetworks,
                      WIFI_MAX_NETWORKS,
@@ -144,13 +145,23 @@ static void loadProvisioning(ProvisioningState &provisioning) {
     Serial.printf("Boot session: %lu\n", static_cast<unsigned long>(provisioning.bootSessionId));
 
     if (provisioning.deviceId.length() == 0 || provisioning.wifiNetworkCount == 0) {
+        // First boot / core config missing — full interactive provisioning
+        // (run on the bench with a serial console attached).
         runWiFiProvisioning(provisioning.preferences,
                             provisioning.deviceId,
                             provisioning.deviceIdAlt,
+                            provisioning.syncBaseUrl,
                             provisioning.wifiNetworks,
                             WIFI_MAX_NETWORKS,
                             provisioning.wifiNetworkCount);
+    } else if (provisioning.syncBaseUrl.length() == 0) {
+        // Otherwise provisioned but missing only the sync URL (e.g. firmware
+        // reflashed over pre-sync-URL NVS). Prompt if a console is attached,
+        // but don't block the boot forever — a car with no serial still logs.
+        runSyncUrlProvisioning(provisioning.preferences, provisioning.syncBaseUrl);
     }
+
+    setSyncBaseUrl(provisioning.syncBaseUrl);
 }
 
 static void deriveDeviceMac(ProvisioningState &provisioning) {

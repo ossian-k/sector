@@ -2,6 +2,7 @@ key,type,encoding,value
 sector,namespace,,
 device_id,data,string,driver1-name
 device_id_alt,data,string,driver2-name
+sync_base_url,data,string,https://sector.example.workers.dev
 wifi_ssid_0,data,string,HomeNetwork
 wifi_pass_0,data,string,wifipassword
 wifi_ssid_1,data,string,Driver1 iPhone

@@ -7,6 +7,10 @@ struct WiFiCredential {
     String password;
 };
 
+// Set the sync server base URL (e.g. https://sector.example.workers.dev),
+// read from NVS at boot. Endpoint paths are appended to this at request time.
+void setSyncBaseUrl(const String &baseUrl);
+
 // Connect to WiFi hotspot using stored credentials.
 bool connectWiFi(const WiFiCredential *networks, size_t count, String *connectedSsidOut = nullptr);
 

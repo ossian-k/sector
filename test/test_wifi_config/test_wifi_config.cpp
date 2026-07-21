@@ -98,13 +98,16 @@ void test_run_wifi_provisioning_saves_alt_id_when_provided() {
     Preferences preferences;
     String deviceId;
     String deviceIdAlt;
+    String syncBaseUrl;
     WiFiCredential networks[WIFI_MAX_NETWORKS];
     size_t networkCount = 0;
-    runWiFiProvisioning(preferences, deviceId, deviceIdAlt, networks, WIFI_MAX_NETWORKS, networkCount);
+    runWiFiProvisioning(preferences, deviceId, deviceIdAlt, syncBaseUrl, networks, WIFI_MAX_NETWORKS, networkCount);
     _mock_serial_rx_len = 0;
 
     TEST_ASSERT_EQUAL_STRING("testval", _prefs_get_str(NVS_KEY_DEVICE_ID).c_str());
     TEST_ASSERT_EQUAL_STRING("testval", _prefs_get_str(NVS_KEY_DEVICE_ID_ALT).c_str());
+    TEST_ASSERT_EQUAL_STRING("testval", syncBaseUrl.c_str());
+    TEST_ASSERT_EQUAL_STRING("testval", _prefs_get_str(NVS_KEY_SYNC_BASE_URL).c_str());
 }
 
 int main(int /*argc*/, char** /*argv*/) {

@@ -78,6 +78,8 @@ static void writeMockFile(const char* path, const char* content) {
     file.close();
 }
 
+static const char* TEST_SYNC_BASE_URL = "https://sync.test.local";
+
 static int findRequestIndex(const char* url, int occurrence = 0) {
     int seen = 0;
     for (int i = 0; i < _mock_http_request_count; i++) {
@@ -130,6 +132,7 @@ void setUp() {
     gAuthKeyValid = false;
     srand(1234);
     sdBusy = false;
+    setSyncBaseUrl(TEST_SYNC_BASE_URL);
 }
 
 void tearDown() {}
@@ -145,8 +148,10 @@ void test_sync_log_files_runs_session_put_commit_and_records_manifest() {
 
     int synced = syncLogFiles("device-1", "AA11", nullptr);
 
-    const int sessionRequestIndex = findRequestIndex(SYNC_SESSION_ENDPOINT);
-    const int commitRequestIndex = findRequestIndex(SYNC_COMMIT_ENDPOINT);
+    const String sessionUrl = String(TEST_SYNC_BASE_URL) + "/sync/session";
+    const String commitUrl = String(TEST_SYNC_BASE_URL) + "/sync/commit";
+    const int sessionRequestIndex = findRequestIndex(sessionUrl.c_str());
+    const int commitRequestIndex = findRequestIndex(commitUrl.c_str());
 
     TEST_ASSERT_EQUAL(1, synced);
     TEST_ASSERT_EQUAL(3, _mock_http_request_count);
@@ -169,6 +174,54 @@ void test_sync_log_files_runs_session_put_commit_and_records_manifest() {
     String content = manifest.readString();
     TEST_ASSERT_TRUE(content.indexOf("\"state\":\"committed\"") >= 0);
     TEST_ASSERT_TRUE(content.indexOf(logPath) >= 0);
+}
+
+void test_set_sync_base_url_changes_request_host() {
+    const char* logPath = "/device-1/log/2026-03-18-14.logenc";
+    setUnsyncedFiles({logPath});
+    writeMockFile(logPath, "encrypted-bytes");
+
+    setSyncBaseUrl("https://sync.other.example");
+    _mock_http_queue_response(200, "{\"challenge\":\"c1\"}");
+    _mock_http_queue_response(200, "{\"session_id\":\"s1\",\"commit_token\":\"tok1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-14.logenc\",\"object_key\":\"device-1/log/2026-03-18-14.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-14.logenc\"}]}");
+    _mock_http_queue_response(200, "{\"committed\":1}");
+
+    int synced = syncLogFiles("device-1", "AA11", nullptr);
+
+    TEST_ASSERT_EQUAL(1, synced);
+    TEST_ASSERT_TRUE(findRequestIndex("https://sync.other.example/sync/session") >= 0);
+    TEST_ASSERT_TRUE(findRequestIndex("https://sync.other.example/sync/commit") >= 0);
+    TEST_ASSERT_TRUE(findRequestIndex((String(TEST_SYNC_BASE_URL) + "/sync/session").c_str()) < 0);
+}
+
+void test_set_sync_base_url_normalizes_trailing_slash() {
+    const char* logPath = "/device-1/log/2026-03-18-14.logenc";
+    setUnsyncedFiles({logPath});
+    writeMockFile(logPath, "encrypted-bytes");
+
+    setSyncBaseUrl("https://sync.other.example/");
+    _mock_http_queue_response(200, "{\"challenge\":\"c1\"}");
+    _mock_http_queue_response(200, "{\"session_id\":\"s1\",\"commit_token\":\"tok1\",\"uploads\":[{\"path\":\"/device-1/log/2026-03-18-14.logenc\",\"object_key\":\"device-1/log/2026-03-18-14.logenc\",\"put_url\":\"https://uploads.example.com/device-1/log/2026-03-18-14.logenc\"}]}");
+    _mock_http_queue_response(200, "{\"committed\":1}");
+
+    int synced = syncLogFiles("device-1", "AA11", nullptr);
+
+    TEST_ASSERT_EQUAL(1, synced);
+    // Single slash between host and path — no "//sync/session".
+    TEST_ASSERT_TRUE(findRequestIndex("https://sync.other.example/sync/session") >= 0);
+    TEST_ASSERT_TRUE(findRequestIndex("https://sync.other.example//sync/session") < 0);
+}
+
+void test_sync_log_files_skips_when_base_url_unset() {
+    const char* logPath = "/device-1/log/2026-03-18-14.logenc";
+    setUnsyncedFiles({logPath});
+    writeMockFile(logPath, "encrypted-bytes");
+
+    setSyncBaseUrl("");
+    int synced = syncLogFiles("device-1", "AA11", nullptr);
+
+    TEST_ASSERT_EQUAL(0, synced);
+    TEST_ASSERT_EQUAL(0, _mock_http_request_count);
 }
 
 void test_sync_log_files_marks_already_committed_when_session_returns_no_put() {
@@ -373,6 +426,9 @@ void test_background_sync_aborts_when_motion_resumes() {
 int main(int, char**) {
     UNITY_BEGIN();
     RUN_TEST(test_sync_log_files_runs_session_put_commit_and_records_manifest);
+    RUN_TEST(test_set_sync_base_url_changes_request_host);
+    RUN_TEST(test_set_sync_base_url_normalizes_trailing_slash);
+    RUN_TEST(test_sync_log_files_skips_when_base_url_unset);
     RUN_TEST(test_sync_log_files_marks_already_committed_when_session_returns_no_put);
     RUN_TEST(test_sync_log_files_records_put_failure);
     RUN_TEST(test_sync_fails_when_aes_key_missing);

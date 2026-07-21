@@ -20,6 +20,8 @@
 
 namespace {
 
+static String gSyncBaseUrl = "";
+
 #ifndef UNIT_TEST
 extern const uint8_t sync_root_ca_start[] asm("_binary_cacert_pem_start");
 #else
@@ -550,7 +552,7 @@ static bool requestChallenge(const String &deviceId, String &challengeOut,
     if (!sharedClient) configureSecureClient(localClient);
 
     HTTPClient http;
-    http.begin(clientRef, SYNC_CHALLENGE_ENDPOINT);
+    http.begin(clientRef, gSyncBaseUrl + "/sync/challenge");
     if (sharedClient) http.setReuse(true);
     http.setTimeout(SYNC_HTTP_TIMEOUT_MS);
     addJsonHeaders(http);
@@ -641,7 +643,7 @@ static bool requestUploadAssignment(const String &deviceId, const String &mac,
                   ",\"mtime_epoch\":0}]}";
 
     String response;
-    int code = postJson(SYNC_SESSION_ENDPOINT, "/sync/session", deviceId, body, &response);
+    int code = postJson(gSyncBaseUrl + "/sync/session", "/sync/session", deviceId, body, &response);
     if (code != 200) {
         Serial.printf("Sync %s session request failed for %s: HTTP %d\n",
                       entry.type.c_str(), entry.path.c_str(), code);
@@ -696,7 +698,10 @@ struct StreamMetrics {
     unsigned long bytesSent = 0;
 };
 
-#if SYNC_PIPELINED_UPLOAD
+// The pipelined path uses FreeRTOS, whose headers are only included outside
+// UNIT_TEST builds (see above); route native tests through the non-pipelined
+// fallback below so they compile without the RTOS symbols.
+#if SYNC_PIPELINED_UPLOAD && !defined(UNIT_TEST)
 
 // ── Pipelined upload (producer/consumer) ────────────────────────────────────
 // A producer task pre-reads SD chunks into a small ring of buffers while the
@@ -1073,7 +1078,7 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
     body += "]}";
 
     String response;
-    int code = postJson(SYNC_SESSION_ENDPOINT, "/sync/session", deviceId, body, &response,
+    int code = postJson(gSyncBaseUrl + "/sync/session", "/sync/session", deviceId, body, &response,
                         true, sharedClient);
     if (code != 200) {
         for (int i = 0; i < entryCount; i++) {
@@ -1138,7 +1143,7 @@ static bool commitUploadBatch(const String &deviceId, const String &type, Upload
     }
     body += "]}";
 
-    int code = postJson(SYNC_COMMIT_ENDPOINT, "/sync/commit", deviceId, body, nullptr, false,
+    int code = postJson(gSyncBaseUrl + "/sync/commit", "/sync/commit", deviceId, body, nullptr, false,
                         sharedClient);
     if (code != 200) {
         for (int i = 0; i < entryCount; i++) {
@@ -1541,6 +1546,22 @@ static int pickNetworkFromScan(const WiFiCredential *networks, size_t count) {
 
 }  // namespace
 
+void setSyncBaseUrl(const String &baseUrl) {
+    gSyncBaseUrl = baseUrl;
+    gSyncBaseUrl.trim();
+    // Strip trailing slashes so path concatenation ("/sync/...") can never
+    // produce a double slash, which the Worker would 404 on.
+    while (gSyncBaseUrl.endsWith("/")) {
+        gSyncBaseUrl.remove(gSyncBaseUrl.length() - 1);
+    }
+    // Tolerate a schemeless host by defaulting to https:// so http.begin()
+    // doesn't reject it at request time.
+    if (gSyncBaseUrl.length() > 0 &&
+        !gSyncBaseUrl.startsWith("http://") && !gSyncBaseUrl.startsWith("https://")) {
+        gSyncBaseUrl = "https://" + gSyncBaseUrl;
+    }
+}
+
 bool connectWiFi(const WiFiCredential *networks, size_t count, String *connectedSsidOut) {
     if (connectedSsidOut != nullptr) {
         *connectedSsidOut = "";
@@ -1582,6 +1603,10 @@ void disconnectWiFi() {
 
 int syncLogFiles(const String &deviceId, const String &mac,
                  void (*displayCallback)(const char *filename, int current, int total)) {
+    if (gSyncBaseUrl.length() == 0) {
+        Serial.println("Sync skipped: no sync_base_url configured");
+        return 0;
+    }
     int totalLocalFiles = countUnsyncedFiles();
     return syncEntriesOfType(deviceId, mac, "log", totalLocalFiles, getUnsyncedFilesPage, displayCallback);
 }
@@ -1614,6 +1639,7 @@ void updateBackgroundSyncInputs(float speedMph, bool gpsValid,
 
 void syncTick() {
     if (!ENABLE_BACKGROUND_SYNC) return;
+    if (gSyncBaseUrl.length() == 0) return;
     if (gBgSync.networkCount == 0 || !isSDMounted()) return;
     if (sdBusy) return;
 
