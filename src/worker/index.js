@@ -11,7 +11,7 @@
  * queue-driven MotherDuck sync waves after session commit.
  */
 
-import { createMotherDuckClient } from "./motherduck.js";
+import { createReadOnlyMotherDuckClient } from "./motherduck.js";
 import {
   handleSyncSession,
   handleSyncCommit,
@@ -94,19 +94,46 @@ async function upsertDevice(db, deviceId, mac) {
 // Auth: Requires X-Query-Password header matching env.QUERY_PASSWORD secret.
 //       Always enforced — no unauthenticated access is permitted.
 //
-// Read-only enforcement: The handler rejects SQL containing INSERT, UPDATE,
-// DELETE, DROP, CREATE, ALTER, TRUNCATE, REPLACE, ATTACH, DETACH, COPY,
-// VACUUM, or PRAGMA as whole words before the query is sent.
+// Read-only enforcement: Enforced by MotherDuck, not by inspecting the SQL.
+// This handler connects with MOTHERDUCK_QUERY_TOKEN — a service-account token
+// that cannot see the production database directly. Production data is exposed
+// to it only through a MotherDuck share, which is attached in read-only mode,
+// so the engine refuses INSERT/UPDATE/DELETE/CREATE against it outright:
 //
-// Note: MotherDuck previously allowed `SET motherduck_readonly = true`, but
-// that session setting is no longer accepted for this connection path.
-// The keyword guard is therefore the only read-only enforcement layer here.
-//   Uses the shared MOTHERDUCK_CONNECTION_STRING (same as the sync handler).
+//   Cannot execute statement of type "DELETE" on database "sector_share"
+//   which is attached in read-only mode!
+//
+// This replaces an earlier keyword denylist, which was both bypassable (a
+// plain SELECT over read_csv('https://…') needs none of the blocked words) and
+// wrong in the other direction (REPLACE is an ordinary DuckDB read construct,
+// so legitimate queries were rejected).
+//
+// Residual, accepted: the service account can still write to its OWN database
+// (my_db) if a query fully qualifies the target. No telemetry lives there, so
+// the worst case is junk tables in a scratch database, not data loss.
+//
+// Freshness: the share auto-updates (MotherDuck polls ~1/min), but a new
+// session does not automatically observe the newest snapshot, so each request
+// issues REFRESH DATABASE before running the caller's SQL.
 //
 // CORS: All responses include Access-Control-Allow-Origin: * so the endpoint
 //       can be called from any browser origin. OPTIONS preflight returns 204.
 // ---------------------------------------------------------------------------
-const WRITE_KEYWORD_RE = /\b(INSERT|UPDATE|DELETE|DROP|CREATE|ALTER|TRUNCATE|REPLACE|ATTACH|DETACH|COPY|VACUUM|PRAGMA)\b/;
+
+// Share alias to select and refresh. Must be a bare SQL identifier.
+const QUERY_SHARE_ALIAS_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+// Length-equalised comparison, so a wrong password does not leak its prefix
+// length through response timing.
+function constantTimeEqual(left, right) {
+  if (typeof left !== "string" || typeof right !== "string") return false;
+  if (left.length !== right.length) return false;
+  let diff = 0;
+  for (let i = 0; i < left.length; i++) {
+    diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  }
+  return diff === 0;
+}
 
 async function handleQuery(request, env) {
   const corsHeaders = {
@@ -133,7 +160,7 @@ async function handleQuery(request, env) {
 
   // Authenticate via X-Query-Password header.
   const provided = request.headers.get("X-Query-Password");
-  if (!provided || provided !== env.QUERY_PASSWORD) {
+  if (!constantTimeEqual(provided, env.QUERY_PASSWORD)) {
     return new Response("Unauthorized", { status: 401, headers: corsHeaders });
   }
 
@@ -147,19 +174,27 @@ async function handleQuery(request, env) {
     return jsonError("Query too long", 400);
   }
 
-  // Read-only guard — reject any SQL containing write keywords as whole words.
-  if (WRITE_KEYWORD_RE.test(sql.toUpperCase())) {
-    return jsonError("Write operations are not permitted", 400);
+  // Execute as the read-only service account. No keyword filtering: writes are
+  // refused by MotherDuck because the share is attached in read-only mode.
+  const shareAlias = env.MOTHERDUCK_QUERY_SHARE_ALIAS || "sector_share";
+  if (!QUERY_SHARE_ALIAS_RE.test(shareAlias)) {
+    return jsonError("Invalid share alias configured", 500);
   }
 
-  // Execute against MotherDuck using the shared connection string.
-  const client = createMotherDuckClient(env, {
+  const client = createReadOnlyMotherDuckClient(env, {
     connectionTimeoutMillis: 10_000,
     query_timeout: 25_000,
   });
 
   try {
     await client.connect();
+
+    // The service account connects to its own database, so unqualified table
+    // names (SELECT ... FROM gps_logs) would not resolve. Point the session at
+    // the share, then pull the newest snapshot before serving the query.
+    await client.query(`USE ${shareAlias}`);
+    await client.query(`REFRESH DATABASE ${shareAlias}`);
+
     const result = await client.query(sql);
     return new Response(JSON.stringify(result.rows), {
       status: 200,

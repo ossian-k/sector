@@ -36,6 +36,13 @@ max_concurrency = 2
 #   R2_ACCOUNT_ID        — Cloudflare account ID used for direct R2 presigned URLs
 #   R2_ACCESS_KEY_ID     — R2 S3 API access key ID
 #   R2_SECRET_ACCESS_KEY — R2 S3 API secret access key
-#   MOTHERDUCK_TOKEN     — MotherDuck authentication token
-#   MOTHERDUCK_DATABASE  — MotherDuck database name
+#   MOTHERDUCK_TOKEN     — MotherDuck read/write token (ingest path only)
+#   MOTHERDUCK_DATABASE  — MotherDuck database name (ingest path only)
+#   MOTHERDUCK_QUERY_TOKEN — read-only service-account token used by /query.
+#                            Reaches production data only via a read-only share,
+#                            so a leaked QUERY_PASSWORD cannot modify telemetry.
+#
+# Optional vars for /query (defaults shown):
+#   MOTHERDUCK_QUERY_DATABASE    = "my_db"        service account's own database
+#   MOTHERDUCK_QUERY_SHARE_ALIAS = "sector_share" alias the share is attached as
 #   QUERY_PASSWORD       — shared password for web app /query access

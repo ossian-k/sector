@@ -153,8 +153,44 @@ wrangler secret put MOTHERDUCK_DATABASE
 wrangler secret put MOTHERDUCK_TOKEN
 wrangler secret put QUERY_PASSWORD
 
+# Read-only token for /query — see "Read-only analytics access" below
+wrangler secret put MOTHERDUCK_QUERY_TOKEN
+
 wrangler deploy
 ```
+
+#### Read-only analytics access
+
+`/query` executes caller-supplied SQL, so it never uses the read/write token
+that the ingest path uses. Instead:
+
+1. Create a MotherDuck **service account**. It gets its own database (`my_db`)
+   and cannot see the production database at all.
+2. **Share** the production database with that service account, with automatic
+   updates enabled, and attach it once as `sector_share`:
+   ```sql
+   ATTACH 'md:_share/<db>/<share-uuid>';
+   ```
+   The attachment persists, so the Worker never re-attaches.
+3. Store the service account's token as `MOTHERDUCK_QUERY_TOKEN`.
+
+MotherDuck attaches shares in read-only mode, so writes are refused by the
+engine rather than by inspecting the SQL text:
+
+```
+Cannot execute statement of type "DELETE" on database "sector_share"
+which is attached in read-only mode!
+```
+
+Two consequences worth knowing:
+
+- The share auto-updates roughly once a minute, and each request issues
+  `REFRESH DATABASE` because a new session does not otherwise observe the
+  newest snapshot.
+- Queries can still read external URLs via `read_csv('https://…')`. MotherDuck
+  offers no way to disable that per account. The request originates from
+  MotherDuck's compute, and any caller able to reach `/query` already holds
+  `QUERY_PASSWORD`, so this is accepted rather than mitigated.
 
 Then add one AES key row per device to D1 `device_keys` — without it the consumer can't decrypt that device's uploads.
 
