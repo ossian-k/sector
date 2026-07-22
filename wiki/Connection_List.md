@@ -2,7 +2,7 @@
 ## Current firmware pin map
 ### Version 3.0 | April 16, 2026
 
-This netlist matches [`src/embedded/config.h`](src/embedded/config.h), not the older C3 wiring used in earlier wiki drafts.
+This netlist matches [`src/embedded/config.h`](../src/embedded/config.h), not the older C3 wiring used in earlier wiki drafts.
 
 ---
 

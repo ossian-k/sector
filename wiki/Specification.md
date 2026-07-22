@@ -37,7 +37,7 @@ The current firmware does not write on-device `.metrics` files. Trip metrics are
 
 ### 2.2 Pin map
 
-This is the live pin map from [`src/embedded/config.h`](src/embedded/config.h).
+This is the live pin map from [`src/embedded/config.h`](../src/embedded/config.h).
 
 | Signal | GPIO | Notes |
 |---|---:|---|
@@ -66,7 +66,7 @@ This is the live pin map from [`src/embedded/config.h`](src/embedded/config.h).
 
 ### 3.1 Boot flow
 
-Current boot order from [`src/embedded/boot.cpp`](src/embedded/boot.cpp):
+Current boot order from [`src/embedded/boot.cpp`](../src/embedded/boot.cpp):
 
 1. Start Serial and read the display switch.
 2. Start I2C and probe the OLED.
@@ -85,7 +85,7 @@ Current boot order from [`src/embedded/boot.cpp`](src/embedded/boot.cpp):
 
 ### 3.2 Runtime loop
 
-The main loop runs every `100 ms` in [`src/embedded/runtime.cpp`](src/embedded/runtime.cpp).
+The main loop runs every `100 ms` in [`src/embedded/runtime.cpp`](../src/embedded/runtime.cpp).
 
 Per tick it:
 
@@ -118,7 +118,7 @@ Per tick it:
 
 The OLED is rendered incrementally to avoid long blocking I2C bursts.
 
-Current display states implemented in [`src/embedded/display.cpp`](src/embedded/display.cpp):
+Current display states implemented in [`src/embedded/display.cpp`](../src/embedded/display.cpp):
 
 - boot splash
 - boot sync screen
@@ -134,7 +134,7 @@ GPIO 10 controls both the OLED and the active driver at runtime. HIGH = driver 1
 
 The firmware drives a single RGB LED on GPIO 8 using `Adafruit_NeoPixel`.
 
-Current modes from [`src/embedded/power.cpp`](src/embedded/power.cpp):
+Current modes from [`src/embedded/power.cpp`](../src/embedded/power.cpp):
 
 - logging: green
 - waiting for GPS: amber blink
@@ -157,7 +157,7 @@ Legacy fallback reads from `/logs`, but new writes use the per-device path shape
 
 ### 4.2 Log file format
 
-Current device-side format from [`src/embedded/storage.cpp`](src/embedded/storage.cpp):
+Current device-side format from [`src/embedded/storage.cpp`](../src/embedded/storage.cpp):
 
 - 16-byte random IV
 - encrypted packed binary records
@@ -207,7 +207,7 @@ ESP32 -> POST /sync/challenge
       -> queue ingest
 ```
 
-Important details from [`src/embedded/sync.cpp`](src/embedded/sync.cpp):
+Important details from [`src/embedded/sync.cpp`](../src/embedded/sync.cpp):
 
 - only `log` files are uploaded
 - metrics uploads are ignored
@@ -219,7 +219,7 @@ Background sync code still exists, but `ENABLE_BACKGROUND_SYNC` defaults to `0` 
 
 ### 5.2 Worker endpoints
 
-Current Worker routes from [`src/worker/index.js`](src/worker/index.js):
+Current Worker routes from [`src/worker/index.js`](../src/worker/index.js):
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -231,7 +231,7 @@ Current Worker routes from [`src/worker/index.js`](src/worker/index.js):
 
 ### 5.3 D1
 
-Current D1 tables from [`src/worker/migrations/001_d1_schema.sql`](src/worker/migrations/001_d1_schema.sql):
+Current D1 tables from [`src/worker/migrations/001_d1_schema.sql`](../src/worker/migrations/001_d1_schema.sql):
 
 - `devices`
 - `gps_logs`
@@ -257,7 +257,7 @@ Queue consumers:
 
 ### 5.5 MotherDuck sync
 
-Current behavior from [`src/worker/sync.js`](src/worker/sync.js):
+Current behavior from [`src/worker/sync.js`](../src/worker/sync.js):
 
 - session completion inserts dirty scopes
 - a debounced queue wakeup is scheduled after 60 seconds
@@ -282,7 +282,7 @@ Firmware provisioning currently requires:
 - one or more WiFi credential pairs in NVS
 - `aes_key` as a 32-character hex string
 
-If `device_id` or WiFi credentials are missing, the firmware falls back to serial provisioning via [`src/embedded/wifi_config.cpp`](src/embedded/wifi_config.cpp). During this flow the user is also prompted for an optional `device_id_alt`; pressing Enter skips it.
+If `device_id` or WiFi credentials are missing, the firmware falls back to serial provisioning via [`src/embedded/wifi_config.cpp`](../src/embedded/wifi_config.cpp). During this flow the user is also prompted for an optional `device_id_alt`; pressing Enter skips it.
 
 If the device is already provisioned but has no `device_id_alt`, a lighter serial prompt fires once at the next boot to collect only the alt ID.
 

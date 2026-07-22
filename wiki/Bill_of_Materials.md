@@ -62,7 +62,7 @@ If a PCB or harness still follows the older wiki mapping, it does not match the 
 
 ## 5. Software dependencies reflected in hardware
 
-The current PlatformIO dependencies in [`platformio.ini`](platformio.ini) imply:
+The current PlatformIO dependencies in [`platformio.ini`](../platformio.ini) imply:
 
 - `DFRobot_BMI160` for the IMU
 - `U8g2` for the OLED
