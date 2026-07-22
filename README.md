@@ -1,6 +1,6 @@
 # Sector
 
-Sector logs GPS and motion data from a group of cars, encrypts it on the device, and syncs it to the cloud, where it gets turned into corner-by-corner comparisons and leaderboards and shown on a map-based web app.
+Sector logs GPS and motion data from a group of cars, encrypts it on the device, and syncs it to the cloud. The web app draws the result on a map, with corner-by-corner comparisons and leaderboards.
 
 It started as a way for a few of us to settle who's actually quicker on a road trip. I built it end to end: the carrier PCB, the ESP32 firmware, the Cloudflare backend and the front-end.
 
@@ -9,25 +9,28 @@ It started as a way for a few of us to settle who's actually quicker on a road t
 - Logs GPS at 10 Hz (u-blox M10050) alongside a 50 Hz IMU (BMI160), with per-second summaries.
 - Works out the usual numbers per day: 0–60, 0–100, quarter-mile, top speed, distance and speed-band timing.
 - Encrypts every hourly log file with AES-128-GCM and uploads it on the next boot.
-- Compares the same corner across different cars even though everyone drives the route slightly differently, by matching on position and timing in DuckDB rather than on fixed corner numbers.
+- Compares the same corner across different cars even though everyone drives the route slightly differently. DuckDB matches corners on position and timing, so nothing depends on fixed corner numbers.
 
 ## How it fits together
 
 ```mermaid
 flowchart LR
-  A["ESP32-C3 logger<br/>GPS 10 Hz · IMU 50 Hz<br/>AES-128-GCM"] -->|"1 challenge / signed session"| B["Cloudflare Worker"]
+  A["ESP32-C3 logger<br/>GPS 10 Hz, IMU 50 Hz<br/>AES-128-GCM"] -->|"1 challenge / signed session"| B["Cloudflare Worker"]
   A -->|"2 presigned PUT"| C[("R2<br/>raw uploads")]
   A -->|"3 commit"| B
-  B --> D["Queue<br/>upload-ingest"]
-  D --> E["Consumer<br/>decrypt · parse"]
-  E --> F[("D1<br/>operational store")]
+  B -->|"4 enqueue"| D["Queue<br/>upload-ingest"]
+  D --> E["Consumer<br/>decrypt, parse"]
+  C -->|"5 fetch object"| E
+  E -->|"6 parsed rows"| F[("D1<br/>operational store")]
+  F -.->|"device AES key"| E
   F -->|"debounced sync"| G[("MotherDuck<br/>DuckDB")]
-  G --> H["Web app<br/>Cloudflare Pages · MapLibre GL"]
+  H["Web app<br/>Cloudflare Pages, MapLibre GL"] -->|"POST /query"| B
+  B -->|"read-only share"| G
 ```
 
-The short version: on boot a device asks the Worker for a one-time challenge, signs a session with an HMAC derived from its AES key, and uploads its closed log files straight to R2 using presigned URLs. Committing the session drops a job on a queue. The consumer looks up that device's key in D1, decrypts and parses the files, and writes them into D1. A debounced sync then pushes D1 into MotherDuck and rebuilds the tables the web app reads from.
+On boot a device asks the Worker for a one-time challenge, signs a session with an HMAC derived from its AES key, and uploads its closed log files straight to R2 using presigned URLs. Committing the session drops a job on a queue. The consumer looks up that device's key in D1, decrypts and parses the files, and writes them into D1. A debounced sync then pushes D1 into MotherDuck and rebuilds the tables the web app reads from.
 
-The keys never leave the device or the server, and decryption happens server-side in the consumer rather than anywhere a browser can reach.
+The keys never leave the device or the server. Decryption happens server-side in the consumer, where no browser can reach it.
 
 ## Stack
 
@@ -67,7 +70,7 @@ The keys never leave the device or the server, and decryption happens server-sid
 
 ## Firmware
 
-The device logs to SD in encrypted hourly files, keeps a running set of daily metrics, and syncs on boot over a phone hotspot. A few things worth knowing:
+The device logs to SD in encrypted hourly files, keeps a running set of daily metrics, and syncs on boot over a phone hotspot.
 
 - Encrypted hourly logs are named `YYYY-MM-DD-HH.logenc`; daily metrics are `YYYY-MM-DD.metrics`.
 - Sync is boot-time only, using `session → signed PUT → commit`.
@@ -119,8 +122,8 @@ pio run -e <car-env> --target upload   # a specific car
 
 The Worker base URL isn't compiled into the firmware — it lives in NVS as `sync_base_url`, next to `device_id` and the WiFi credentials, so it can change per device without reflashing. Set it either way:
 
-- **Interactively** — on a boot where NVS has no `sync_base_url`, the device prompts for it over serial. If the device is otherwise provisioned (device ID and WiFi already set), that prompt waits ~30s and then continues with sync disabled, so a car with no console attached still boots and logs rather than hanging.
-- **Bulk** — add the `sync_base_url` row to each car's `provisioning/nvs_<car>.csv` before running `generate_nvs.py` (see [`provisioning/nvs_example.csv`](provisioning/nvs_example.csv)).
+- **Interactively.** On a boot where NVS has no `sync_base_url`, the device prompts for it over serial. If the device is otherwise provisioned (device ID and WiFi already set), that prompt waits ~30s and then continues with sync disabled, so a car with no console attached still boots and logs.
+- **Bulk.** Add the `sync_base_url` row to each car's `provisioning/nvs_<car>.csv` before running `generate_nvs.py` (see [`provisioning/nvs_example.csv`](provisioning/nvs_example.csv)).
 
 ### Boot sequence
 
@@ -174,15 +177,15 @@ that the ingest path uses. Instead:
    The attachment persists, so the Worker never re-attaches.
 3. Store the service account's token as `MOTHERDUCK_QUERY_TOKEN`.
 
-MotherDuck attaches shares in read-only mode, so writes are refused by the
-engine rather than by inspecting the SQL text:
+MotherDuck attaches shares in read-only mode, so the engine refuses writes. No
+inspection of the SQL text is involved:
 
 ```
 Cannot execute statement of type "DELETE" on database "sector_share"
 which is attached in read-only mode!
 ```
 
-Two consequences worth knowing:
+Two consequences:
 
 - The share auto-updates roughly once a minute, and each request issues
   `REFRESH DATABASE` because a new session does not otherwise observe the
@@ -190,24 +193,24 @@ Two consequences worth knowing:
 - Queries can still read external URLs via `read_csv('https://…')`. MotherDuck
   offers no way to disable that per account. The request originates from
   MotherDuck's compute, and any caller able to reach `/query` already holds
-  `QUERY_PASSWORD`, so this is accepted rather than mitigated.
+  `QUERY_PASSWORD`, so this is accepted, not mitigated.
 
 Then add one AES key row per device to D1 `device_keys` — without it the consumer can't decrypt that device's uploads.
 
 ### Web app (Cloudflare Pages)
 
 The dashboard in [`src/web`](src/web) is deployed to Cloudflare Pages
-separately from the Worker. It calls `/query` on its own origin rather than a
-hardcoded Worker URL, so the real Worker domain never ships to the browser.
+separately from the Worker. It calls `/query` on its own origin, so the real
+Worker domain never ships to the browser.
 The proxy is a Pages Function, [`src/web/functions/query.js`](src/web/functions/query.js),
-which forwards the request to the Worker over a **Service binding** — the call
-stays inside Cloudflare's network, and no Worker URL appears anywhere. (A
+which forwards the request to the Worker over a **Service binding**, so the call
+stays inside Cloudflare's network and no Worker URL appears anywhere. (A
 `_redirects` rewrite can't be used: Pages only proxies `GET` through `_redirects`
 and answers `405` to the app's `POST /query`.)
 
 The `SYNC_WORKER` binding is declared in [`src/web/wrangler.toml`](src/web/wrangler.toml)
 (`[[services]]` → the `sector` Worker), so both `wrangler pages deploy` and
-`wrangler pages dev` pick it up — no dashboard step needed.
+`wrangler pages dev` pick it up. No dashboard step needed.
 
 For local dev, run the Worker alongside the Pages site (the binding resolves to
 the locally running Worker):
@@ -256,7 +259,7 @@ car1/upload_manifest.jsonl
 
 The R2 object key mirrors that path without the leading slash.
 
-One caveat: only *closed* hourly files are synced (on boot or catch-up). The current-hour `.logenc` isn't safe to upload until it's been closed by rollover or a reboot.
+Only *closed* hourly files are synced (on boot or catch-up). The current-hour `.logenc` isn't safe to upload until it's been closed by rollover or a reboot.
 
 ## Still to do
 
