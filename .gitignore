@@ -26,4 +26,9 @@ post_trip_analysis/
 .dev.vars
 .wrangler/
 
+# Local secrets — never commit
+.env
+.env.*
+!.env.example
+
 TODO.md
