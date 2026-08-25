@@ -1,5 +1,11 @@
 #include <Arduino.h>
 #include <time.h>
+#include <ctype.h>
+#include <string.h>
+
+#ifndef UNIT_TEST
+#include <esp_system.h>
+#endif
 
 #include "runtime.h"
 
@@ -11,12 +17,111 @@
 #include "metrics.h"
 #include "display.h"
 #include "sync.h"
+#include "provisioning.h"
+#include "espnow_sync.h"
+#include "closed_file_catalog_store.h"
+#include "closed_file_id.h"
 
 namespace {
 
 static constexpr unsigned long DISPLAY_SWITCH_DEBOUNCE_MS = 50;
 static constexpr unsigned long LOG_OPEN_RETRY_BACKOFF_MS = 1000;
 static constexpr uint8_t SD_OPEN_FAILURE_LIMIT = 3;
+static ClosedFileCatalogStore gClosedFileCatalog;
+static String gClosedFileCatalogRoot;
+
+// Every runtime SD write fault funnels through here. CLOSED_FILE_SYNC_PLAN.md:
+// "stop further SD writes, retain diagnostics, close what can safely be
+// closed, and reboot into the qualification ladder. Never hot-remount." The
+// restart is what re-runs initSD()'s ladder; re-probing in place is
+// deliberately not attempted, because SD.end()/SD.begin() with handles
+// possibly still live is the use-after-free path the vendored SD library is
+// patched around (scripts/patch_sd_library.py).
+//
+// Logging is already disabled by the time control reaches here, so a restart
+// costs only a GPS reacquisition - strictly less than staying wedged for the
+// remainder of the session, which is what used to happen. Once the budget is
+// spent the fault is absorbed and the device keeps running with logging off,
+// exactly as it did before.
+static void disableSdLoggingForSession(HardwareState &hardware, const char *reason) {
+    hardware.sdLoggingDisabledForSession = true;
+    closeLogFile();  // a faulted close deliberately writes no HMAC
+    Serial.printf("SD logging disabled for this session: %s\n", reason);
+    // handlePowerLoss() seals through this same path, so a fault there must
+    // not divert into a restart: the caller is on its way to executeShutdown()
+    // with only supercap hold-up left, and rebooting would spend that on a
+    // boot the card is in no state to complete. Leaving the session unmarked
+    // is the correct outcome anyway - it is the dirty-shutdown evidence that
+    // schedules the next boot's integrity sweep.
+    if (isPowerLost()) {
+        Serial.println("SD recovery: power loss in progress, shutting down instead of restarting");
+        return;
+    }
+    if (!sdRecoveryConsumeRebootBudget()) {
+        Serial.printf("SD recovery: %u restarts already spent this power cycle, "
+                      "staying disabled until the next power-on\n",
+                      (unsigned)sdRecoveryRebootsUsed());
+        return;
+    }
+    Serial.printf("SD recovery: restarting into the qualification ladder (%u of %u)\n",
+                  (unsigned)sdRecoveryRebootsUsed(), (unsigned)SD_RECOVERY_REBOOT_LIMIT);
+    Serial.flush();
+#ifndef UNIT_TEST
+    esp_restart();
+#endif
+}
+
+static bool parseAesKey(const String &hex, uint8_t out[ENCRYPTION_KEY_LEN]) {
+    if (hex.length() != ENCRYPTION_KEY_LEN * 2) return false;
+    for (int i = 0; i < ENCRYPTION_KEY_LEN; ++i) {
+        const char digits[] = "0123456789abcdef";
+        char hi = (char)tolower((unsigned char)hex[i * 2]);
+        char lo = (char)tolower((unsigned char)hex[i * 2 + 1]);
+        const char *h = strchr(digits, hi);
+        const char *l = strchr(digits, lo);
+        if (!h || !l) return false;
+        out[i] = (uint8_t)(((h - digits) << 4) | (l - digits));
+    }
+    return true;
+}
+
+static bool registerClosedFile(const String &path, const ProvisioningState &provisioning,
+                               const LogSlotSummary &summary,
+                               const uint32_t *sealedSize = nullptr,
+                               const uint32_t *sealedCrc = nullptr) {
+    uint8_t key[ENCRYPTION_KEY_LEN];
+    uint8_t fileId[CLOSED_FILE_ID_BYTES];
+    uint32_t size = 0, crc = 0;
+    String relative = path;
+    if (relative.startsWith("/")) relative = relative.substring(1);
+    const String root = getClosedFileCatalogRoot();
+    if (!parseAesKey(provisioning.aesKeyHex, key)) return false;
+    if (sealedSize) size = *sealedSize;
+    else if (!getClosedFileSize(path, size)) return false;
+    if (sealedCrc) crc = *sealedCrc;
+    else if (!computeClosedFileCrc(path, crc)) return false;
+    if (!deriveClosedFileId(key, sizeof(key), relative.c_str(), fileId)) return false;
+    CatalogRow row;
+    catalogInitializeRow(row);
+    memcpy(row.fileId, fileId, sizeof(row.fileId));
+    row.sizeBytes = size;
+    row.crc32 = crc;
+    row.bootId = provisioning.bootSessionId;
+    row.firstSeq = summary.firstSeq;
+    row.lastSeq = summary.lastSeq;
+    row.firstTsMs = summary.firstTsMs;
+    row.lastTsMs = summary.lastTsMs;
+    row.recordCount = summary.recordCount;
+    if (!catalogSetText(row.canonicalPath, sizeof(row.canonicalPath), relative.c_str()) ||
+        !catalogSetText(row.source, sizeof(row.source), provisioning.activeDeviceId.c_str())) return false;
+    if (gClosedFileCatalogRoot != root) {
+        if (!gClosedFileCatalog.begin(root)) return false;
+        gClosedFileCatalogRoot = root;
+    }
+    if (gClosedFileCatalog.hasActiveCanonicalPath(relative.c_str())) return true;
+    BENCH_FAULT_CHECKPOINT("catalogue WAL write");
+    return gClosedFileCatalog.commitNew(row);
+}
 
 static void formatNonUbxHex(const GPSDebugStats &stats, char *out, size_t outLen) {
     if (outLen == 0) return;
@@ -44,6 +149,7 @@ static void resetPerSecondLoopStats(LoopStats &loopStats) {
     loopStats.imuReadMsThisSecond = 0;
     loopStats.metricsMsThisSecond = 0;
     loopStats.sdWriteMsThisSecond = 0;
+    loopStats.espNowSyncMsThisSecond = 0;
     loopStats.displayMsThisSecond = 0;
     loopStats.loopMsThisSecond = 0;
 }
@@ -114,6 +220,10 @@ static bool pollDisplaySwitch(HardwareState &hardware, DisplaySwitchState &displ
     }
 }
 
+static bool rotateLogSegment(LogClockState &logClock,
+                             HardwareState &hardware,
+                             const ProvisioningState &provisioning);
+
 static void handleDriverSwitch(AppState &state) {
     const String &newId = state.displaySwitch.stableHigh
         ? state.provisioning.deviceId
@@ -124,10 +234,17 @@ static void handleDriverSwitch(AppState &state) {
         return;
     }
 
+    // The old driver's file must cross the journal -> HMAC -> catalogue
+    // commit point while its old identity/root is still active. A bare close
+    // here made the file permanently invisible to both closed-file routes.
+    if (getCurrentOpenLogPath().length() > 0 &&
+        !rotateLogSegment(state.logClock, state.hardware, state.provisioning)) {
+        Serial.println("Driver switch deferred: previous log could not be sealed safely");
+        return;
+    }
+
     state.provisioning.activeDeviceId = newId;
     Serial.printf("Driver switched to: %s\n", newId.c_str());
-
-    closeLogFile();
     configureStoragePaths(newId);
 
     if (state.hardware.sdAvailable && !state.hardware.sdLoggingDisabledForSession) {
@@ -139,33 +256,24 @@ static void handleDriverSwitch(AppState &state) {
             state.provisioning.bootSessionId);
         Serial.printf("New log path: %s\n", state.logClock.currentLogPath.c_str());
     }
-
-#if ENABLE_BACKGROUND_SYNC
-    initBackgroundSync(newId,
-                       state.provisioning.deviceMac,
-                       state.provisioning.wifiNetworks,
-                       state.provisioning.wifiNetworkCount);
-#endif
 }
 
-static void handlePowerLoss() {
+static void handlePowerLoss(AppState &state) {
     if (isPowerLost()) {
         Serial.println("Power loss detected - shutting down");
+        // This is the only orderly shutdown path. Seal through the same
+        // journal -> HMAC -> catalogue sequence as normal rotation before
+        // power.cpp enters deep sleep; a bare close would leave an otherwise
+        // recoverable active file invisible to the closed-file catalogue.
+        if (state.hardware.sdAvailable && !state.hardware.sdLoggingDisabledForSession &&
+            state.logClock.currentLogPath.length() > 0) {
+            if (rotateLogSegment(state.logClock, state.hardware, state.provisioning)) {
+                markClosedFileSessionClean(state.provisioning);
+            }
+        } else {
+            markClosedFileSessionClean(state.provisioning);
+        }
         executeShutdown();
-    }
-}
-
-static void tickBackgroundSync(BackgroundSyncInputs &backgroundSync,
-                               const LogClockState &logClock) {
-#if ENABLE_BACKGROUND_SYNC
-    updateBackgroundSyncInputs(backgroundSync.speedMph,
-                               backgroundSync.gpsValid,
-                               logClock.currentLogPath,
-                               backgroundSync.lastLoopElapsedMs);
-    syncTick();
-#endif
-    if (backgroundSyncActive) {
-        serviceStatusLed();
     }
 }
 
@@ -185,37 +293,112 @@ static void maybeAcquirePostTimeoutFix(HardwareState &hardware, const GPSRecord 
     }
 }
 
-static void maybeRotateLogSegment(LogClockState &logClock,
-                                  const HardwareState &hardware,
-                                  const ProvisioningState &provisioning,
-                                  const GPSRecord &gps) {
-    if (!(gps.fresh_update && gps.gps_valid && gps.year > 2000)) {
-        return;
-    }
-    if (!isNewLogSegment(logClock, gps)) {
-        return;
-    }
+// Closes the active log segment, records its content summary, and opens the
+// next path for logClock's current date-hour. Within the same hour
+// getAvailableLogPath yields a -cNNN sibling, which carries the same
+// -b%08lu boot token, so espnow_sync's isThisBootFile/extractBootIdFromPath
+// match it either way.
+static bool rotateLogSegment(LogClockState &logClock,
+                             HardwareState &hardware,
+                             const ProvisioningState &provisioning) {
+    if (!hardware.sdAvailable || hardware.sdLoggingDisabledForSession) return false;
 
-    bool newDay = (gps.day != logClock.currentDay ||
-                   gps.month != logClock.currentMonth ||
-                   gps.year != logClock.currentYear);
-    Serial.println(newDay ? "Day rollover detected" : "Hour rollover detected");
-    if (newDay) initMetrics();
-    logClock.currentYear = gps.year;
-    logClock.currentMonth = gps.month;
-    logClock.currentDay = gps.day;
-    logClock.currentHour = gps.hour;
-    if (hardware.sdAvailable && !hardware.sdLoggingDisabledForSession) {
-        closeLogFile();
+    if (getCurrentOpenLogPath().length() == 0) {
         logClock.currentLogPath = getAvailableLogPath(logClock.currentYear,
                                                       logClock.currentMonth,
                                                       logClock.currentDay,
                                                       logClock.currentHour,
                                                       provisioning.bootSessionId);
-        if (newDay) {
-            resetSyncOffset(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
-        }
+        return true;
     }
+
+    const String closingLogPath = logClock.currentLogPath;
+    // Persist the close summary before writing the final HMAC.  If power is
+    // cut at any later point, boot can rebuild a valid encrypted file and
+    // append it to the manifest without scanning the SD card.
+    flushLogFile();
+    LogSlotSummary closedSummary;
+    getLogSlotSummary(0, closedSummary);
+    BENCH_FAULT_CHECKPOINT("active-journal sealing");
+    const bool journalSealed = sealActiveLogJournal(closingLogPath, closedSummary);
+    BENCH_FAULT_CHECKPOINT("close");
+    const bool fileSealed = closeLogFileSafely();
+    uint32_t sealedSize = 0, sealedCrc = 0;
+    const bool integrityReady = fileSealed && getSealedLogIntegrity(0, sealedSize, sealedCrc);
+    if (!journalSealed || !integrityReady) {
+        Serial.printf("Closed-file seal failed for %s (journal=%d file=%d)\n",
+                      closingLogPath.c_str(), journalSealed ? 1 : 0, integrityReady ? 1 : 0);
+        disableSdLoggingForSession(hardware, "closed-file seal failed");
+        return false;
+    }
+    const bool catalogueRegistered = registerClosedFile(closingLogPath, provisioning, closedSummary,
+                                                        &sealedSize, &sealedCrc);
+    if (!catalogueRegistered) {
+        Serial.printf("Closed-file catalogue registration failed for %s\n", closingLogPath.c_str());
+    }
+    // The catalogue transaction is the v3 sealing commit point. Keep the
+    // recovery journal intact if it failed; there is no manifest side path.
+    if (catalogueRegistered) {
+        clearActiveLogJournal(closingLogPath);
+        // A complete seal-and-register cycle is the only proof the card is
+        // genuinely healthy, so it is the only thing that restores the restart
+        // allowance. Resetting on a successful mount instead would let a card
+        // that qualifies at boot and then faults under load restart forever.
+        sdRecoveryResetBudget();
+    } else {
+        disableSdLoggingForSession(hardware, "closed-file catalogue registration failed");
+        return false;
+    }
+    logClock.currentLogPath = getAvailableLogPath(logClock.currentYear,
+                                                  logClock.currentMonth,
+                                                  logClock.currentDay,
+                                                  logClock.currentHour,
+                                                  provisioning.bootSessionId);
+    return catalogueRegistered;
+}
+
+static void maybeRotateLogSegment(LogClockState &logClock,
+                                  HardwareState &hardware,
+                                  const ProvisioningState &provisioning,
+                                  const GPSRecord &gps) {
+    // Size/age limits use monotonic time, so they still seal a full segment
+    // while GPS is stale. Calendar boundaries remain GPS-authoritative.
+    const bool closedFileLimit = activeLogNeedsRotation(millis());
+    const bool calendarBoundary = gps.fresh_update && gps.gps_valid && gps.year > 2000 &&
+                                  isNewLogSegment(logClock, gps);
+    if (!closedFileLimit && !calendarBoundary) {
+        return;
+    }
+
+    bool newDay = calendarBoundary && (gps.day != logClock.currentDay ||
+                   gps.month != logClock.currentMonth ||
+                   gps.year != logClock.currentYear);
+    Serial.println(closedFileLimit && !calendarBoundary ? "Closed-file size/age rotation" :
+                   (newDay ? "Day rollover detected" : "Hour rollover detected"));
+    if (newDay) initMetrics();
+    if (calendarBoundary) {
+        logClock.currentYear = gps.year;
+        logClock.currentMonth = gps.month;
+        logClock.currentDay = gps.day;
+        logClock.currentHour = gps.hour;
+    }
+    rotateLogSegment(logClock, hardware, provisioning);
+    if (newDay && hardware.sdAvailable && !hardware.sdLoggingDisabledForSession) {
+        resetSyncOffset(logClock.currentYear, logClock.currentMonth, logClock.currentDay);
+    }
+}
+
+// Honors espnow_sync's requestLogRotation (storage.h). Runs before
+// writeCurrentRecord so the write-first invariant below is preserved, and
+// needs no GPS fix of its own — it reuses logClock's already-established
+// date-hour rather than deriving a new one.
+static void honorRequestedLogRotation(LogClockState &logClock,
+                                      HardwareState &hardware,
+                                      const ProvisioningState &provisioning) {
+    if (!consumeLogRotationRequest()) return;
+    if (logClock.currentYear == 0) return;  // no date established yet: nothing to name a file after
+    Serial.println("On-demand log rotation requested");
+    rotateLogSegment(logClock, hardware, provisioning);
 }
 
 static void sampleImu(const HardwareState &hardware, LoopStats &loopStats) {
@@ -257,16 +440,15 @@ static bool writeCurrentRecord(HardwareState &hardware,
     }
 
     unsigned long sectionStart = millis();
-    if (!openLogFile(logClock.currentLogPath)) {
+    if (!beginActiveLogJournal(logClock.currentLogPath) ||
+        !openLogFile(logClock.currentLogPath)) {
         loopStats.openFailuresThisSecond++;
         hardware.lastSdOpenFailureMs = millis();
         if (hardware.consecutiveSdOpenFailures < 0xFF) {
             hardware.consecutiveSdOpenFailures++;
         }
         if (hardware.consecutiveSdOpenFailures >= SD_OPEN_FAILURE_LIMIT) {
-            hardware.sdLoggingDisabledForSession = true;
-            closeLogFile();
-            Serial.println("SD logging disabled for this session after repeated open failures");
+            disableSdLoggingForSession(hardware, "repeated log open failures");
         }
         loopStats.sdWriteMsThisSecond += millis() - sectionStart;
     } else {
@@ -278,6 +460,9 @@ static bool writeCurrentRecord(HardwareState &hardware,
             loopStats.writesSucceededThisSecond++;
         } else {
             loopStats.writeFailuresThisSecond++;
+            if (logSlotWriteFaulted(0)) {
+                disableSdLoggingForSession(hardware, "record write fault");
+            }
         }
     }
 #endif
@@ -300,7 +485,7 @@ static void handlePerSecondTasks(HardwareState &hardware,
     if (LOG_RATE_DEBUG) {
         char sigHex[3 * 8] = {};
         formatNonUbxHex(loopStats.gpsDebugStatsThisSecond, sigHex, sizeof(sigHex));
-        Serial.printf("[%lu] log_rate: loop=%d gpsBaud=%lu gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu zero=%lu dollars=%lu sync2bad=%lu sig='%s' sigHex='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu openFail=%lu writeFail=%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu displayMs=%lu loopMs=%lu\n",
+        Serial.printf("[%lu] log_rate: loop=%d gpsBaud=%lu gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu zero=%lu dollars=%lu sync2bad=%lu sig='%s' sigHex='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu openFail=%lu writeFail=%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu espNowMs=%lu displayMs=%lu loopMs=%lu\n",
                       millis(),
                       loopStats.loopCounter,
                       getGPSUartBaud(),
@@ -324,6 +509,7 @@ static void handlePerSecondTasks(HardwareState &hardware,
                       static_cast<unsigned long>(loopStats.imuReadMsThisSecond),
                       static_cast<unsigned long>(loopStats.metricsMsThisSecond),
                       static_cast<unsigned long>(loopStats.sdWriteMsThisSecond),
+                      static_cast<unsigned long>(loopStats.espNowSyncMsThisSecond),
                       static_cast<unsigned long>(loopStats.displayMsThisSecond),
                       static_cast<unsigned long>(loopStats.loopMsThisSecond));
     }
@@ -368,14 +554,9 @@ static void serviceDisplayQueue(const HardwareState &hardware, LoopStats &loopSt
     }
 }
 
-static void maintainLoopTiming(BackgroundSyncInputs &backgroundSync,
-                               LoopStats &loopStats,
-                               unsigned long loopStart,
-                               const GPSRecord &gps) {
+static void maintainLoopTiming(LoopStats &loopStats,
+                               unsigned long loopStart) {
     unsigned long elapsed = millis() - loopStart;
-    backgroundSync.speedMph = gps.speed_mph;
-    backgroundSync.gpsValid = gps.gps_valid;
-    backgroundSync.lastLoopElapsedMs = elapsed;
     loopStats.loopMsThisSecond += elapsed;
     if (elapsed < LOOP_INTERVAL_MS) {
         delay(LOOP_INTERVAL_MS - elapsed);
@@ -385,6 +566,11 @@ static void maintainLoopTiming(BackgroundSyncInputs &backgroundSync,
 }  // namespace
 
 namespace runtime {
+
+bool registerRecoveredClosedFile(const String &path, const ProvisioningState &provisioning,
+                                 const LogSlotSummary &summary) {
+    return registerClosedFile(path, provisioning, summary);
+}
 
 void tick(AppState &state) {
 #if SD_WRITE_ONLY_TEST_MODE
@@ -397,30 +583,42 @@ void tick(AppState &state) {
     if (pollDisplaySwitch(state.hardware, state.displaySwitch)) {
         handleDriverSwitch(state);
     }
-    handlePowerLoss();
-    tickBackgroundSync(state.backgroundSync, state.logClock);
+    handlePowerLoss(state);
 
     GPSRecord gpsRecord = sampleGps(state.loopStats);
     maybeAcquirePostTimeoutFix(state.hardware, gpsRecord);
     maybeRotateLogSegment(state.logClock, state.hardware, state.provisioning, gpsRecord);
 
     sampleImu(state.hardware, state.loopStats);
-    state.loopStats.lastAccelSummary =
-        computeAccelSummary(gpsRecord.gps_valid, gpsRecord.speed_mph, gpsRecord.heading_deg);
+    state.loopStats.lastAccelSummary = computeAccelSummary();
     resetAccelBuffer();
 
     state.loopStats.loopCounter++;
     updatePerTickMetrics(state.loopStats, gpsRecord);
 
+    // Invariant: writeCurrentRecord always runs, and completes, before
+    // espnowSync::tick() on this one thread — an SD read inside tick()
+    // (sendData()/refillReadAhead(), which are SD-backed) can therefore
+    // never interleave with a log write within a tick. This is the real
+    // guarantee protecting the write; it holds as long as tick()'s reads
+    // stay synchronous on this thread — if they ever move to a background
+    // task, that would need a real mutex, not the sdBusy flag this codebase
+    // used to declare (removed: it was never actually set anywhere, see
+    // espnow_sync.cpp).
+    honorRequestedLogRotation(state.logClock, state.hardware, state.provisioning);
     bool logWriteSucceeded = writeCurrentRecord(state.hardware,
                                                 state.logClock,
                                                 state.loopStats,
                                                 gpsRecord);
     updateLoggingLed(logWriteSucceeded);
 
+    unsigned long espNowSyncStart = millis();
+    espnowSync::tick(loopStart);
+    state.loopStats.espNowSyncMsThisSecond += millis() - espNowSyncStart;
+
     handlePerSecondTasks(state.hardware, state.loopStats, gpsRecord);
     serviceDisplayQueue(state.hardware, state.loopStats);
-    maintainLoopTiming(state.backgroundSync, state.loopStats, loopStart, gpsRecord);
+    maintainLoopTiming(state.loopStats, loopStart);
 }
 
 }  // namespace runtime

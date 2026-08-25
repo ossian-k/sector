@@ -19,6 +19,13 @@ struct ProvisioningState {
     size_t wifiNetworkCount = 0;
     String aesKeyHex;
     uint32_t bootSessionId = 0;
+    // False when the identity-critical NVS counter could not be advanced and
+    // read back. Logging/relay must not create a path with a reusable boot ID.
+    bool bootSessionIdValid = false;
+    // Set before SD/catalogue work starts. A dirty previous session or every
+    // eighth session requires the bounded catalogue integrity sweep.
+    bool integritySweepDue = true;
+    bool previousSessionClean = false;
 };
 
 struct HardwareState {
@@ -52,17 +59,12 @@ struct LoopStats {
     uint32_t imuReadMsThisSecond = 0;
     uint32_t metricsMsThisSecond = 0;
     uint32_t sdWriteMsThisSecond = 0;
+    uint32_t espNowSyncMsThisSecond = 0;
     uint32_t displayMsThisSecond = 0;
     uint32_t loopMsThisSecond = 0;
     int loopCounter = 0;
     AccelSummary lastAccelSummary = {};
     GPSRecoveryState gpsRecoveryState = {};
-};
-
-struct BackgroundSyncInputs {
-    float speedMph = 0.0f;
-    bool gpsValid = false;
-    unsigned long lastLoopElapsedMs = 0;
 };
 
 struct DisplaySwitchState {
@@ -76,6 +78,5 @@ struct AppState {
     HardwareState hardware;
     LogClockState logClock;
     LoopStats loopStats;
-    BackgroundSyncInputs backgroundSync;
     DisplaySwitchState displaySwitch;
 };

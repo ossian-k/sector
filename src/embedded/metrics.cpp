@@ -53,15 +53,14 @@ void updateMetrics(const GPSRecord &gps, const AccelSummary &accel) {
         if (accel.max_g_force > metrics.peak_accel_g) {
             metrics.peak_accel_g = accel.max_g_force;
         }
-        if (accel.max_lateral_g > metrics.peak_lateral_g) {
-            metrics.peak_lateral_g = accel.max_lateral_g;
-        }
-        const float brakingG = accel.longitudinal_g < 0.0f ? fabsf(accel.longitudinal_g) : 0.0f;
-        if (brakingG > metrics.peak_braking_g) {
-            metrics.peak_braking_g = brakingG;
-        }
-        if (accel.peak_jerk > metrics.peak_jerk) {
-            metrics.peak_jerk = accel.peak_jerk;
+        // Norm of the peak-jerk vector. Taking the magnitude here is fine —
+        // the arrow is already on disk for the server to rotate, so nothing is
+        // discarded before the mount transform is known.
+        const float jerkMag = sqrtf(accel.peak_jerk_x * accel.peak_jerk_x +
+                                    accel.peak_jerk_y * accel.peak_jerk_y +
+                                    accel.peak_jerk_z * accel.peak_jerk_z);
+        if (jerkMag > metrics.peak_jerk) {
+            metrics.peak_jerk = jerkMag;
         }
     }
 

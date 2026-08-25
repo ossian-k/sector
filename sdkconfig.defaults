@@ -9,6 +9,16 @@ CONFIG_LOG_DEFAULT_LEVEL_WARN=y
 CONFIG_LOG_MAXIMUM_LEVEL_WARN=y
 CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
 
+# ── loopTask stack: fit the mbedTLS handshake ───────────────────────────────
+# Foreground sync (postJson → /sync/session, and the upload PUT) runs the TLS
+# handshake to Cloudflare on the Arduino loopTask. The default 8192-byte stack
+# overflowed mid-handshake on a real multi-file sync (car, /sync/session for
+# a 2.4 MB file → "stack overflow in task loopTask"). mbedTLS peaks several KB
+# of stack during the handshake on top of the sync call chain, so give it
+# comfortable margin. Applies to every env (cars + gateway); the gateway ran
+# the identical TLS code and had already been bumped locally to 12288.
+CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
+
 # ── TLS bulk-cipher: force HW-accelerated AES-GCM on the ESP32-C3 ────────────
 # The C3 has a hardware AES accelerator (and GCM support) but NO hardware
 # ChaCha20. When the TLS handshake with Cloudflare/R2 negotiates
@@ -24,3 +34,51 @@ CONFIG_MBEDTLS_HARDWARE_GCM=y
 CONFIG_MBEDTLS_CHACHA20_C=n
 CONFIG_MBEDTLS_POLY1305_C=n
 CONFIG_MBEDTLS_CHACHAPOLY_C=n
+
+# ── TLS RX buffer: fit the handshake in a fragmented heap ────────────────────
+# The R2 upload PUT runs its TLS handshake with only ~48 KB free heap, further
+# fragmented by the 26 KB ESP-NOW send ring and the WiFi stack. mbedTLS's
+# default 16 KB inbound content buffer needs a *contiguous* 16 KB block, which
+# isn't reliably available — client.connect() to R2 failed ("Sync TLS connect
+# failed", heap free 48464). Cloudflare's cert chain and our tiny HTTP
+# responses fit well inside 8 KB TLS records, so halving the RX buffer halves
+# the contiguous requirement (and returns ~8 KB of heap the larger loopTask
+# stack now consumes). OUT stays 4096 (arduino-esp32 default); we stream the
+# file body in chunks, so a small TX record is fine.
+CONFIG_MBEDTLS_SSL_IN_CONTENT_LEN=8192
+
+# ── Free heap during large TLS uploads (2+ MB hour-bucket drive files) ───────
+# A full 1-hour log at 10 Hz is ~2 MB. Uploading one over TLS with only ~47 KB
+# free heap intermittently fails: a transient pbuf/heap allocation (WiFi RX
+# burst or TLS record) can't be satisfied mid-send and R2 drops the connection
+# (observed: socket write fails ~12 KB in, connected=0, heap ~40 KB). The more
+# bytes in flight, the likelier the failure — so small files sail through and
+# 2 MB files always trip it. The lever that worked, and still applies:
+#  - dynamic mbedTLS buffers: free the 8 KB inbound buffer + parsed peer chain
+#    right after the handshake, i.e. for the whole upload (we only write).
+CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
+CONFIG_MBEDTLS_DYNAMIC_FREE_PEER_CERT=y
+
+# ── WiFi RX buffers: back to the ESP-IDF stock 10/32 (reverted 2026-08-19) ───
+# These were cut to 8/16 as a third lever above, on the reasoning that an
+# upload is almost all TX so the RX buffers were dead weight. Reverted, for
+# three reasons:
+#  1. It broke the gateway. On 8/16 it could see the hotspot in a scan and then
+#     fail to associate — joining is an inbound burst (beacon/auth/assoc), and
+#     a long-running relay node has a fragmented heap, so the dynamic-buffer
+#     fallback the smaller reserve depends on is exactly what isn't reliable
+#     there. A car uploads at boot off a clean heap and never hits this, which
+#     is why the same setting was fine on cars and not on the gateway.
+#  2. Its premise is obsolete. It was justified by "2+ MB hour-bucket files";
+#     CLOSED_FILE_ROTATE_MAX_AGE_MS now rotates every 15 minutes, so files are
+#     ~500 KB. Measured free heap during real PUTs on 2026-08-19: 130,584 bytes
+#     (car, 503 KB file) and 92,844 (gateway, 502 KB) — against the ~40 KB
+#     at which the original failure occurred.
+#  3. The divergence itself was a hazard. Keeping the gateway on 10/32 needed a
+#     committed sdkconfig.gateway, and a per-env sdkconfig silently overrides
+#     anything changed here (Kconfig defaults only fill unanswered options), so
+#     the two drifted apart invisibly and cost most of a day to untangle.
+# If large-file uploads ever regress, prefer the mbedTLS levers above over
+# re-cutting these — and see MEMORY.md's sdkconfig section before touching it.
+CONFIG_ESP32_WIFI_STATIC_RX_BUFFER_NUM=10
+CONFIG_ESP32_WIFI_DYNAMIC_RX_BUFFER_NUM=32

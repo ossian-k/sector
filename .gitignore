@@ -26,6 +26,9 @@ post_trip_analysis/
 .dev.vars
 .wrangler/
 
+# Worker npm dependencies
+src/worker/node_modules/
+
 # Local secrets — never commit
 .env
 .env.*

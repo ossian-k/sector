@@ -18,6 +18,8 @@ flowchart LR
   A["ESP32-C3 logger<br/>GPS 10 Hz, IMU 50 Hz<br/>AES-128-GCM"] -->|"1 challenge / signed session"| B["Cloudflare Worker"]
   A -->|"2 presigned PUT"| C[("R2<br/>raw uploads")]
   A -->|"3 commit"| B
+  A -.->|"ESP-NOW relay<br/>(closed files, while driving)"| Z["Gateway node<br/>always-on WiFi"]
+  Z -->|"session / PUT / commit,<br/>attributed to the car"| B
   B -->|"4 enqueue"| D["Queue<br/>upload-ingest"]
   D --> E["Consumer<br/>decrypt, parse"]
   C -->|"5 fetch object"| E
@@ -30,6 +32,8 @@ flowchart LR
 
 On boot a device asks the Worker for a one-time challenge, signs a session with an HMAC derived from its AES key, and uploads its closed log files straight to R2 using presigned URLs. Committing the session drops a job on a queue. The consumer looks up that device's key in D1, decrypts and parses the files, and writes them into D1. A debounced sync then pushes D1 into MotherDuck and rebuilds the tables the web app reads from.
 
+Cars also relay their closed files continuously over ESP-NOW to a fifth, always-on gateway node, which uploads on their behalf over its own WiFi — useful when a car's own hotspot has poor coverage mid-drive. Gateway uploads go through the same challenge/session/commit flow, explicitly attributed to the source car rather than the gateway, and are authorized per car/gateway pair (deny-by-default).
+
 The keys never leave the device or the server. Decryption happens server-side in the consumer, where no browser can reach it.
 
 ## Stack
@@ -38,7 +42,7 @@ The keys never leave the device or the server. Decryption happens server-side in
 |---|---|
 | Hardware | Custom carrier PCB (EasyEDA Pro, JLCPCB 2-layer), ESP32-C3 Super Mini |
 | Sensors | u-blox M10050 GPS (RushFPV GNSS Pro), Bosch BMI160 IMU |
-| Firmware | C++ / Arduino, PlatformIO, AES-128-GCM, NVS provisioning |
+| Firmware | C++ / Arduino, PlatformIO, AES-128-GCM, NVS provisioning, ESP-NOW relay |
 | Ingest | Cloudflare Workers, R2, Queues, D1 |
 | Analytics | MotherDuck (cloud DuckDB), DuckDB macros |
 | Web app | Cloudflare Pages, MapLibre GL JS, OpenFreeMap tiles, vanilla JS (no build step) |
@@ -59,21 +63,22 @@ The keys never leave the device or the server. Decryption happens server-side in
 |---|---|
 | GPS RX | 20 |
 | GPS TX | 21 |
-| I²C SDA | 0 |
-| I²C SCL | 1 |
-| SD CS | 7 |
-| SD CLK | 4 |
-| SD MOSI | 6 |
-| SD MISO | 5 |
-| Power monitor | 3 |
+| SD CS | 0 |
+| SD CLK | 3 |
+| SD MOSI | 1 |
+| SD MISO | 4 |
+| Power monitor | 5 |
+| I²C SDA | 6 |
+| I²C SCL | 7 |
 | Status LED (onboard RGB) | 8 |
+| Display switch | 10 |
 
 ## Firmware
 
-The device logs to SD in encrypted hourly files, keeps a running set of daily metrics, and syncs on boot over a phone hotspot.
+The device logs to SD in encrypted hourly files and syncs them to the cloud on boot over a phone hotspot, plus continuously while driving via the ESP-NOW gateway relay.
 
-- Encrypted hourly logs are named `YYYY-MM-DD-HH.logenc`; daily metrics are `YYYY-MM-DD.metrics`.
-- Sync is boot-time only, using `session → signed PUT → commit`.
+- Encrypted hourly logs are named `YYYY-MM-DD-HH-v3.logenc`. Trip metrics are no longer written on-device — they're derived server-side from the ingested GPS/IMU rows.
+- Closed files sync to the cloud two ways: over the car's own WiFi hotspot at boot (`session → signed PUT → commit`), and continuously while driving via a fleet-wide ESP-NOW relay to an always-on gateway node, which uploads on the car's behalf over its own WiFi.
 - The OLED shows status, and there's a power-loss-safe shutdown path so a yanked ignition doesn't corrupt the current file.
 - Provisioning is done over Serial on first boot, or up front via NVS.
 
@@ -128,13 +133,12 @@ The Worker base URL isn't compiled into the firmware — it lives in NVS as `syn
 ### Boot sequence
 
 1. Load device credentials from NVS (first boot, or missing `sync_base_url`, prompts over serial here — see above).
-2. Initialise the power monitor, SD card, per-device directories, IMU and OLED.
-3. Connect to WiFi.
-4. Find closed `.logenc` and `.metrics` files (with a legacy `/logs` fallback).
-5. Run the `session → PUT → commit` upload flow.
-6. Disconnect WiFi.
-7. Initialise GPS and wait for a fix.
-8. Start logging at 10 Hz.
+2. Initialise the power monitor, SD card, per-device directories and OLED; recover any file left open by an unclean shutdown.
+3. Initialise the IMU.
+4. Connect to WiFi, find closed `.logenc` files (with a legacy `/logs` fallback), run the `session → PUT → commit` upload flow, then disconnect.
+5. Bring up the ESP-NOW relay so files can keep syncing to the gateway while driving.
+6. Initialise GPS and wait for a fix.
+7. Start logging at 10 Hz.
 
 ## Backend
 
@@ -146,7 +150,6 @@ From [`src/worker`](src/worker):
 # One-off resource creation
 wrangler r2 bucket create sector-raw-uploads
 wrangler queues create sector-upload-ingest
-wrangler d1 migrations apply sector-prod-db
 
 # Secrets
 wrangler secret put R2_ACCOUNT_ID
@@ -161,6 +164,16 @@ wrangler secret put MOTHERDUCK_QUERY_TOKEN
 
 wrangler deploy
 ```
+
+[`src/worker/d1/schema.sql`](src/worker/d1/schema.sql) is the single source of
+truth for the D1 schema — there is no migrations tooling. On a schema change,
+apply only the delta by hand through the Cloudflare dashboard D1 console for
+`sector-prod-db` (verify each statement there before moving on), then update
+`schema.sql` to describe the new end state. Do this before deploying a Worker
+revision that depends on it. Running the whole file is only safe against a
+genuinely fresh database (`wrangler d1 execute sector-prod-db --local --file
+src/worker/d1/schema.sql` for a local dry run) — see the workflow notes at the
+top of that file.
 
 #### Read-only analytics access
 
@@ -195,7 +208,21 @@ Two consequences:
   MotherDuck's compute, and any caller able to reach `/query` already holds
   `QUERY_PASSWORD`, so this is accepted, not mitigated.
 
-Then add one AES key row per device to D1 `device_keys` — without it the consumer can't decrypt that device's uploads.
+Then add one AES key row per device to D1 `device_keys` — without it the consumer can't decrypt that device's uploads. Set `role='gateway'` explicitly for the gateway; cars use the default `role='car'`.
+
+Gateway relay is deny-by-default. Authorize each gateway/car pair after both
+keys have been provisioned:
+
+```bash
+wrangler d1 execute sector-prod-db --remote --command \
+  "INSERT OR IGNORE INTO gateway_sources(gateway_device_id, source_device_id) VALUES ('gateway-1', 'car-1')"
+```
+
+Repeat that command for each car assigned to the gateway. A gateway upload must
+send the same car ID in both `source_device_id` and `content_key_device_id`;
+the Worker rejects missing, mismatched, or unassigned attribution. Gateway and
+direct-car delivery intentionally produce separate R2 objects and PUTs; matching
+`(source_device_id, file_id)` content is deduplicated when records enter D1.
 
 ### Web app (Cloudflare Pages)
 
@@ -231,39 +258,40 @@ From [`src/worker/wrangler.toml`](src/worker/wrangler.toml): D1 as `DB`, R2 as `
 | Method | Path | Body | Auth |
 |---|---|---|---|
 | POST | `/sync/challenge` | `{device_id}` | none; returns a one-time challenge |
-| POST | `/sync/session` | manifest of closed `.logenc` / `.metrics` files | HMAC derived from the device AES key |
+| POST | `/sync/session` | manifest of closed `.logenc` files | HMAC derived from the device AES key |
 | PUT | presigned R2 URL | raw file bytes | query-string signature |
 | POST | `/sync/commit` | uploaded files + `commit_token` | commit token tied to the session |
-| POST | `/metrics` | single metrics CSV line | legacy; no longer used by firmware |
 | POST | `/query` | SQL string (`text/plain`) | `X-Query-Password` |
 
 Presigned upload URLs expire 15 minutes after they're issued, and `/sync/commit` checks each uploaded object exists and is the expected size before it queues ingest.
 
 ## Data format
 
-Each decrypted log record is a 17-field CSV row:
+Each decrypted log record is a fixed-width 56-byte packed binary row (record
+v3), not CSV text:
 
 ```text
-seq,timestamp,latitude,longitude,altitude_m,speed_mph,heading_deg,
-satellites,hdop,max_g_force,max_lateral_g,rms_vibration,avg_g_force,
-gps_valid,avg_x,avg_y,avg_z
+version, seq, timestamp,
+latitude, longitude, altitude_m, speed_mph, heading_deg, satellites, hdop, gps_valid,
+max_g_force, rms_vibration, avg_x, avg_y, avg_z, gyro_x, gyro_y, gyro_z,
+peak_jerk_x, peak_jerk_y, peak_jerk_z, accel_path
 ```
 
 Storage layout (device `car1` as an example):
 
 ```text
-car1/log/2026-03-31-14-b00000042.logenc
-car1/metrics/2026-03-31.metrics
-car1/upload_manifest.jsonl
+car1/log/2026-03-31-14-b00000042-v3.logenc
 ```
 
-The R2 object key mirrors that path without the leading slash.
+The R2 object key nests that path under the file's content-identity hash
+(`<device_id>/closed-v3/<file_id>/...`), so a car-direct upload and a
+gateway-relayed upload of the same bytes land at different keys rather than
+overwriting each other.
 
 Only *closed* hourly files are synced (on boot or catch-up). The current-hour `.logenc` isn't safe to upload until it's been closed by rollover or a reboot.
 
 ## Still to do
 
-- **Sync while logging.** The C3 is single-core, so it can't do a TLS upload without dropping samples from the 10 Hz loop. The fix is a dual-core ESP32-S3: keep logging on one core and handle uploads on the other.
 - **A natural-language query layer** over the MotherDuck data. Idea stage.
 
 ## Dependencies

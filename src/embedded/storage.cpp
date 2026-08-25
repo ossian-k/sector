@@ -1,9 +1,15 @@
 #include "storage.h"
 #include "config.h"
+#include "closed_file_catalog.h"
 #include <SD.h>
 #include <SPI.h>
 #include <string.h>
 #include <time.h>
+
+#ifndef UNIT_TEST
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 
 #ifndef UNIT_TEST
 #include "mbedtls/aes.h"
@@ -15,25 +21,48 @@ static const size_t AES_IV_LEN = 16;
 // Key bytes stored at initEncryption time, used to init CTR/HMAC per file
 static uint8_t aesKeyBytes[ENCRYPTION_KEY_LEN];
 
-// Write-path AES-CTR + HMAC state (per open file, reset on openLogFile)
-static mbedtls_aes_context     aesCtrCtx;
-static uint8_t                 ctrNonceCounter[AES_IV_LEN];
-static uint8_t                 ctrStreamBlock[AES_IV_LEN];
-static size_t                  ctrOffset = 0;
-static mbedtls_md_context_t    hmacCtx;
-
-// Read-path AES-CTR state (for readAndDecryptRecord, reset on first call per file)
+// Read-path AES context. Only the key schedule lives here — it's identical
+// for every file (one device key, set once in initEncryption) and
+// mbedtls_aes_crypt_ctr never mutates it, so it is safe to share across
+// concurrent readers. The *per-file* CTR state (counter, stream block,
+// nc_off, record totals) is not: it now lives in the caller-owned
+// CtrReadStream (storage.h), one per open reader.
 static mbedtls_aes_context     aesCtrReadCtx;
-static uint8_t                 ctrReadCounter[AES_IV_LEN];
-static uint8_t                 ctrReadStreamBlock[AES_IV_LEN];
-static size_t                  ctrReadOffset    = 0;
-static int32_t                 ctrReadTotal     = -1;  // -1 = uninitialized
-static int32_t                 ctrReadCurrent   = 0;
 #endif
 
-// On-disk binary record size and version byte
-static const size_t  RECORD_BYTES   = 68;
-static const uint8_t RECORD_VERSION = 0x02;
+// RECORD_BYTES is defined in config.h. It is no longer shared with any ESP-NOW
+// codec: the closed-file sender relays whole sealed files as opaque bytes, so
+// record size is transparent to the relay path.
+static const uint8_t RECORD_VERSION = 0x03;
+
+// Per-slot open-file write state. Slot 0 backs the single-file API
+// (openLogFile/writeRecord/closeLogFile); the gateway's v3 relay receiver
+// (gateway_store.cpp) doesn't use this mechanism at all — its .part handles
+// are plain raw-byte streams, not encrypted LogWriterState — so
+// [env:gateway] sets LOG_WRITER_SLOTS=1, just enough to compile.
+struct LogWriterState {
+    bool isOpen = false;
+    String path;
+    File file;
+    unsigned long lastFlushMs = 0;
+    LogSlotSummary summary;
+    uint32_t payloadBytes = 0;
+    unsigned long openedAtMs = 0;
+    uint32_t fileCrcState = 0xFFFFFFFFUL;
+    uint32_t sealedSizeBytes = 0;
+    uint32_t sealedCrc32 = 0;
+    bool writeFault = false;
+    bool sealedIntegrityValid = false;
+#ifndef UNIT_TEST
+    mbedtls_aes_context  aesCtrCtx;
+    uint8_t              ctrNonceCounter[AES_IV_LEN];
+    uint8_t              ctrStreamBlock[AES_IV_LEN];
+    size_t               ctrOffset = 0;
+    mbedtls_md_context_t hmacCtx;
+#endif
+};
+
+static LogWriterState gWriters[LOG_WRITER_SLOTS];
 
 static SPIClass spiSD(FSPI);
 static int64_t lastLoggedEpochMs = -1;
@@ -43,11 +72,9 @@ static String storageDeviceId;
 static bool sdMounted = true;
 #else
 static bool sdMounted = false;
-static File logFile;
-static String openLogPath;
-static unsigned long lastLogFlushMs = 0;
 static bool logOpenDiagnosticsReported = false;
 #endif
+static SdInitStatus gSdInitStatus;
 
 static bool buildRecordEpochMs(const GPSRecord &gps, int64_t &epochMsOut) {
     if (gps.year > 2000 && gps.month >= 1 && gps.month <= 12 &&
@@ -108,7 +135,11 @@ static void formatEpochMsIso8601(int64_t epochMs, char *out, size_t outLen) {
              milli);
 }
 
-volatile bool sdBusy = false;
+String formatEpochMsToIso8601(int64_t epochMs) {
+    char buf[32];
+    formatEpochMsIso8601(epochMs, buf, sizeof(buf));
+    return String(buf);
+}
 
 static String sanitizePathSegment(const String &value) {
     String out;
@@ -135,15 +166,6 @@ static String getTypeDir(const char *type) {
 
 static const int MAX_TRACKED_STORAGE_PATHS = 256;
 
-static bool containsPath(const String *paths, int count, const String &candidate) {
-    for (int i = 0; i < count; i++) {
-        if (paths[i] == candidate) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static String normalizeEntryPath(const String &dirPath, const String &name) {
     if (name.length() > 0 && name.c_str()[0] == '/') {
         return name;
@@ -167,70 +189,64 @@ static bool pathExists(const String &path) {
     return false;
 }
 
-#ifndef UNIT_TEST
-static bool tryWriteProbeFile(const String &probePath, size_t *bytesWrittenOut = nullptr) {
-    static const char kProbePayload[] = "smoke-123\n";
-    const size_t expectedLen = sizeof(kProbePayload) - 1;
-    size_t bytesWritten = 0;
-    File probeFile = SD.open(probePath.c_str(), FILE_WRITE);
-    const bool opened = static_cast<bool>(probeFile);
-    if (probeFile) {
-        bytesWritten = probeFile.write(
-            reinterpret_cast<const uint8_t *>(kProbePayload), expectedLen);
-        probeFile.close();
-        if (bytesWritten != expectedLen) {
-            Serial.printf("probe write failed: path='%s' bytes=%u\n",
-                          probePath.c_str(),
-                          static_cast<unsigned int>(bytesWritten));
-            SD.remove(probePath.c_str());
-            if (bytesWrittenOut) {
-                *bytesWrittenOut = bytesWritten;
-            }
-            return false;
+static uint32_t crc32IsoHdlcUpdate(uint32_t crc, const uint8_t *bytes, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= bytes[i];
+        for (uint8_t bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ ((crc & 1U) ? 0xEDB88320UL : 0U);
         }
-
-        File readFile = SD.open(probePath.c_str(), FILE_READ);
-        if (!readFile) {
-            Serial.printf("probe read open failed: path='%s'\n", probePath.c_str());
-            SD.remove(probePath.c_str());
-            if (bytesWrittenOut) {
-                *bytesWrittenOut = bytesWritten;
-            }
-            return false;
-        }
-
-        char buf[32] = {};
-        const size_t readLen = readFile.readBytes(buf, sizeof(buf) - 1);
-        readFile.close();
-        const bool readOk = (readLen == expectedLen) && (strcmp(buf, kProbePayload) == 0);
-        if (!readOk) {
-            Serial.printf("probe readback failed: path='%s' bytes=%u data='%s'\n",
-                          probePath.c_str(),
-                          static_cast<unsigned int>(readLen),
-                          buf);
-            SD.remove(probePath.c_str());
-            if (bytesWrittenOut) {
-                *bytesWrittenOut = bytesWritten;
-            }
-            return false;
-        }
-
-        if (!SD.remove(probePath.c_str())) {
-            Serial.printf("probe delete failed: path='%s'\n", probePath.c_str());
-            if (bytesWrittenOut) {
-                *bytesWrittenOut = bytesWritten;
-            }
-            return false;
-        }
-    } else {
-        Serial.printf("probe open failed: path='%s'\n", probePath.c_str());
     }
-    if (bytesWrittenOut) {
-        *bytesWrittenOut = bytesWritten;
-    }
-    return opened && bytesWritten == expectedLen;
+    return crc;
 }
-#endif
+
+// A mounted card is not considered writable until it has completed this
+// deterministic 16 KiB write/flush/close/readback check at the mounted clock.
+// The temporary file lives at the filesystem root because this runs before the
+// device-specific directories have been created.
+static bool qualifyMountedSd(String &failureReason) {
+    static constexpr size_t kQualificationBytes = 16 * 1024;
+    static constexpr size_t kChunkBytes = 512;
+    static const char *kQualificationPath = "/.sd-qualify-v3.tmp";
+    uint8_t buffer[kChunkBytes];
+    for (size_t i = 0; i < sizeof(buffer); ++i) buffer[i] = static_cast<uint8_t>((i * 37U + 11U) & 0xFFU);
+
+    SD.remove(kQualificationPath);
+    File writeFile = SD.open(kQualificationPath, FILE_WRITE);
+    if (!writeFile) { failureReason = "qualification open"; return false; }
+    uint32_t writtenCrc = 0xFFFFFFFFUL;
+    for (size_t offset = 0; offset < kQualificationBytes; offset += kChunkBytes) {
+        if (writeFile.write(buffer, sizeof(buffer)) != sizeof(buffer)) {
+            writeFile.close(); SD.remove(kQualificationPath);
+            failureReason = "qualification write";
+            return false;
+        }
+        writtenCrc = crc32IsoHdlcUpdate(writtenCrc, buffer, sizeof(buffer));
+    }
+    writeFile.flush();
+    writeFile.close();
+
+    File readFile = SD.open(kQualificationPath, FILE_READ);
+    if (!readFile) { SD.remove(kQualificationPath); failureReason = "qualification read open"; return false; }
+    uint32_t readCrc = 0xFFFFFFFFUL;
+    size_t remaining = kQualificationBytes;
+    while (remaining > 0) {
+        const size_t wanted = remaining < sizeof(buffer) ? remaining : sizeof(buffer);
+        if (readFile.read(buffer, wanted) != static_cast<int>(wanted)) {
+            readFile.close(); SD.remove(kQualificationPath);
+            failureReason = "qualification read";
+            return false;
+        }
+        readCrc = crc32IsoHdlcUpdate(readCrc, buffer, wanted);
+        remaining -= wanted;
+    }
+    readFile.close();
+    if (!SD.remove(kQualificationPath)) { failureReason = "qualification cleanup"; return false; }
+    if ((writtenCrc ^ 0xFFFFFFFFUL) != (readCrc ^ 0xFFFFFFFFUL)) {
+        failureReason = "qualification crc";
+        return false;
+    }
+    return true;
+}
 
 // ── Binary packing helpers ────────────────────────────────────────────────────
 
@@ -247,7 +263,7 @@ static inline void writeI64(uint8_t *b, int off, int64_t  v) {
     for (int i = 0; i < 8; i++) b[off+i] = (uint8_t)(((uint64_t)v >> (8*i)) & 0xFF);
 }
 
-// ── Binary parsing helpers (for readAndDecryptRecord) ────────────────────────
+// ── Binary parsing helpers (shared by the raw read path) ────────────────────────
 
 static inline uint8_t  readU8 (const uint8_t *b, int off) { return b[off]; }
 static inline uint16_t readU16(const uint8_t *b, int off) {
@@ -266,67 +282,48 @@ static inline int64_t  readI64(const uint8_t *b, int off) {
     return v;
 }
 
-static int binaryRecordToCsv(const uint8_t *pt, char *outBuf, size_t outBufLen) {
-    const uint8_t version  = readU8(pt, 0);
-    if (version != RECORD_VERSION) {
-        return -1;
-    }
-    uint32_t seq      = readU32(pt, 1);
-    int64_t  epochMs  = readI64(pt, 5);
-    int32_t  lat7     = readI32(pt, 13);
-    int32_t  lon7     = readI32(pt, 17);
-    int16_t  alt      = readI16(pt, 21);
-    uint16_t spd10    = readU16(pt, 23);
-    uint16_t hdg10    = readU16(pt, 25);
-    uint8_t  sats     = readU8 (pt, 27);
-    int16_t  hdop10   = readI16(pt, 28);
-    uint8_t  valid    = readU8 (pt, 30);
-    int16_t  maxG     = readI16(pt, 31);
-    int16_t  maxLatG  = readI16(pt, 33);
-    uint16_t rmsVib   = readU16(pt, 35);
-    int16_t  avgG     = readI16(pt, 37);
-    int16_t  ax       = readI16(pt, 39);
-    int16_t  ay       = readI16(pt, 41);
-    int16_t  az       = readI16(pt, 43);
-    int16_t  gx       = readI16(pt, 45);
-    int16_t  gy       = readI16(pt, 47);
-    int16_t  gz       = readI16(pt, 49);
-    int16_t  longG    = readI16(pt, 51);
-    int16_t  latG     = readI16(pt, 53);
-    int16_t  vertG    = readI16(pt, 55);
-    int16_t  yaw      = readI16(pt, 57);
-    int16_t  mountYaw   = readI16(pt, 59);
-    int16_t  mountRoll  = readI16(pt, 61);
-    int16_t  mountPitch = readI16(pt, 63);
-    uint8_t  mountBits  = readU8 (pt, 65);
-    int16_t  peakJerk   = readI16(pt, 66);
-
-    char timestamp[32];
-    formatEpochMsIso8601(epochMs, timestamp, sizeof(timestamp));
-
-    int n = snprintf(outBuf, outBufLen,
-        "%lu,%s,%.7f,%.7f,%.1f,%.1f,%.1f,%d,%.1f,%.3f,%.3f,%.4f,%.3f,%d,"
-        "%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%u,%.3f",
-        (unsigned long)seq, timestamp,
-        (double)lat7 / 1e7, (double)lon7 / 1e7,
-        (float)alt, spd10 / 10.0f, hdg10 / 10.0f,
-        (int)sats, hdop10 / 10.0f,
-        maxG / 1000.0f, maxLatG / 1000.0f,
-        rmsVib / 10000.0f, avgG / 1000.0f,
-        (int)valid,
-        ax / 1000.0f, ay / 1000.0f, az / 1000.0f,
-        gx / 10.0f, gy / 10.0f, gz / 10.0f,
-        longG / 1000.0f, latG / 1000.0f, vertG / 1000.0f,
-        yaw / 10.0f, mountYaw / 10.0f,
-        mountRoll / 100.0f, mountPitch / 100.0f,
-        (unsigned int)mountBits, peakJerk / 10.0f);
-    return (n > 0 && n < (int)outBufLen) ? n : -1;
-}
 
 // ── SD init ───────────────────────────────────────────────────────────────────
 
+size_t sdClockLadder(uint32_t maxHz, uint32_t *out, size_t capacity) {
+    if (!out || capacity == 0) return 0;
+    // maxHz is the top rung as well as the cap, so a raised SD_MAX_CLOCK_HZ is
+    // tried first while a lowered one simply drops the rungs above it.
+    const uint32_t rungs[kSdClockLadderMax] = { maxHz, 10000000, 4000000, 1000000, 400000 };
+    size_t count = 0;
+    for (size_t i = 0; i < kSdClockLadderMax && count < capacity; ++i) {
+        const uint32_t hz = rungs[i];
+        if (hz == 0 || hz > maxHz) continue;
+        bool duplicate = false;
+        for (size_t prior = 0; prior < count; ++prior) {
+            if (out[prior] == hz) { duplicate = true; break; }
+        }
+        if (!duplicate) out[count++] = hz;
+    }
+    return count;
+}
+
+// Survives esp_restart(), zeroed by a power cycle - see storage.h. Under
+// UNIT_TEST it is a plain static so the policy is exercisable natively.
+#ifdef UNIT_TEST
+static uint8_t gSdRecoveryReboots = 0;
+#else
+RTC_DATA_ATTR static uint8_t gSdRecoveryReboots = 0;
+#endif
+
+uint8_t sdRecoveryRebootsUsed() { return gSdRecoveryReboots; }
+
+bool sdRecoveryConsumeRebootBudget() {
+    if (gSdRecoveryReboots >= SD_RECOVERY_REBOOT_LIMIT) return false;
+    ++gSdRecoveryReboots;
+    return true;
+}
+
+void sdRecoveryResetBudget() { gSdRecoveryReboots = 0; }
+
 bool initSD() {
     sdMounted = false;
+    gSdInitStatus = {};
 
     // Put pins in a known idle state before the SPI peripheral takes over.
     pinMode(SD_CS_PIN, OUTPUT);
@@ -395,26 +392,66 @@ bool initSD() {
     }
 #endif
 
-    static const uint32_t kSdRetryHz[] = { 4000000, 1000000, 400000 };
-    for (size_t i = 0; i < (sizeof(kSdRetryHz) / sizeof(kSdRetryHz[0])); i++) {
-        const uint32_t frequencyHz = kSdRetryHz[i];
+    uint32_t ladder[kSdClockLadderMax];
+    const size_t rungCount = sdClockLadder(SD_MAX_CLOCK_HZ, ladder, kSdClockLadderMax);
+    uint32_t readableOnlyClockHz = 0;
+    String readableOnlyReason;
+    for (size_t i = 0; i < rungCount; i++) {
+        const uint32_t frequencyHz = ladder[i];
         SD.end();
 
-        if (SD.begin(SD_CS_PIN, spiSD, frequencyHz)) {
+        if (SD.begin(SD_CS_PIN, spiSD, frequencyHz, "/sd", SD_MAX_OPEN_FILES)) {
             sdMounted = true;
+            const unsigned long qualificationStartMs = millis();
+            String qualificationFailure;
+            if (qualifyMountedSd(qualificationFailure)) {
+                gSdInitStatus.mode = SdAccessMode::read_write;
+                gSdInitStatus.selectedClockHz = frequencyHz;
+                gSdInitStatus.qualificationLatencyMs = millis() - qualificationStartMs;
+                gSdInitStatus.failureReason = "";
 #ifndef UNIT_TEST
-            Serial.printf("SD init succeeded at %lu Hz\n", (unsigned long)frequencyHz);
+                Serial.printf("SD init succeeded at %lu Hz (read-write, %lums)\n",
+                              (unsigned long)frequencyHz,
+                              (unsigned long)gSdInitStatus.qualificationLatencyMs);
 #endif
-            return true;
+                return true;
+            }
+            if (readableOnlyClockHz == 0) {
+                readableOnlyClockHz = frequencyHz;
+                readableOnlyReason = qualificationFailure;
+            }
+            sdMounted = false;
+            SD.end();
+#ifndef UNIT_TEST
+            Serial.printf("SD qualification failed at %lu Hz: %s\n",
+                          (unsigned long)frequencyHz, qualificationFailure.c_str());
+#endif
+        } else {
+#ifndef UNIT_TEST
+            Serial.printf("SD init failed at %lu Hz\n", (unsigned long)frequencyHz);
+            delay(SD_RETRY_DELAY_MS);
+#endif
         }
-
-#ifndef UNIT_TEST
-        Serial.printf("SD init failed at %lu Hz\n", (unsigned long)frequencyHz);
-        delay(SD_RETRY_DELAY_MS);
-#endif
     }
 
+    // All writable qualification attempts failed, but retain the first
+    // readable mount for diagnostics and recovery. Logging remains disabled.
+    if (readableOnlyClockHz != 0 &&
+        SD.begin(SD_CS_PIN, spiSD, readableOnlyClockHz, "/sd", SD_MAX_OPEN_FILES)) {
+        sdMounted = true;
+        gSdInitStatus.mode = SdAccessMode::read_only;
+        gSdInitStatus.selectedClockHz = readableOnlyClockHz;
+        gSdInitStatus.failureReason = readableOnlyReason;
+        return true;
+    }
+
+    sdMounted = false;
+    gSdInitStatus.failureReason = "mount";
     return false;
+}
+
+const SdInitStatus &getSdInitStatus() {
+    return gSdInitStatus;
 }
 
 bool isSDMounted() {
@@ -440,40 +477,17 @@ bool initLogsDir() {
 }
 
 bool probeSDWriteAccess() {
-#ifdef UNIT_TEST
-    return true;
-#else
-    if (!sdMounted) return false;
-    const String rootDir = getStorageRootDir();
-    const String logDir = getTypeDir("log");
-    const String probePaths[] = {
-        String("/boot_probe.tmp"),
-        rootDir + "/boot_probe.tmp",
-        logDir + "/boot_probe.tmp",
-    };
-
-    bool allPassed = true;
-    for (const String &probePath : probePaths) {
-        const bool ok = tryWriteProbeFile(probePath);
-        Serial.printf("probe path result: path='/sd%s' ok=%d\n",
-                      probePath.c_str(),
-                      ok ? 1 : 0);
-        if (!ok) {
-            allPassed = false;
-        }
-    }
-    return allPassed;
-#endif
+    return sdMounted && gSdInitStatus.writable();
 }
 
 String getLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, uint32_t bootSessionId) {
     const String logDir = getTypeDir("log");
     char buf[96];
     if (bootSessionId == 0) {
-        snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d%s",
+        snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-v3%s",
                  logDir.c_str(), year, month, day, hour, LOG_EXTENSION);
     } else {
-        snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-b%08lu%s",
+        snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-b%08lu-v3%s",
                  logDir.c_str(), year, month, day, hour, (unsigned long)bootSessionId, LOG_EXTENSION);
     }
     return String(buf);
@@ -489,11 +503,11 @@ String getAvailableLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, u
     char buf[112];
     for (uint16_t collision = 1; collision <= 999; collision++) {
         if (bootSessionId == 0) {
-            snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-c%03u%s",
+            snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-v3-c%03u%s",
                      logDir.c_str(), year, month, day, hour,
                      static_cast<unsigned int>(collision), LOG_EXTENSION);
         } else {
-            snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-b%08lu-c%03u%s",
+            snprintf(buf, sizeof(buf), "%s/%04d-%02d-%02d-%02d-b%08lu-v3-c%03u%s",
                      logDir.c_str(), year, month, day, hour,
                      static_cast<unsigned long>(bootSessionId),
                      static_cast<unsigned int>(collision), LOG_EXTENSION);
@@ -507,8 +521,34 @@ String getAvailableLogPath(int year, uint8_t month, uint8_t day, uint8_t hour, u
     return primaryPath;
 }
 
-String getUploadManifestPath() {
-    return getStorageRootDir() + "/upload_manifest.jsonl";
+String getClosedFileCatalogRoot() {
+    return getStorageRootDir();
+}
+
+bool computeClosedFileCrc(const String &path, uint32_t &crcOut) {
+    File file = SD.open(path, FILE_READ);
+    if (!file) return false;
+    uint32_t crc = 0xFFFFFFFFUL;
+    uint8_t buffer[512];
+    while (file.available()) {
+        int read = file.read(buffer, sizeof(buffer));
+        if (read <= 0) { file.close(); return false; }
+        for (int i = 0; i < read; ++i) {
+            crc ^= buffer[i];
+            for (uint8_t bit = 0; bit < 8; ++bit) crc = (crc >> 1) ^ (0xEDB88320UL & (uint32_t)-(int32_t)(crc & 1));
+        }
+    }
+    file.close();
+    crcOut = ~crc;
+    return true;
+}
+
+bool getClosedFileSize(const String &path, uint32_t &sizeOut) {
+    File file = SD.open(path, FILE_READ);
+    if (!file) return false;
+    sizeOut = file.size();
+    file.close();
+    return true;
 }
 
 #ifndef UNIT_TEST
@@ -527,15 +567,11 @@ static void reportLogOpenDiagnostics() {
     const bool hasRootDirNow = SD.exists(rootDir.c_str());
     const bool hasLogDirNow = SD.exists(logDir.c_str());
 
-    const String probePath = logDir + "/open_probe.tmp";
-    size_t probeBytesWritten = 0;
-    const bool probeOpenOk = tryWriteProbeFile(probePath, &probeBytesWritten);
-
     Serial.printf(
-        "openLogFile diag: root='%s' had=%d mkdir=%d now=%d log='%s' had=%d mkdir=%d now=%d probe='%s' open=%d write=%u\n",
+        "openLogFile diag: root='%s' had=%d mkdir=%d now=%d log='%s' had=%d mkdir=%d now=%d sd_mode=%u reason=%s\n",
         rootDir.c_str(), hadRootDir ? 1 : 0, mkdirRootOk ? 1 : 0, hasRootDirNow ? 1 : 0,
         logDir.c_str(), hadLogDir ? 1 : 0, mkdirLogOk ? 1 : 0, hasLogDirNow ? 1 : 0,
-        probePath.c_str(), probeOpenOk ? 1 : 0, (unsigned int)probeBytesWritten);
+        (unsigned int)getSdInitStatus().mode, getSdInitStatus().failureReason.c_str());
 }
 #endif
 
@@ -560,136 +596,360 @@ bool initEncryption(const String &aesKeyHex) {
         aesKeyBytes[i] = (uint8_t)((hv << 4) | lv);
     }
 
-    // Set up HMAC-SHA256 context (re-started per file in openLogFile)
-    mbedtls_md_init(&hmacCtx);
-    if (mbedtls_md_setup(&hmacCtx,
-                         mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) != 0) {
-        return false;
+    // Set up one HMAC-SHA256 context per slot (each is re-started per file in
+    // openLogSlot).
+    for (int i = 0; i < LOG_WRITER_SLOTS; i++) {
+        mbedtls_md_init(&gWriters[i].hmacCtx);
+        if (mbedtls_md_setup(&gWriters[i].hmacCtx,
+                             mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) != 0) {
+            return false;
+        }
     }
 
-    // Set up read-path AES context
+    // Set up the read-path AES context once. Every file is read with the same
+    // device key, so the key schedule never needs re-deriving per file — only
+    // the per-file counter/stream-block state does, and that lives in the
+    // caller's CtrReadStream now.
     mbedtls_aes_init(&aesCtrReadCtx);
-    ctrReadTotal = -1;
+    mbedtls_aes_setkey_enc(&aesCtrReadCtx, aesKeyBytes, ENCRYPTION_KEY_LEN * 8);
 
     return true;
 }
 
-// Finalize HMAC and close the current log file. Called from closeLogFile()
-// and from openLogFile() when switching to a new path.
-static void finalizeAndCloseLogFile() {
-    if (!logFile) return;
+// Finalize HMAC and close a slot's file. Called from closeLogSlot() and from
+// openLogSlot() when switching to a new path.
+static bool finalizeAndCloseSlot(LogWriterState &w) {
+    if (!w.file) return false;
+    if (w.writeFault) {
+        w.file.flush();
+        w.file.close();
+        return false;
+    }
     uint8_t hmac[32];
-    mbedtls_md_hmac_finish(&hmacCtx, hmac);
-    logFile.write(hmac, 32);
-    logFile.flush();
-    logFile.close();
+    if (mbedtls_md_hmac_finish(&w.hmacCtx, hmac) != 0) {
+        w.file.close();
+        return false;
+    }
+    if (w.file.write(hmac, sizeof(hmac)) != sizeof(hmac)) {
+        Serial.println("SD write fault while sealing HMAC");
+        w.writeFault = true;
+        w.file.close();
+        return false;
+    }
+    w.fileCrcState = crc32IsoHdlcUpdate(w.fileCrcState, hmac, sizeof(hmac));
+    w.file.flush();
+    w.file.close();
+    w.sealedSizeBytes = AES_IV_LEN + w.payloadBytes + sizeof(hmac);
+    w.sealedCrc32 = ~w.fileCrcState;
+    w.sealedIntegrityValid = true;
+    return true;
 }
 #else
 bool initEncryption(const String &aesKeyHex) {
     (void)aesKeyHex;
     return true;
 }
+
+static bool finalizeAndCloseSlot(LogWriterState &w) {
+    if (!w.file) return false;
+    w.file.close();
+    if (w.writeFault) return false;
+    w.sealedSizeBytes = w.payloadBytes;
+    w.sealedCrc32 = ~w.fileCrcState;
+    w.sealedIntegrityValid = true;
+    return true;
+}
 #endif
 
-// ── Log file management ───────────────────────────────────────────────────────
+// ── Log writer slots ────────────────────────────────────────────────────────
 
-bool openLogFile(const String &logPath) {
-#ifdef UNIT_TEST
-    return true;
-#else
-    if (logFile && openLogPath == logPath) {
-        return true;
+bool openLogSlot(int slot, const String &logPath) {
+    if (slot < 0 || slot >= LOG_WRITER_SLOTS) return false;
+    LogWriterState &w = gWriters[slot];
+
+    if (w.isOpen && w.path == logPath) {
+        return !w.writeFault;
     }
-    if (logFile) {
-        finalizeAndCloseLogFile();
+    if (w.isOpen) {
+        const bool sealed = finalizeAndCloseSlot(w);
+        w.path = "";
+        w.isOpen = false;
+        if (!sealed) return false;
     }
 
-    const bool fileExists = SD.exists(logPath.c_str());
-    logFile = SD.open(logPath, fileExists ? FILE_APPEND : FILE_WRITE);
-    if (!logFile) {
+    // Do not use File::size() immediately after FILE_WRITE to decide whether
+    // this is new. Arduino-ESP32's VFSFileImpl leaves its cached stat
+    // uninitialised when fopen("w") created the path; size() only refreshes
+    // that cache after a write, so its initial value can be arbitrary. On the
+    // gateway that looked like a non-empty file, causing us to refuse the
+    // filename we had just created and churn c001, c002, ... forever.
+    //
+    // pathExists() is queried *before* opening and has a FILE_READ fallback
+    // on device builds. Treat every existing path (including a 0-byte remnant)
+    // as occupied: never truncate/reuse it, because the alternative risks a
+    // CTR stream collision.
+    if (pathExists(logPath)) {
+        Serial.printf("openLogSlot: existing file %s (slot %d) — refusing to reuse\n",
+                      logPath.c_str(), slot);
+        w.path = "";
+        w.isOpen = false;
+        return false;
+    }
+
+    w.file = SD.open(logPath, FILE_WRITE);
+    if (!w.file) {
+#ifndef UNIT_TEST
         reportLogOpenDiagnostics();
-        openLogPath = "";
+#endif
+        w.path = "";
+        w.isOpen = false;
         return false;
     }
-    openLogPath = logPath;
-    lastLogFlushMs = millis();
+    w.path = logPath;
+    w.isOpen = true;
+    w.lastFlushMs = millis();
 
-    if (logFile.size() == 0) {
-        // New file: generate random IV, write it, initialize CTR and HMAC
-        uint8_t iv[AES_IV_LEN];
-        esp_fill_random(iv, AES_IV_LEN);
-        logFile.write(iv, AES_IV_LEN);
-
-        mbedtls_aes_init(&aesCtrCtx);
-        mbedtls_aes_setkey_enc(&aesCtrCtx, aesKeyBytes, ENCRYPTION_KEY_LEN * 8);
-        memcpy(ctrNonceCounter, iv, AES_IV_LEN);
-        memset(ctrStreamBlock, 0, AES_IV_LEN);
-        ctrOffset = 0;
-
-        mbedtls_md_hmac_starts(&hmacCtx, aesKeyBytes, ENCRYPTION_KEY_LEN);
-        mbedtls_md_hmac_update(&hmacCtx, iv, AES_IV_LEN);
-    } else {
-        // Non-empty file opened unexpectedly — per-boot-session filenames
-        // should prevent this, but refuse to append to avoid CTR reuse.
-        Serial.printf("openLogFile: non-empty file %s — refusing to append\n",
-                      logPath.c_str());
-        logFile.close();
-        openLogPath = "";
+    w.summary = LogSlotSummary();
+    w.payloadBytes = 0;
+    w.openedAtMs = millis();
+    w.fileCrcState = 0xFFFFFFFFUL;
+    w.sealedSizeBytes = 0;
+    w.sealedCrc32 = 0;
+    w.writeFault = false;
+    w.sealedIntegrityValid = false;
+#ifndef UNIT_TEST
+    // New file: generate random IV, write it, initialize CTR and HMAC.
+    uint8_t iv[AES_IV_LEN];
+    esp_fill_random(iv, AES_IV_LEN);
+    if (w.file.write(iv, AES_IV_LEN) != AES_IV_LEN) {
+        w.file.close();
+        w.path = "";
+        w.isOpen = false;
         return false;
     }
+    w.fileCrcState = crc32IsoHdlcUpdate(w.fileCrcState, iv, sizeof(iv));
+
+    mbedtls_aes_init(&w.aesCtrCtx);
+    mbedtls_aes_setkey_enc(&w.aesCtrCtx, aesKeyBytes, ENCRYPTION_KEY_LEN * 8);
+    memcpy(w.ctrNonceCounter, iv, AES_IV_LEN);
+    memset(w.ctrStreamBlock, 0, AES_IV_LEN);
+    w.ctrOffset = 0;
+
+    mbedtls_md_hmac_starts(&w.hmacCtx, aesKeyBytes, ENCRYPTION_KEY_LEN);
+    mbedtls_md_hmac_update(&w.hmacCtx, iv, AES_IV_LEN);
+#endif
     return true;
-#endif
 }
 
-void flushLogFile() {
-#ifndef UNIT_TEST
-    if (logFile) {
-        logFile.flush();
-        lastLogFlushMs = millis();
+bool writeRawRecordToSlot(int slot, const uint8_t *record, size_t len) {
+    if (!sdMounted) return false;
+    if (slot < 0 || slot >= LOG_WRITER_SLOTS) return false;
+    if (len != RECORD_BYTES) return false;
+
+    LogWriterState &w = gWriters[slot];
+    if (!w.isOpen || !w.file || w.writeFault) return false;
+
+    // Feeds the slot's LogSlotSummary (first/last seq + timestamp): seq at
+    // offset 1 (u32 LE), epoch-ms at offset 5 (i64 LE) — read from the
+    // plaintext `record` before encryption so this works identically on
+    // device and native test builds.
+    const uint32_t seq = readU32(record, 1);
+    const int64_t epochMs = readI64(record, 5);
+
+#ifdef UNIT_TEST
+    // Native test build: write raw binary (no encryption)
+    if (w.file.write(record, len) != len) { w.writeFault = true; return false; }
+    w.fileCrcState = crc32IsoHdlcUpdate(w.fileCrcState, record, len);
+#else
+    // Device build: AES-CTR encrypt and update HMAC
+    uint8_t ct[RECORD_BYTES];
+    mbedtls_aes_crypt_ctr(&w.aesCtrCtx, RECORD_BYTES,
+                          &w.ctrOffset, w.ctrNonceCounter, w.ctrStreamBlock, record, ct);
+    mbedtls_md_hmac_update(&w.hmacCtx, ct, RECORD_BYTES);
+    if (w.file.write(ct, RECORD_BYTES) != RECORD_BYTES) { w.writeFault = true; return false; }
+    w.fileCrcState = crc32IsoHdlcUpdate(w.fileCrcState, ct, RECORD_BYTES);
+
+    unsigned long nowMs = millis();
+    if ((unsigned long)(nowMs - w.lastFlushMs) >= LOG_FLUSH_INTERVAL_MS) {
+        w.file.flush();
+        w.lastFlushMs = nowMs;
     }
 #endif
+
+    w.payloadBytes += (uint32_t)len;
+    if (w.summary.recordCount == 0) {
+        w.summary.firstSeq = seq;
+        w.summary.firstTsMs = epochMs;
+    }
+    w.summary.lastSeq = seq;
+    w.summary.lastTsMs = epochMs;
+    w.summary.recordCount++;
+
+    return true;
 }
 
-void closeLogFile() {
-#ifndef UNIT_TEST
-    if (logFile) {
-        finalizeAndCloseLogFile();
+void flushLogSlot(int slot) {
+    if (slot < 0 || slot >= LOG_WRITER_SLOTS) return;
+    LogWriterState &w = gWriters[slot];
+    if (w.isOpen && w.file) {
+        w.file.flush();
+        w.lastFlushMs = millis();
     }
-    openLogPath = "";
-    lastLogFlushMs = 0;
-#endif
 }
+
+bool closeLogSlotSafely(int slot) {
+    if (slot < 0 || slot >= LOG_WRITER_SLOTS) return false;
+    LogWriterState &w = gWriters[slot];
+    bool sealed = false;
+    if (w.isOpen) {
+        sealed = finalizeAndCloseSlot(w);
+    }
+    w.path = "";
+    w.isOpen = false;
+    w.lastFlushMs = 0;
+    return sealed;
+}
+
+void closeLogSlot(int slot) { (void)closeLogSlotSafely(slot); }
+
+uint32_t getOpenLogPayloadBytes() {
+    return gWriters[0].isOpen ? gWriters[0].payloadBytes : 0;
+}
+
+bool activeLogNeedsRotation(unsigned long nowMs) {
+    const LogWriterState &w = gWriters[0];
+    return w.isOpen && (w.payloadBytes >= CLOSED_FILE_ROTATE_PAYLOAD_BYTES ||
+                        (unsigned long)(nowMs - w.openedAtMs) >= CLOSED_FILE_ROTATE_MAX_AGE_MS);
+}
+
+bool finalizeInterruptedLogFile(const String &logPath, uint32_t recordBytes) {
+    if (!sdMounted || (recordBytes % RECORD_BYTES) != 0) return false;
+    File in = SD.open(logPath, FILE_READ);
+    if (!in) return false;
+#ifdef UNIT_TEST
+    const uint32_t prefixBytes = recordBytes;
+#else
+    const uint32_t prefixBytes = AES_IV_LEN + recordBytes;
+#endif
+    if (in.size() < prefixBytes) { in.close(); return false; }
+    const String tmpPath = logPath + ".recover";
+    const String bakPath = logPath + ".recover.bak";
+    SD.remove(tmpPath.c_str());
+    File out = SD.open(tmpPath, FILE_WRITE);
+    if (!out) { in.close(); return false; }
+#ifndef UNIT_TEST
+    mbedtls_md_context_t hmacCtx;
+    mbedtls_md_init(&hmacCtx);
+    if (mbedtls_md_setup(&hmacCtx, mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), 1) != 0 ||
+        mbedtls_md_hmac_starts(&hmacCtx, aesKeyBytes, ENCRYPTION_KEY_LEN) != 0) {
+        in.close(); out.close(); SD.remove(tmpPath.c_str()); return false;
+    }
+#endif
+    uint8_t buf[512];
+    uint32_t remaining = prefixBytes;
+    while (remaining > 0) {
+        const size_t want = remaining < sizeof(buf) ? remaining : sizeof(buf);
+        const int got = in.read(buf, want);
+        if (got != (int)want || out.write(buf, want) != want) {
+#ifndef UNIT_TEST
+            mbedtls_md_free(&hmacCtx);
+#endif
+            in.close(); out.close(); SD.remove(tmpPath.c_str()); return false;
+        }
+#ifndef UNIT_TEST
+        mbedtls_md_hmac_update(&hmacCtx, buf, want);
+#endif
+        remaining -= want;
+    }
+#ifndef UNIT_TEST
+    uint8_t hmac[32];
+    mbedtls_md_hmac_finish(&hmacCtx, hmac);
+    mbedtls_md_free(&hmacCtx);
+    if (out.write(hmac, sizeof(hmac)) != sizeof(hmac)) { in.close(); out.close(); SD.remove(tmpPath.c_str()); return false; }
+#endif
+    in.close(); out.flush(); out.close();
+    SD.remove(bakPath.c_str());
+    if (!SD.rename(logPath.c_str(), bakPath.c_str()) || !SD.rename(tmpPath.c_str(), logPath.c_str())) {
+        SD.rename(bakPath.c_str(), logPath.c_str()); SD.remove(tmpPath.c_str()); return false;
+    }
+    SD.remove(bakPath.c_str());
+    return true;
+}
+
+bool finalizeInterruptedLogFileAuto(const String &logPath) {
+    if (!sdMounted) return false;
+    File file = SD.open(logPath, FILE_READ);
+    if (!file) return false;
+    const uint32_t sizeBytes = file.size();
+    file.close();
+#ifdef UNIT_TEST
+    const uint32_t recordBytes = sizeBytes - (sizeBytes % RECORD_BYTES);
+#else
+    if (sizeBytes < AES_IV_LEN) return false;
+    uint32_t payloadBytes = sizeBytes - AES_IV_LEN;
+    // A normal close already wrote a 32-byte HMAC. Strip it before rebuilding
+    // the file; otherwise retain only complete ciphertext records from an
+    // interrupted write.
+    if (payloadBytes >= 32 && ((payloadBytes - 32) % RECORD_BYTES) == 0) {
+        payloadBytes -= 32;
+    } else {
+        payloadBytes -= payloadBytes % RECORD_BYTES;
+    }
+    const uint32_t recordBytes = payloadBytes;
+#endif
+    return finalizeInterruptedLogFile(logPath, recordBytes);
+}
+
+void getLogSlotSummary(int slot, LogSlotSummary &out) {
+    if (slot < 0 || slot >= LOG_WRITER_SLOTS) {
+        out = LogSlotSummary();
+        return;
+    }
+    out = gWriters[slot].summary;
+}
+
+bool getSealedLogIntegrity(int slot, uint32_t &sizeBytes, uint32_t &crc32) {
+    if (slot < 0 || slot >= LOG_WRITER_SLOTS || !gWriters[slot].sealedIntegrityValid) return false;
+    sizeBytes = gWriters[slot].sealedSizeBytes;
+    crc32 = gWriters[slot].sealedCrc32;
+    return true;
+}
+
+bool logSlotWriteFaulted(int slot) {
+    return slot >= 0 && slot < LOG_WRITER_SLOTS && gWriters[slot].writeFault;
+}
+
+bool openLogFile(const String &logPath) { return openLogSlot(0, logPath); }
+void flushLogFile() { flushLogSlot(0); }
+void closeLogFile() { closeLogSlot(0); }
+bool closeLogFileSafely() { return closeLogSlotSafely(0); }
 
 // ── writeRecord ───────────────────────────────────────────────────────────────
 
-bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel) {
-    if (!sdMounted) return false;
-#ifdef UNIT_TEST
-    File file = SD.open(logPath, FILE_APPEND);
-    if (!file) return false;
-#else
-    (void)logPath;
-    if (!logFile) return false;
-#endif
+// Pure: packs one record's fields into RECORD_BYTES of plaintext. No I/O, no
+// mutable state — the seq/epochMs inputs are already resolved by the caller.
+// Saturating float -> int16 conversion. A raw C cast of an out-of-range float
+// to int16_t is undefined behaviour, and a kerb strike can genuinely exceed the
+// peak-jerk range. Clamping keeps a saturated field readable as "at least this
+// large" instead of wrapping to the opposite sign.
+static int16_t satI16(float scaled) {
+    if (!(scaled > -32768.0f)) return INT16_MIN;   // also catches NaN
+    if (scaled > 32767.0f)     return INT16_MAX;
+    return (int16_t)scaled;
+}
 
-    int64_t epochMs = 0;
-    if (buildRecordEpochMs(gps, epochMs)) {
-        if (lastLoggedEpochMs >= 0 && epochMs <= lastLoggedEpochMs) {
-            epochMs = lastLoggedEpochMs + LOOP_INTERVAL_MS;
-        }
-        lastLoggedEpochMs = epochMs;
-    } else {
-#ifdef UNIT_TEST
-        file.close();
-#endif
-        return false;
-    }
+static uint16_t satU16(float scaled) {
+    if (!(scaled > 0.0f))   return 0;              // also catches NaN
+    if (scaled > 65535.0f)  return UINT16_MAX;
+    return (uint16_t)scaled;
+}
 
-    uint32_t seq = nextRecordSequence++;
-
-    // Build 66-byte packed binary record
-    uint8_t pt[RECORD_BYTES];
-
+// Record v3, 56 bytes. Field table in IMU_ORIENTATION_CORRECTION_PLAN.md.
+//
+// Everything stored here is a durable source signal in the remapped sensor
+// frame. No mount transform is applied on device — see accel.cpp.
+static void packRecord(const GPSRecord &gps, const AccelSummary &accel,
+                       uint32_t seq, int64_t epochMs, uint8_t *pt) {
     writeU8 (pt,  0, RECORD_VERSION);
     writeU32(pt,  1, seq);
     writeI64(pt,  5, epochMs);
@@ -701,97 +961,152 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
     writeU8 (pt, 27, (uint8_t)gps.satellites);
     writeI16(pt, 28, (int16_t)(gps.hdop * 10.0f));
     writeU8 (pt, 30, gps.gps_valid ? 1 : 0);
-    writeI16(pt, 31, (int16_t)((accel.valid ? accel.max_g_force    : 0.0f) * 1000.0f));
-    writeI16(pt, 33, (int16_t)((accel.valid ? accel.max_lateral_g  : 0.0f) * 1000.0f));
-    writeU16(pt, 35, (uint16_t)((accel.valid ? accel.rms_vibration : 0.0f) * 10000.0f));
-    writeI16(pt, 37, (int16_t)((accel.valid ? accel.avg_g_force    : 0.0f) * 1000.0f));
-    writeI16(pt, 39, (int16_t)((accel.valid ? accel.avg_x          : 0.0f) * 1000.0f));
-    writeI16(pt, 41, (int16_t)((accel.valid ? accel.avg_y          : 0.0f) * 1000.0f));
-    writeI16(pt, 43, (int16_t)((accel.valid ? accel.avg_z          : 0.0f) * 1000.0f));
-    writeI16(pt, 45, (int16_t)((accel.valid ? accel.gyro_x         : 0.0f) * 10.0f));
-    writeI16(pt, 47, (int16_t)((accel.valid ? accel.gyro_y         : 0.0f) * 10.0f));
-    writeI16(pt, 49, (int16_t)((accel.valid ? accel.gyro_z         : 0.0f) * 10.0f));
-    writeI16(pt, 51, (int16_t)((accel.valid ? accel.longitudinal_g : 0.0f) * 1000.0f));
-    writeI16(pt, 53, (int16_t)((accel.valid ? accel.lateral_g      : 0.0f) * 1000.0f));
-    writeI16(pt, 55, (int16_t)((accel.valid ? accel.vertical_g     : 0.0f) * 1000.0f));
-    writeI16(pt, 57, (int16_t)((accel.valid ? accel.yaw_rate_dps   : 0.0f) * 10.0f));
-    writeI16(pt, 59, (int16_t)((accel.valid ? accel.mount_yaw_offset_deg   : 0.0f) * 10.0f));
-    writeI16(pt, 61, (int16_t)((accel.valid ? accel.mount_roll_offset_deg  : 0.0f) * 100.0f));
-    writeI16(pt, 63, (int16_t)((accel.valid ? accel.mount_pitch_offset_deg : 0.0f) * 100.0f));
-    writeU8 (pt, 65, accel.valid ? accel.mount_status_bits : 0);
-    writeI16(pt, 66, (int16_t)((accel.valid ? accel.peak_jerk : 0.0f) * 10.0f));
+    writeI16(pt, 31, satI16((accel.valid ? accel.max_g_force    : 0.0f) * 1000.0f));
+    writeU16(pt, 33, satU16((accel.valid ? accel.rms_vibration  : 0.0f) * 10000.0f));
+    writeI16(pt, 35, satI16((accel.valid ? accel.avg_x          : 0.0f) * 1000.0f));
+    writeI16(pt, 37, satI16((accel.valid ? accel.avg_y          : 0.0f) * 1000.0f));
+    writeI16(pt, 39, satI16((accel.valid ? accel.avg_z          : 0.0f) * 1000.0f));
+    writeI16(pt, 41, satI16((accel.valid ? accel.gyro_x         : 0.0f) * 10.0f));
+    writeI16(pt, 43, satI16((accel.valid ? accel.gyro_y         : 0.0f) * 10.0f));
+    writeI16(pt, 45, satI16((accel.valid ? accel.gyro_z         : 0.0f) * 10.0f));
+    // Peak-jerk vector at 0.1 G/s => +/-3276 G/s. Deliberately coarse: a hard
+    // steering input is ~5-10 G/s, but a kerb or pothole strike sampled at
+    // 20 ms can reach a few hundred, and saturating those would corrupt the
+    // arrow's direction, not just its length.
+    writeI16(pt, 47, satI16((accel.valid ? accel.peak_jerk_x    : 0.0f) * 10.0f));
+    writeI16(pt, 49, satI16((accel.valid ? accel.peak_jerk_y    : 0.0f) * 10.0f));
+    writeI16(pt, 51, satI16((accel.valid ? accel.peak_jerk_z    : 0.0f) * 10.0f));
+    // accel_path at 0.001 G => 65 G of accumulated path per window, which
+    // nothing physical reaches. A finer scale would risk saturating on a
+    // pothole strike and silently corrupting the corner total.
+    writeU16(pt, 53, satU16((accel.valid ? accel.accel_path     : 0.0f) * 1000.0f));
+    // Reserved. Written as zero; decoders must ignore it. Exists both to reach
+    // 56 (the AES-alignment size) and as a flags slot for the next schema
+    // change.
+    writeU8 (pt, 55, 0);
+}
 
-#ifdef UNIT_TEST
-    // Native test build: write raw binary (no encryption)
-    file.write(pt, RECORD_BYTES);
-    file.close();
-#else
-    // Device build: AES-CTR encrypt and update HMAC
-    uint8_t ct[RECORD_BYTES];
-    mbedtls_aes_crypt_ctr(&aesCtrCtx, RECORD_BYTES,
-                          &ctrOffset, ctrNonceCounter, ctrStreamBlock, pt, ct);
-    mbedtls_md_hmac_update(&hmacCtx, ct, RECORD_BYTES);
-    logFile.write(ct, RECORD_BYTES);
+static_assert(RECORD_BYTES == 56, "Record v3 layout is 56 bytes; packRecord and "
+                                  "the Worker decoder must agree");
 
-    unsigned long nowMs = millis();
-    if ((unsigned long)(nowMs - lastLogFlushMs) >= LOG_FLUSH_INTERVAL_MS) {
-        logFile.flush();
-        lastLogFlushMs = nowMs;
+bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary &accel) {
+    if (!sdMounted) return false;
+    (void)logPath;  // record goes to slot 0, whichever path openLogFile last opened there
+    if (!gWriters[0].isOpen) return false;
+
+    int64_t epochMs = 0;
+    if (buildRecordEpochMs(gps, epochMs)) {
+        if (lastLoggedEpochMs >= 0 && epochMs <= lastLoggedEpochMs) {
+            epochMs = lastLoggedEpochMs + LOOP_INTERVAL_MS;
+        }
+        lastLoggedEpochMs = epochMs;
+    } else {
+        return false;
     }
-#endif
+
+    uint32_t seq = nextRecordSequence++;
+
+    uint8_t pt[RECORD_BYTES];
+    packRecord(gps, accel, seq, epochMs, pt);
+
+    return writeRawRecordToSlot(0, pt, RECORD_BYTES);
+}
+
+// ── readRawRecord ───────────────────────────────────────────────────────────
+
+// File format: [16-byte IV][RECORD_BYTES*N ciphertext][optional 32-byte HMAC]
+// (device builds) or raw RECORD_BYTES*N with no IV/HMAC (native tests).
+// Missing trailing HMAC is tolerated so power-loss-truncated files can still
+// be read.
+//
+// `stream` carries all per-file state (see CtrReadStream, storage.h): it is
+// keyed on first use (stream.total < 0) rather than on file.position() == 0,
+// so a stream stays bound to its own file even while another reader is open
+// on another file.
+//
+// seekRawRecordStream() was deleted with record v3. It had no production
+// caller — only a declaration, two #ifdef definitions, and a storage.h comment
+// citing espnow_sync.cpp's closeDrainScan, which no longer exists. It also
+// carried a latent hazard: it masked the record index with & ~3u and then
+// divided the byte offset by the AES block size, which is only exact while
+// alignedIndex * RECORD_BYTES stays a multiple of 16. That holds at 56
+// (4 x 56 = 224 = 14 x 16) but would have broken silently at 49.
+#ifdef UNIT_TEST
+// The native SD double stores records raw (no IV, no HMAC) so tests can
+// assert on exact record bytes — which means a wrong keystream can't be
+// reproduced by actually mis-decrypting anything. Instead the stream records
+// which mock file it was keyed from, and a read through a stream keyed from a
+// *different* file scrambles the plaintext the way a wrong CTR keystream
+// would on device. Without this the aliasing bug is invisible here: the read
+// path would be a plain file.read() that is correct no matter which stream it
+// is handed.
+static uint32_t gCtrReadStreamMismatches = 0;
+
+static bool readRawRecordInternal(File &file, CtrReadStream &stream, uint8_t *pt) {
+    const int32_t fileId = (int32_t)file._file_index;
+    if (stream.total < 0) {
+        if (file.position() != 0) file.seek(0);
+        stream.total = (int32_t)(file.size() / RECORD_BYTES);
+        stream.current = 0;
+        stream.streamId = fileId;
+    }
+
+    if (stream.current >= stream.total) return false;  // EOF
+    if (file.read(pt, RECORD_BYTES) != (int)RECORD_BYTES) return false;
+
+    if (stream.streamId != fileId) {
+        for (size_t i = 0; i < RECORD_BYTES; i++) pt[i] ^= (uint8_t)(0xA5 ^ i);
+        gCtrReadStreamMismatches++;
+    }
+    stream.current++;
+    return true;
+}
+
+#else
+static bool readRawRecordInternal(File &file, CtrReadStream &stream, uint8_t *pt) {
+    if (stream.total < 0) {
+        // First use of this stream: read the IV and derive the record total.
+        if (file.position() != 0) file.seek(0);
+        uint8_t iv[AES_IV_LEN];
+        if (file.read(iv, AES_IV_LEN) != (int)AES_IV_LEN) return false;
+
+        uint32_t fileSize  = file.size();
+        if (fileSize < AES_IV_LEN) return false;
+        uint32_t remainder = fileSize - (uint32_t)AES_IV_LEN;
+        if (remainder % RECORD_BYTES == 32) {
+            stream.total = (int32_t)((remainder - 32) / RECORD_BYTES);
+        } else if (remainder % RECORD_BYTES == 0) {
+            stream.total = (int32_t)(remainder / RECORD_BYTES);
+        } else {
+            return false;
+        }
+        stream.current = 0;
+
+        memcpy(stream.iv, iv, AES_IV_LEN);
+        memcpy(stream.counter, iv, AES_IV_LEN);
+        memset(stream.streamBlock, 0, AES_IV_LEN);
+        stream.offset = 0;
+    }
+
+    if (stream.current >= stream.total) return false;  // EOF
+
+    uint8_t ct[RECORD_BYTES];
+    if (file.read(ct, RECORD_BYTES) != (int)RECORD_BYTES) return false;
+
+    mbedtls_aes_crypt_ctr(&aesCtrReadCtx, RECORD_BYTES,
+                          &stream.offset, stream.counter, stream.streamBlock, ct, pt);
+    stream.current++;
 
     return true;
 }
 
-// ── readAndDecryptRecord ──────────────────────────────────────────────────────
-
-#ifdef UNIT_TEST
-int readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen) {
-    // Native test build: read raw 66-byte binary record, decode to CSV
-    uint8_t pt[RECORD_BYTES];
-    if (file.read(pt, RECORD_BYTES) != (int)RECORD_BYTES) return -1;
-    return binaryRecordToCsv(pt, outBuf, outBufLen);
-}
-#else
-int readAndDecryptRecord(File &file, char *outBuf, size_t outBufLen) {
-    // File format: [16-byte IV][66*N bytes ciphertext][optional 32-byte HMAC]
-    // Missing trailing HMAC is tolerated so power-loss-truncated files can still be read.
-    if (file.position() == 0) {
-        // First call for this file: read IV, initialize read-path CTR state
-        uint8_t iv[AES_IV_LEN];
-        if (file.read(iv, AES_IV_LEN) != (int)AES_IV_LEN) return -1;
-
-        uint32_t fileSize  = file.size();
-        if (fileSize < AES_IV_LEN) return -1;
-        uint32_t remainder = fileSize - (uint32_t)AES_IV_LEN;
-        if (remainder % RECORD_BYTES == 32) {
-            ctrReadTotal = (int32_t)((remainder - 32) / RECORD_BYTES);
-        } else if (remainder % RECORD_BYTES == 0) {
-            ctrReadTotal = (int32_t)(remainder / RECORD_BYTES);
-        } else {
-            return -1;
-        }
-        ctrReadCurrent = 0;
-
-        mbedtls_aes_setkey_enc(&aesCtrReadCtx, aesKeyBytes, ENCRYPTION_KEY_LEN * 8);
-        memcpy(ctrReadCounter, iv, AES_IV_LEN);
-        memset(ctrReadStreamBlock, 0, AES_IV_LEN);
-        ctrReadOffset = 0;
-    }
-
-    if (ctrReadCurrent >= ctrReadTotal) return -1;  // EOF
-
-    uint8_t ct[RECORD_BYTES];
-    if (file.read(ct, RECORD_BYTES) != (int)RECORD_BYTES) return -1;
-
-    uint8_t pt[RECORD_BYTES];
-    mbedtls_aes_crypt_ctr(&aesCtrReadCtx, RECORD_BYTES,
-                          &ctrReadOffset, ctrReadCounter, ctrReadStreamBlock, ct, pt);
-    ctrReadCurrent++;
-
-    return binaryRecordToCsv(pt, outBuf, outBufLen);
-}
 #endif
+
+int readRawRecord(File &file, CtrReadStream &stream, uint8_t *outBuf, size_t outBufLen) {
+    if (outBufLen < RECORD_BYTES) return -1;
+    if (!readRawRecordInternal(file, stream, outBuf)) return -1;
+    return (int)RECORD_BYTES;
+}
 
 // ── File enumeration ──────────────────────────────────────────────────────────
 
@@ -879,33 +1194,122 @@ int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles) {
     return getFilesPageAcrossDirs(LOG_EXTENSION, paths, maxFiles, skipFiles, dirs, 2);
 }
 
+// Opens dirPath exactly once and visits every matching file — no skip/reseek,
+// unlike getFilesPageWithExtension. Reads size from the directory entry
+// itself (it's already an open file handle from openNextFile()) rather than
+// a second SD.open — confirmed live on the gateway 2026-07-31: opening a
+// second file handle on the same volume while the directory listing (`dir`)
+// is still open corrupted String state deep in the SD library and crashed
+// (Guru Meditation, Load access fault inside String::len()) on the very
+// first boot. No other function in this file ever holds two handles open
+// at once; this one didn't either until a since-reverted version did.
+// stopped (optional, in/out): set true when the visitor asked to stop, so a
+// multi-directory caller skips its remaining directories instead of paying a
+// fresh O(n^2) walk per directory for visits that will all be refused.
+static int forEachFileWithExtensionInDir(const String &dirPath, const char *extension,
+                                         LogFileVisitor fn, LogFilePathFilter filter, void *ctx,
+                                         bool *stopped = nullptr) {
+    if (!sdMounted) return 0;
+    if (stopped && *stopped) return 0;
+
+#ifndef UNIT_TEST
+    // Name-only walk. The obvious Arduino idiom here — dir.openNextFile() —
+    // does far more than name the next entry: VFSFileImpl's constructor runs
+    // stat() *and* fopen() on the path (vfs_api.cpp), and each is a FatFs
+    // lookup that linearly scans a directory holding n entries. That made
+    // this walk O(n^2): measured on the gateway 2026-08-11 at 195ms/file by
+    // file 250 and 561ms/file by file 750, 247s to reach file 800 and still
+    // climbing, all of it before the relay loop starts, so the whole fleet
+    // wedged against a gateway that looked dead.
+    //
+    // readdir() is one sequential pass over the directory and never looks up
+    // a name, so the walk itself is O(n). A size still costs one lookup, so
+    // it's paid only for files the filter actually wants.
+    const String sysDir = String("/sd") + dirPath;
+    DIR *dir = opendir(sysDir.c_str());
+    if (!dir) return 0;
+
+    int count = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != nullptr) {
+        if (de->d_type != DT_REG) continue;
+        // Same idle-task yield the previous implementation needed (see the
+        // 2026-07-31 note below) — cheaper walk, same scheduler obligation.
+        delay(1);
+
+        const String name = String(de->d_name);
+        if (!name.endsWith(extension)) continue;
+
+        const String fullPath = normalizeEntryPath(dirPath, name);
+        count++;
+        if (filter && !filter(fullPath, ctx)) continue;
+
+        struct stat st;
+        const String sysPath = String("/sd") + fullPath;
+        const uint32_t sizeBytes = (stat(sysPath.c_str(), &st) == 0) ? (uint32_t)st.st_size : 0;
+        if (!fn(fullPath, sizeBytes, ctx)) {
+            if (stopped) *stopped = true;
+            break;
+        }
+    }
+    closedir(dir);
+    return count;
+#else
+    File dir = SD.open(dirPath);
+    if (!dir) return 0;
+
+    int count = 0;
+    File entry;
+    while ((entry = dir.openNextFile())) {
+        // The native SD stub has no POSIX directory layer, so the host build
+        // keeps the Arduino walk. Semantics (filter, then visit, then stop)
+        // are kept identical to the device path above so the tests still
+        // describe real behaviour.
+        String name = entry.name();
+        bool keepGoing = true;
+        if (name.endsWith(extension)) {
+            const String fullPath = normalizeEntryPath(dirPath, name);
+            count++;
+            if (!filter || filter(fullPath, ctx)) {
+                keepGoing = fn(fullPath, entry.size(), ctx);
+            }
+        }
+        entry.close();
+        if (!keepGoing) {
+            if (stopped) *stopped = true;
+            break;
+        }
+    }
+    dir.close();
+    return count;
+#endif
+}
+
+int forEachLogFile(LogFileVisitor fn, LogFilePathFilter filter, void *ctx) {
+    bool stopped = false;
+    const String primaryDir = getTypeDir("log");
+    int count = forEachFileWithExtensionInDir(primaryDir, LOG_EXTENSION, fn, filter, ctx, &stopped);
+    if (count > 0 || stopped) return count;
+    if (pathExists(primaryDir)) return 0;
+    return forEachFileWithExtensionInDir(String(LOG_DIR), LOG_EXTENSION, fn, filter, ctx, &stopped);
+}
+
 int getUnsyncedFiles(String *paths, int maxFiles) {
     return getUnsyncedFilesPage(paths, maxFiles, 0);
 }
 
-bool getNextUnsyncedClosedLogFile(String *pathOut, const String &activeLogPath) {
-    if (pathOut == nullptr) return false;
-    *pathOut = "";
-
-    String paths[16];
-    for (int skip = 0;; skip += 16) {
-        int count = getUnsyncedFilesPage(paths, 16, skip);
-        if (count <= 0) {
-            return false;
-        }
-        for (int i = 0; i < count; i++) {
-            if (paths[i].length() == 0) continue;
-            if (activeLogPath.length() > 0 && paths[i] == activeLogPath) continue;
-            *pathOut = paths[i];
-            return true;
-        }
-    }
-}
-
 String getCurrentOpenLogPath() {
-#ifdef UNIT_TEST
-    return String();
-#else
-    return openLogPath;
-#endif
+    return gWriters[0].isOpen ? gWriters[0].path : String();
 }
+
+static bool gLogRotationRequested = false;
+
+void requestLogRotation() { gLogRotationRequested = true; }
+
+bool consumeLogRotationRequest() {
+    if (!gLogRotationRequested) return false;
+    gLogRotationRequested = false;
+    return true;
+}
+
+// ── Gateway relay storage (Phase E) ────────────────────────────────────────

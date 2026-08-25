@@ -53,14 +53,18 @@ static AccelSummary makeAccelSummary(float maxG,
                                      bool valid,
                                      float longitudinalG = 0.0f,
                                      float peakJerk = 0.0f) {
+    // maxLat/avgG/longitudinalG are accepted but ignored: record v3 removed
+    // max_lateral_g, avg_g_force and the corrected longitudinal output from
+    // AccelSummary. The parameters stay so the many call sites below keep
+    // reading as before; only the assertions changed.
+    (void)maxLat; (void)avgG; (void)longitudinalG;
     AccelSummary s = {};
     s.max_g_force = maxG;
-    s.max_lateral_g = maxLat;
     s.rms_vibration = rms;
-    s.avg_g_force = avgG;
-    s.longitudinal_g = longitudinalG;
     s.valid = valid;
-    s.peak_jerk = peakJerk;
+    // peak_jerk is now a vector; metrics tracks its norm, so putting the whole
+    // magnitude on one axis makes the expected norm equal to peakJerk.
+    s.peak_jerk_x = peakJerk;
     return s;
 }
 
@@ -193,11 +197,12 @@ void test_accel_run_aborted_on_speed_drop() {
 }
 
 void test_accel_metrics_independent_of_gps() {
+    // peak_braking_g / peak_lateral_g were removed with record v3 — both were
+    // fed from firmware's corrected outputs, which no longer exist. Only the
+    // rotation-invariant peak total G survives on device.
     AccelSummary a = makeAccelSummary(3.0f, 1.5f, 0.5f, 1.2f, true, -0.8f);
     updateMetrics(makeGPS(0.0, 0.0, 0.0f, /*valid=*/false), a);
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 3.0f, getCurrentMetrics().peak_accel_g);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 0.8f, getCurrentMetrics().peak_braking_g);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 1.5f, getCurrentMetrics().peak_lateral_g);
 }
 
 void test_accel_peak_tracking() {
@@ -205,7 +210,18 @@ void test_accel_peak_tracking() {
     updateMetrics(makeGPS(0.001, 0.0, 30.0f), makeAccelSummary(4.5f, 0.5f, 0.4f, 1.2f, true));
     updateMetrics(makeGPS(0.002, 0.0, 30.0f), makeAccelSummary(1.0f, 2.8f, 0.2f, 1.0f, true));
     TEST_ASSERT_FLOAT_WITHIN(0.01f, 4.5f, getCurrentMetrics().peak_accel_g);
-    TEST_ASSERT_FLOAT_WITHIN(0.01f, 2.8f, getCurrentMetrics().peak_lateral_g);
+}
+
+void test_peak_jerk_tracks_vector_norm() {
+    // metrics stores the NORM of the peak-jerk vector: rotation-invariant, so
+    // it is meaningful on device without any mount knowledge. Taking the
+    // magnitude here discards nothing — the arrow is already in the record.
+    AccelSummary a = makeAccelSummary(1.0f, 0.0f, 0.0f, 0.0f, true);
+    a.peak_jerk_x = 3.0f;
+    a.peak_jerk_y = 4.0f;   // 3-4-5 triangle
+    a.peak_jerk_z = 0.0f;
+    updateMetrics(makeGPS(0.0, 0.0, 30.0f), a);
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 5.0f, getCurrentMetrics().peak_jerk);
 }
 
 void test_speed_bands() {
@@ -360,6 +376,7 @@ int main(int /*argc*/, char** /*argv*/) {
     RUN_TEST(test_accel_run_aborted_on_speed_drop);
     RUN_TEST(test_accel_metrics_independent_of_gps);
     RUN_TEST(test_accel_peak_tracking);
+    RUN_TEST(test_peak_jerk_tracks_vector_norm);
     RUN_TEST(test_speed_bands);
     RUN_TEST(test_metrics_reset_on_init);
     RUN_TEST(test_peak_throttle_aggression);

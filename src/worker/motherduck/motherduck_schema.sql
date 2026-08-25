@@ -1,4 +1,4 @@
--- GPS Data Logger — MotherDuck schema
+﻿-- GPS Data Logger — MotherDuck schema
 --
 -- Run this ONCE manually in the MotherDuck web UI query editor.
 -- This file is NOT applied by the Worker or wrangler — it is a manual
@@ -52,7 +52,24 @@ CREATE TABLE IF NOT EXISTS gps_logs (
   mount_roll_offset_deg FLOAT,       -- debug roll component of the session mount estimate (deg)
   mount_pitch_offset_deg FLOAT,      -- debug pitch component of the session mount estimate (deg)
   mount_status_bits INTEGER,         -- session verification + calibration phase flags
-  peak_jerk         FLOAT,           -- peak jerk magnitude (G/s) per record
+  peak_jerk         FLOAT,           -- v2 only: peak |d|a_horiz||/dt| (G/s). Magnitude-of-derivative,
+                                     -- tilt contaminated. Retained for history; NOT produced by v3.
+                                     -- Also UNUSABLE as a measurement: the pre-2026-06-08 pack
+                                     -- (int16_t)(v * 1000.0f) had no saturation and wrapped above
+                                     -- 32.767 G/s (17% of records negative on car1 2026-05-28),
+                                     -- and the source divided by an unguarded millis() delta.
+                                     -- trip_metrics.peak_jerk therefore reads only v3.
+  -- ── Record v3 (IMU_ORIENTATION_CORRECTION_PLAN.md) ──────────────────────
+  -- Null for every v1/v2 row. A v3 row conversely carries NULL in
+  -- max_lateral_g, avg_g_force, longitudinal_g, lateral_g, vertical_g,
+  -- yaw_rate_dps, the three mount_*_offset_deg columns, mount_status_bits,
+  -- and peak_jerk.
+  record_version    INTEGER,         -- 1, 2 or 3; NULL where the source object is gone
+  peak_jerk_x       FLOAT,           -- G/s, three-axis reading at the sample where ||da|| peaked.
+  peak_jerk_y       FLOAT,           -- Rotatable: survives the server mount transform exactly.
+  peak_jerk_z       FLOAT,           -- NEVER backfill these from the v2 peak_jerk scalar.
+  accel_path        FLOAT,           -- G, sum of ||da|| across the window's 50 Hz steps.
+                                     -- Rotation-invariant: correct with no mount knowledge at all.
   UNIQUE (device_id, seq, timestamp)
 );
 
@@ -81,7 +98,8 @@ CREATE TABLE IF NOT EXISTS trip_metrics (
   peak_accel_g             FLOAT,
   peak_braking_g           FLOAT,
   peak_lateral_g           FLOAT,
-  peak_jerk                FLOAT,    -- G/s
+  peak_jerk                FLOAT,    -- G/s, ||peak-jerk vector||. NULL for any day with no v3
+                                     -- records — the v1/v2 scalar is not repairable, see gps_logs.
   peak_throttle_aggression FLOAT,    -- mph/s
   mean_braking_jerk        FLOAT,    -- G/s, AVG rate of change of longitudinal_g when braking
   mean_accel_jerk          FLOAT,    -- G/s, AVG rate of change of longitudinal_g when accelerating

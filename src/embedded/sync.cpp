@@ -1,7 +1,10 @@
 #include "sync.h"
 #include "config.h"
+#include "heap_arena.h"
 #include "power.h"
 #include "storage.h"
+#include "closed_file_upload_txn.h"
+#include "closed_file_wifi_queue.h"
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -9,6 +12,7 @@
 #include <Preferences.h>
 #include <ctype.h>
 #include <stdint.h>
+#include <string.h>
 #ifndef UNIT_TEST
 #include <esp_system.h>
 #endif
@@ -21,6 +25,12 @@
 namespace {
 
 static String gSyncBaseUrl = "";
+static ClosedFileWifiQueue gClosedFileWifiQueue;
+static String closedFileIdHex(const uint8_t id[CLOSED_FILE_ID_BYTES]) {
+    char text[CLOSED_FILE_ID_BYTES * 2 + 1];
+    for (size_t i = 0; i < CLOSED_FILE_ID_BYTES; ++i) snprintf(text + i * 2, 3, "%02x", id[i]);
+    return String(text);
+}
 
 #ifndef UNIT_TEST
 extern const uint8_t sync_root_ca_start[] asm("_binary_cacert_pem_start");
@@ -281,6 +291,10 @@ struct UploadEntry {
     String objectKey;
     String putUrl;
     String lastError;
+    bool catalogueBacked = false;
+    CatalogRow catalogRow = {};
+    uint32_t firstSeq = 0, lastSeq = 0, recordCount = 0;
+    String firstTs, lastTs;
 };
 
 struct UploadAssignment {
@@ -289,6 +303,7 @@ struct UploadAssignment {
     String commitToken;
     String objectKey;
     String putUrl;
+    String error;
 };
 
 struct SyncRunStats {
@@ -299,11 +314,15 @@ struct SyncRunStats {
     unsigned long uploadedBytes = 0;
 };
 
-static const int MAX_UPLOAD_ENTRIES = 256;
+static const int MAX_UPLOAD_ENTRIES = 8;
 static const int SYNC_FILE_BATCH_SIZE = 32;
 static const int SYNC_CONTROL_BATCH_SIZE = 8;
 static UploadEntry gUploadEntries[MAX_UPLOAD_ENTRIES];
+#if !SYNC_PIPELINED_UPLOAD && SECTOR_HEAP_ARENA
+static uint8_t (&gSyncUploadBuffer)[SYNC_UPLOAD_BUFFER_SIZE] = heapArena::arena().upload.buffer;
+#elif !SYNC_PIPELINED_UPLOAD
 static uint8_t gSyncUploadBuffer[SYNC_UPLOAD_BUFFER_SIZE];
+#endif
 
 static unsigned long getFreeHeapBytes() {
 #ifdef UNIT_TEST
@@ -407,12 +426,6 @@ static bool extractJsonUInt(const String &json, const char *key, uint32_t &value
     return true;
 }
 
-static UploadState parseUploadState(const String &raw) {
-    if (raw == "put_ok") return UPLOAD_PUT_OK;
-    if (raw == "committed") return UPLOAD_COMMITTED;
-    return UPLOAD_PENDING;
-}
-
 static const char *uploadStateToString(UploadState state) {
     switch (state) {
         case UPLOAD_PUT_OK: return "put_ok";
@@ -434,110 +447,11 @@ static String escapeJson(const String &value) {
     return out;
 }
 
-static bool appendManifestEntry(const UploadEntry &entry) {
-    const String manifestPath = getUploadManifestPath();
-    if (!SD.exists(manifestPath.c_str())) {
-        File createFile = SD.open(manifestPath, FILE_WRITE);
-        if (!createFile) return false;
-        createFile.close();
-    }
-
-    File file = SD.open(manifestPath, FILE_APPEND);
-    if (!file) return false;
-
-    String line = String("{\"path\":\"") + escapeJson(entry.path) +
-                  "\",\"type\":\"" + entry.type +
-                  "\",\"state\":\"" + uploadStateToString(entry.state) +
-                  "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() +
-                  ",\"retry_count\":" + String((unsigned long)entry.retryCount).c_str() +
-                  ",\"session_id\":\"" + escapeJson(entry.sessionId) +
-                  "\",\"commit_token\":\"" + escapeJson(entry.commitToken) +
-                  "\",\"object_key\":\"" + escapeJson(entry.objectKey) +
-                  "\",\"last_error\":\"" + escapeJson(entry.lastError) + "\"}\n";
-    file.printf("%s", line.c_str());
-    file.close();
-    return true;
-}
-
-static int findEntryIndex(UploadEntry *entries, int entryCount, const String &path, const String &type) {
-    for (int i = 0; i < entryCount; i++) {
-        if (entries[i].path == path && entries[i].type == type) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-static int loadManifestEntries(UploadEntry *entries, int maxEntries) {
-    const String manifestPath = getUploadManifestPath();
-    if (!SD.exists(manifestPath.c_str())) {
-        return 0;
-    }
-
-    File file = SD.open(manifestPath, FILE_READ);
-    if (!file) return 0;
-
-    int entryCount = 0;
-    while (file.available()) {
-        String line = file.readStringUntil('\n');
-        if (line.length() == 0) continue;
-
-        UploadEntry parsed = {};
-        if (!extractJsonString(line, "path", parsed.path) ||
-            !extractJsonString(line, "type", parsed.type)) {
-            continue;
-        }
-
-        String state;
-        extractJsonString(line, "state", state);
-        parsed.state = parseUploadState(state);
-        extractJsonUInt(line, "size_bytes", parsed.sizeBytes);
-        uint32_t retries = 0;
-        extractJsonUInt(line, "retry_count", retries);
-        parsed.retryCount = (int)retries;
-        extractJsonString(line, "session_id", parsed.sessionId);
-        extractJsonString(line, "commit_token", parsed.commitToken);
-        extractJsonString(line, "object_key", parsed.objectKey);
-        extractJsonString(line, "last_error", parsed.lastError);
-
-        int idx = findEntryIndex(entries, entryCount, parsed.path, parsed.type);
-        if (idx >= 0) {
-            entries[idx] = parsed;
-        } else if (entryCount < maxEntries) {
-            entries[entryCount++] = parsed;
-        }
-    }
-
-    file.close();
-    return entryCount;
-}
-
-static void reconcileLocalFiles(const String &type, String *paths, int fileCount,
-                                UploadEntry *entries, int &entryCount) {
-    for (int i = 0; i < fileCount && entryCount < MAX_UPLOAD_ENTRIES; i++) {
-        int idx = findEntryIndex(entries, entryCount, paths[i], type);
-        if (idx >= 0) continue;
-
-        File file = SD.open(paths[i], FILE_READ);
-        if (!file) continue;
-
-        UploadEntry entry = {};
-        entry.path = paths[i];
-        entry.type = type;
-        entry.state = UPLOAD_PENDING;
-        entry.sizeBytes = file.size();
-        file.close();
-        entries[entryCount++] = entry;
-        appendManifestEntry(entry);
-    }
-}
-
 static void recordFailure(UploadEntry &entry, const String &error) {
     Serial.printf("Sync %s failed for %s: %s (retry %d)\n",
                   entry.type.c_str(), entry.path.c_str(), error.c_str(), entry.retryCount + 1);
     entry.retryCount++;
     entry.lastError = error;
-    appendManifestEntry(entry);
 }
 
 static void addJsonHeaders(HTTPClient &http) {
@@ -630,49 +544,6 @@ static int postJson(const String &url, const String &path, const String &deviceI
     return code;
 }
 
-static bool requestUploadAssignment(const String &deviceId, const String &mac,
-                                    UploadEntry &entry, UploadAssignment &assignmentOut) {
-    Serial.printf("Sync %s requesting session for %s (%lu bytes)\n",
-                  entry.type.c_str(), entry.path.c_str(), (unsigned long)entry.sizeBytes);
-
-    String body = String("{\"device_id\":\"") + escapeJson(deviceId) +
-                  "\",\"mac\":\"" + escapeJson(mac) +
-                  "\",\"files\":[{\"path\":\"" + escapeJson(entry.path) +
-                  "\",\"type\":\"" + entry.type +
-                  "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() +
-                  ",\"mtime_epoch\":0}]}";
-
-    String response;
-    int code = postJson(gSyncBaseUrl + "/sync/session", "/sync/session", deviceId, body, &response);
-    if (code != 200) {
-        Serial.printf("Sync %s session request failed for %s: HTTP %d\n",
-                      entry.type.c_str(), entry.path.c_str(), code);
-        entry.lastError = "session_failed";
-        appendManifestEntry(entry);
-        return false;
-    }
-
-    extractJsonString(response, "session_id", assignmentOut.sessionId);
-    extractJsonString(response, "commit_token", assignmentOut.commitToken);
-    assignmentOut.hasUpload = extractJsonString(response, "put_url", assignmentOut.putUrl);
-    extractJsonString(response, "object_key", assignmentOut.objectKey);
-
-    if (!assignmentOut.hasUpload) {
-        Serial.printf("Sync %s already committed upstream for %s (session %s)\n",
-                      entry.type.c_str(), entry.path.c_str(), assignmentOut.sessionId.c_str());
-        entry.state = UPLOAD_COMMITTED;
-        entry.sessionId = assignmentOut.sessionId;
-        entry.objectKey = assignmentOut.objectKey;
-        entry.lastError = "";
-        appendManifestEntry(entry);
-    } else {
-        Serial.printf("Sync %s received upload assignment for %s (session %s)\n",
-                      entry.type.c_str(), entry.path.c_str(), assignmentOut.sessionId.c_str());
-    }
-
-    return true;
-}
-
 static bool parseUrl(const String &url, String &hostOut, String &pathOut, uint16_t &portOut) {
     const String prefix = "https://";
     if (!url.startsWith(prefix.c_str())) return false;
@@ -713,14 +584,13 @@ struct StreamMetrics {
 // the producer and the logging task must be serialised with a mutex — not needed
 // today because foreground sync runs only while logging is paused.
 
-struct PipelineBuffer {
-    uint8_t data[SYNC_UPLOAD_BUFFER_SIZE];
-    size_t  len;
-    bool    eof;
-    bool    error;
-};
-
+#if SECTOR_HEAP_ARENA
+using heapArena::PipelineBuffer;
+static PipelineBuffer (&gPipelineBuffers)[SYNC_PIPELINE_BUFFERS] = heapArena::arena().upload.pipeline;
+#else
+using heapArena::PipelineBuffer;
 static PipelineBuffer gPipelineBuffers[SYNC_PIPELINE_BUFFERS];
+#endif
 static QueueHandle_t  gPipelineFreeQ  = nullptr;  // empty buffers -> producer
 static QueueHandle_t  gPipelineReadyQ = nullptr;  // filled buffers -> consumer
 
@@ -1050,13 +920,13 @@ static bool parseBatchAssignmentForPath(const String &response, const String &pa
         return false;
     }
 
-    if (!extractJsonStringFromRange(response, objectStart, objectEnd, "object_key", assignmentOut.objectKey)) {
-        return false;
-    }
+    if (extractJsonStringFromRange(response, objectStart, objectEnd, "error", assignmentOut.error)) return true;
+    if (!extractJsonStringFromRange(response, objectStart, objectEnd, "object_key", assignmentOut.objectKey)) return false;
 
     assignmentOut.hasUpload = extractJsonStringFromRange(response, objectStart, objectEnd, "put_url", assignmentOut.putUrl);
     return true;
 }
+
 
 static int requestUploadAssignmentsBatch(const String &deviceId, const String &mac,
                                          const String &type, UploadEntry **entries, int entryCount,
@@ -1073,7 +943,28 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
         body += String("{\"path\":\"") + escapeJson(entry.path) +
                 "\",\"type\":\"" + entry.type +
                 "\",\"size_bytes\":" + String((unsigned long)entry.sizeBytes).c_str() +
-                ",\"mtime_epoch\":0}";
+                ",\"mtime_epoch\":0";
+        if (entry.catalogueBacked) {
+            body += ",\"file_id\":\"" + closedFileIdHex(entry.catalogRow.fileId) +
+                    "\",\"crc32\":" + String((unsigned long)entry.catalogRow.crc32).c_str() +
+                    ",\"first_seq\":" + String((unsigned long)entry.firstSeq).c_str() +
+                    ",\"last_seq\":" + String((unsigned long)entry.lastSeq).c_str() +
+                    ",\"first_ts\":\"" + escapeJson(entry.firstTs) +
+                    "\",\"last_ts\":\"" + escapeJson(entry.lastTs) +
+                    "\",\"record_count\":" + String((unsigned long)entry.recordCount).c_str();
+            // A car uploads under its own authenticated identity and omits
+            // relay attribution. A gateway uploads opaque car ciphertext, so
+            // both attribution and key ownership must name the same explicitly
+            // authorized source car.
+            if (memchr(entry.catalogRow.source, '\0', sizeof(entry.catalogRow.source)) != nullptr) {
+                const String source(entry.catalogRow.source);
+                if (source.length() > 0 && source != deviceId) {
+                    body += ",\"source_device_id\":\"" + escapeJson(source) +
+                            "\",\"content_key_device_id\":\"" + escapeJson(source) + "\"";
+                }
+            }
+        }
+        body += "}";
     }
     body += "]}";
 
@@ -1086,7 +977,6 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
             Serial.printf("Sync %s session request failed for %s: HTTP %d\n",
                           type.c_str(), entry.path.c_str(), code);
             entry.lastError = "session_failed";
-            appendManifestEntry(entry);
         }
         return 0;
     }
@@ -1097,13 +987,21 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
         UploadAssignment assignment = {};
         if (!parseBatchAssignmentForPath(response, entry.path, assignment)) {
             entry.lastError = "session_parse_failed";
-            appendManifestEntry(entry);
             continue;
         }
 
         entry.sessionId = assignment.sessionId;
         entry.commitToken = assignment.commitToken;
-        entry.lastError = "";
+        entry.lastError = assignment.error;
+        if (assignment.error.length() > 0) {
+            Serial.printf("Sync %s assignment rejected for %s: %s\n",
+                          type.c_str(), entry.path.c_str(), assignment.error.c_str());
+            if (entry.catalogueBacked && assignment.error == "identity_conflict" &&
+                !gClosedFileWifiQueue.recordIdentityConflict(entry.catalogRow, assignment.error.c_str())) {
+                entry.lastError = "identity_conflict_persist_failed";
+            }
+            continue;
+        }
         entry.objectKey = assignment.objectKey;
         entry.putUrl = assignment.putUrl;
 
@@ -1111,7 +1009,11 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
             Serial.printf("Sync %s already committed upstream for %s (session %s)\n",
                           type.c_str(), entry.path.c_str(), entry.sessionId.c_str());
             entry.state = UPLOAD_COMMITTED;
-            appendManifestEntry(entry);
+            if (entry.catalogueBacked && !gClosedFileWifiQueue.markCommitted(entry.catalogRow)) {
+                entry.state = UPLOAD_PENDING;
+                entry.lastError = "catalogue_commit_failed";
+                continue;
+            }
             continue;
         }
 
@@ -1157,7 +1059,11 @@ static bool commitUploadBatch(const String &deviceId, const String &type, Upload
         UploadEntry &entry = *entries[i];
         entry.state = UPLOAD_COMMITTED;
         entry.lastError = "";
-        appendManifestEntry(entry);
+        if (entry.catalogueBacked && !gClosedFileWifiQueue.markCommitted(entry.catalogRow)) {
+            entry.state = UPLOAD_PENDING;
+            entry.lastError = "catalogue_commit_failed";
+            return false;
+        }
         Serial.printf("Sync %s committed %s successfully\n",
                       type.c_str(), entry.path.c_str());
     }
@@ -1172,19 +1078,47 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
         Serial.printf("Sync %s skipped: SD not mounted\n", type.c_str());
         return 0;
     }
+    if (!heapArena::claim(heapArena::OWNER_UPLOAD)) return 0;
 
     for (int i = 0; i < MAX_UPLOAD_ENTRIES; i++) {
         gUploadEntries[i] = UploadEntry();
     }
-    int entryCount = loadManifestEntries(gUploadEntries, MAX_UPLOAD_ENTRIES);
-    String files[SYNC_FILE_BATCH_SIZE];
-    for (int offset = 0; offset < totalLocalFiles && entryCount < MAX_UPLOAD_ENTRIES; offset += SYNC_FILE_BATCH_SIZE) {
-        int fileCount = listFilesPage(files, SYNC_FILE_BATCH_SIZE, offset);
-        if (fileCount <= 0) {
-            break;
-        }
-        reconcileLocalFiles(type, files, fileCount, gUploadEntries, entryCount);
+    int entryCount = 0;
+    while (entryCount < MAX_UPLOAD_ENTRIES) {
+        CatalogRow &row = gUploadEntries[entryCount].catalogRow;
+        const CatalogRow *after = entryCount ? &gUploadEntries[entryCount - 1].catalogRow : nullptr;
+        if (!gClosedFileWifiQueue.loadNextPending(row, after)) break;
+        UploadEntry &entry = gUploadEntries[entryCount++];
+        entry.catalogueBacked = true;
+        entry.path = String("/") + row.canonicalPath;
+        entry.type = type;
+        entry.sizeBytes = row.sizeBytes;
+        entry.firstSeq = row.firstSeq;
+        entry.lastSeq = row.lastSeq;
+        entry.recordCount = row.recordCount;
+        entry.firstTs = formatEpochMsToIso8601(row.firstTsMs);
+        entry.lastTs = formatEpochMsToIso8601(row.lastTsMs);
     }
+    ClosedFileUploadTxnStore uploadTransactions;
+    if (!uploadTransactions.begin(getClosedFileCatalogRoot())) {
+        Serial.println("Sync skipped: WiFi transaction store unavailable");
+        heapArena::release(heapArena::OWNER_UPLOAD);
+        return 0;
+    }
+    const CatalogRow *pendingRows[MAX_UPLOAD_ENTRIES] = {};
+    for (int i = 0; i < entryCount; ++i) pendingRows[i] = &gUploadEntries[i].catalogRow;
+    if (!uploadTransactions.pruneToPending(pendingRows, entryCount)) {
+        Serial.println("Sync warning: could not prune stale WiFi transactions");
+    }
+    for (int i = 0; i < entryCount; ++i) {
+        UploadEntry &entry = gUploadEntries[i];
+        if (uploadTransactions.restorePutOk(entry.catalogRow, entry.sessionId,
+                                             entry.commitToken, entry.objectKey)) {
+            entry.state = UPLOAD_PUT_OK;
+            Serial.printf("Sync log restored durable put_ok for %s\n", entry.path.c_str());
+        }
+    }
+    totalLocalFiles = entryCount;
 
     int synced = 0;
     int total = 0;
@@ -1204,10 +1138,6 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
 
     Serial.printf("Sync %s starting: %d local file(s), %d pending upload(s)\n",
                   type.c_str(), totalLocalFiles, total);
-    if (entryCount >= MAX_UPLOAD_ENTRIES && totalLocalFiles > entryCount) {
-        Serial.printf("Sync %s manifest capacity reached: tracking first %d of %d local file(s)\n",
-                      type.c_str(), MAX_UPLOAD_ENTRIES, totalLocalFiles);
-    }
 
     UploadEntry *pendingEntries[MAX_UPLOAD_ENTRIES];
     int pendingCount = 0;
@@ -1236,32 +1166,73 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
         }
 
         UploadEntry *batchEntries[SYNC_CONTROL_BATCH_SIZE];
+        UploadEntry *requestOriginal[SYNC_CONTROL_BATCH_SIZE];
+        int requestCount = 0;
         for (int i = 0; i < batchCount; i++) {
-            batchEntries[i] = pendingEntries[batchStart + i];
+            UploadEntry *entry = pendingEntries[batchStart + i];
+            if (entry->state == UPLOAD_PENDING) {
+                batchEntries[requestCount] = entry;
+                requestOriginal[requestCount] = entry;
+                ++requestCount;
+            }
         }
 
-        unsigned long sessionStartMs = millis();
-        int readyCount = requestUploadAssignmentsBatch(deviceId, mac, type, batchEntries, batchCount,
-                                                        &workerClient);
-        unsigned long sessionElapsedMs = millis() - sessionStartMs;
-        stats.sessionMs += sessionElapsedMs;
-        for (int i = 0; i < batchCount; i++) {
-            Serial.printf("Sync %s session stage took %lums for %s\n",
-                          type.c_str(), sessionElapsedMs, batchEntries[i]->path.c_str());
-            if (batchEntries[i]->state == UPLOAD_COMMITTED) {
-                synced++;
+        // Restored PUTs may come from different original session batches.
+        // Commit together only when their session/token match; this path never
+        // requests another signed URL or sends file bytes again.
+        bool restoredHandled[SYNC_CONTROL_BATCH_SIZE] = {};
+        for (int i = 0; i < batchCount; ++i) {
+            UploadEntry *seed = pendingEntries[batchStart + i];
+            if (seed->state != UPLOAD_PUT_OK || restoredHandled[i]) continue;
+            UploadEntry *group[SYNC_CONTROL_BATCH_SIZE];
+            int groupCount = 0;
+            for (int j = i; j < batchCount; ++j) {
+                UploadEntry *candidate = pendingEntries[batchStart + j];
+                if (!restoredHandled[j] && candidate->state == UPLOAD_PUT_OK &&
+                    candidate->sessionId == seed->sessionId &&
+                    candidate->commitToken == seed->commitToken) {
+                    restoredHandled[j] = true;
+                    group[groupCount++] = candidate;
+                }
             }
+            const unsigned long commitStartMs = millis();
+            const bool commitOk = commitUploadBatch(deviceId, type, group, groupCount, &workerClient);
+            const unsigned long commitElapsedMs = millis() - commitStartMs;
+            stats.commitMs += commitElapsedMs;
+            for (int j = 0; j < groupCount; ++j) {
+                Serial.printf("Sync %s restored commit stage took %lums for %s\n",
+                              type.c_str(), commitElapsedMs, group[j]->path.c_str());
+                if (commitOk) {
+                    if (!uploadTransactions.clear(group[j]->catalogRow)) {
+                        Serial.printf("Sync warning: transaction cleanup failed for %s\n",
+                                      group[j]->path.c_str());
+                    }
+                    ++synced;
+                } else {
+                    recordFailure(*group[j], "commit_failed");
+                }
+            }
+        }
+
+        const unsigned long sessionStartMs = millis();
+        const int readyCount = requestCount > 0
+            ? requestUploadAssignmentsBatch(deviceId, mac, type, batchEntries, requestCount, &workerClient)
+            : 0;
+        const unsigned long sessionElapsedMs = millis() - sessionStartMs;
+        stats.sessionMs += sessionElapsedMs;
+        for (int i = 0; i < requestCount; i++) {
+            Serial.printf("Sync %s session stage took %lums for %s\n",
+                          type.c_str(), sessionElapsedMs, requestOriginal[i]->path.c_str());
+            if (requestOriginal[i]->state == UPLOAD_COMMITTED) ++synced;
         }
 
         UploadEntry *commitEntries[SYNC_CONTROL_BATCH_SIZE];
         int commitCount = 0;
         for (int i = 0; i < readyCount; i++) {
             UploadEntry &entry = *batchEntries[i];
-            appendManifestEntry(entry);
-
-            unsigned long putStartMs = millis();
-            bool putOk = uploadFileToSignedUrl(entry.putUrl, entry.path, &r2Client);
-            unsigned long putElapsedMs = millis() - putStartMs;
+            const unsigned long putStartMs = millis();
+            const bool putOk = uploadFileToSignedUrl(entry.putUrl, entry.path, &r2Client);
+            const unsigned long putElapsedMs = millis() - putStartMs;
             stats.putMs += putElapsedMs;
             Serial.printf("Sync %s put stage took %lums for %s\n",
                           type.c_str(), putElapsedMs, entry.path.c_str());
@@ -1272,43 +1243,61 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
 
             entry.state = UPLOAD_PUT_OK;
             entry.putUrl = "";
-            appendManifestEntry(entry);
             stats.uploadedBytes += entry.sizeBytes;
+            if (!uploadTransactions.rememberPutOk(entry.catalogRow, entry.sessionId,
+                                                   entry.commitToken, entry.objectKey)) {
+                entry.state = UPLOAD_PENDING;
+                recordFailure(entry, "put_ok_persist_failed");
+                continue;
+            }
             commitEntries[commitCount++] = &entry;
         }
 
         if (commitCount > 0) {
-            unsigned long commitStartMs = millis();
-            bool commitOk = commitUploadBatch(deviceId, type, commitEntries, commitCount,
-                                              &workerClient);
-            unsigned long commitElapsedMs = millis() - commitStartMs;
+            const unsigned long commitStartMs = millis();
+            const bool commitOk = commitUploadBatch(deviceId, type, commitEntries, commitCount,
+                                                    &workerClient);
+            const unsigned long commitElapsedMs = millis() - commitStartMs;
             stats.commitMs += commitElapsedMs;
             for (int i = 0; i < commitCount; i++) {
                 Serial.printf("Sync %s commit stage took %lums for %s\n",
                               type.c_str(), commitElapsedMs, commitEntries[i]->path.c_str());
-            }
-            if (commitOk) {
-                synced += commitCount;
-            } else {
-                for (int i = 0; i < commitCount; i++) {
+                if (commitOk) {
+                    if (!uploadTransactions.clear(commitEntries[i]->catalogRow)) {
+                        Serial.printf("Sync warning: transaction cleanup failed for %s\n",
+                                      commitEntries[i]->path.c_str());
+                    }
+                } else {
                     commitEntries[i]->putUrl = "";
                     recordFailure(*commitEntries[i], "commit_failed");
                 }
             }
+            if (commitOk) synced += commitCount;
         }
     }
 
     unsigned long totalMs = millis() - stats.startedAtMs;
-    double avgKiBSec = 0.0;
+    // "n/a", not 0.0, when no PUT stage ran. A run can legitimately upload
+    // nothing and still be a complete success -- every file skipped by the
+    // Worker's cross-route no-PUT shortcut, or a durable put_ok restored from
+    // a previous boot that only needed committing. Printing 0.0 KiB/s for
+    // those made a healthy sync that just saved megabytes look identical, at a
+    // glance, to a stalled upload.
+    char avgText[16];
     if (stats.putMs > 0) {
-        avgKiBSec = ((double)stats.uploadedBytes / 1024.0) / ((double)stats.putMs / 1000.0);
+        const double avgKiBSec =
+            ((double)stats.uploadedBytes / 1024.0) / ((double)stats.putMs / 1000.0);
+        snprintf(avgText, sizeof(avgText), "%.1f", avgKiBSec);
+    } else {
+        snprintf(avgText, sizeof(avgText), "n/a");
     }
-    Serial.printf("Sync %s summary: files=%d uploaded=%lu bytes total=%lums session=%lums put=%lums commit=%lums avg_put=%.1f KiB/s buffer=%d batch=%d\n",
+    Serial.printf("Sync %s summary: files=%d uploaded=%lu bytes total=%lums session=%lums put=%lums commit=%lums avg_put=%s KiB/s buffer=%d batch=%d\n",
                   type.c_str(), synced, (unsigned long)stats.uploadedBytes, totalMs,
-                  stats.sessionMs, stats.putMs, stats.commitMs, avgKiBSec,
+                  stats.sessionMs, stats.putMs, stats.commitMs, avgText,
                   SYNC_UPLOAD_BUFFER_SIZE, SYNC_CONTROL_BATCH_SIZE);
     Serial.printf("Sync %s complete: %d/%d file(s) synced this run\n",
                   type.c_str(), synced, total);
+    heapArena::release(heapArena::OWNER_UPLOAD);
     return synced;
 }
 
@@ -1319,211 +1308,6 @@ static bool waitForConnection(unsigned long timeoutMs) {
         delay(250);
     }
     return WiFi.status() == WL_CONNECTED;
-}
-
-enum BackgroundSyncState : uint8_t {
-    BG_SYNC_IDLE = 0,
-    BG_SYNC_WAIT_STATIONARY,
-    BG_SYNC_WIFI_SCAN,
-    BG_SYNC_WIFI_CONNECT,
-    BG_SYNC_SESSION_REQUEST,
-    BG_SYNC_FILE_OPEN,
-    BG_SYNC_PUT_CONNECT,
-    BG_SYNC_PUT_HEADERS,
-    BG_SYNC_PUT_BODY,
-    BG_SYNC_PUT_RESPONSE,
-    BG_SYNC_COMMIT,
-    BG_SYNC_CLEANUP,
-    BG_SYNC_BACKOFF
-};
-
-struct BackgroundSyncRuntime {
-    String deviceId;
-    String mac;
-    WiFiCredential networks[WIFI_MAX_NETWORKS];
-    size_t networkCount = 0;
-
-    BackgroundSyncState state = BG_SYNC_IDLE;
-    UploadEntry entry = {};
-    File file;
-    WiFiClientSecure client;
-    String putHost;
-    String putPath;
-    uint16_t putPort = 443;
-    unsigned long stateStartedMs = 0;
-    unsigned long backoffUntilMs = 0;
-    unsigned long stationarySinceMs = 0;
-    unsigned long movingSinceMs = 0;
-    unsigned long lastLoopElapsedMs = 0;
-    float latestSpeedMph = 0.0f;
-    bool latestGpsValid = false;
-    String activeLogPath;
-    bool wifiAttemptStarted = false;
-    size_t wifiIndex = 0;
-    bool headersSent = false;
-    uint32_t bytesSent = 0;
-    uint32_t fileSize = 0;
-};
-
-static BackgroundSyncRuntime gBgSync;
-
-static void setBackgroundState(BackgroundSyncState state) {
-    gBgSync.state = state;
-    gBgSync.stateStartedMs = millis();
-    backgroundSyncActive = (state != BG_SYNC_IDLE && state != BG_SYNC_WAIT_STATIONARY && state != BG_SYNC_BACKOFF);
-    if (backgroundSyncActive) {
-        setStatusLedSyncMode();
-    }
-}
-
-static unsigned long backoffMs(unsigned long seconds) {
-    return seconds * 1000UL;
-}
-
-static void clearActiveUploadState() {
-    if (gBgSync.file) {
-        gBgSync.file.close();
-    }
-    gBgSync.client.stop();
-    gBgSync.putHost = "";
-    gBgSync.putPath = "";
-    gBgSync.putPort = 443;
-    gBgSync.headersSent = false;
-    gBgSync.bytesSent = 0;
-    gBgSync.fileSize = 0;
-    gBgSync.entry.putUrl = "";
-}
-
-static void startBackoff(unsigned long durationMs) {
-    clearActiveUploadState();
-    gBgSync.backoffUntilMs = millis() + durationMs;
-    setBackgroundState(BG_SYNC_BACKOFF);
-}
-
-static bool shouldAbortForMovement() {
-    if (!gBgSync.latestGpsValid) return true;
-    if (gBgSync.latestSpeedMph <= STATIONARY_SPEED_THRESHOLD_MPH) {
-        gBgSync.movingSinceMs = 0;
-        return false;
-    }
-
-    const unsigned long now = millis();
-    if (gBgSync.movingSinceMs == 0) {
-        gBgSync.movingSinceMs = now;
-        return false;
-    }
-    return (now - gBgSync.movingSinceMs) >= (STATIONARY_EXIT_SECONDS * 1000UL);
-}
-
-static bool canSpendSyncBudget() {
-    if (gBgSync.lastLoopElapsedMs >= (LOOP_INTERVAL_MS - SYNC_TICK_BUDGET_MS)) {
-        return false;
-    }
-    return true;
-}
-
-static size_t chooseChunkSize() {
-    if (!canSpendSyncBudget()) return 0;
-
-    const unsigned long spareMs =
-        (gBgSync.lastLoopElapsedMs < LOOP_INTERVAL_MS) ? (LOOP_INTERVAL_MS - gBgSync.lastLoopElapsedMs) : 0;
-    if (spareMs <= SYNC_TICK_BUDGET_MS) return 0;
-
-    size_t chunk = SYNC_DEFAULT_CHUNK_BYTES;
-    const unsigned long usableMs = spareMs - SYNC_TICK_BUDGET_MS;
-    if (usableMs >= 70) chunk = 8192;
-    else if (usableMs >= 55) chunk = 6144;
-    else if (usableMs >= 35) chunk = 4096;
-    else if (usableMs >= 20) chunk = 2048;
-    else chunk = 1024;
-
-    if (chunk > SYNC_MAX_CHUNK_BYTES) chunk = SYNC_MAX_CHUNK_BYTES;
-    if (chunk > sizeof(gSyncUploadBuffer)) chunk = sizeof(gSyncUploadBuffer);
-    return chunk;
-}
-
-static void markPendingFailure(const char *error) {
-    gBgSync.entry.state = UPLOAD_PENDING;
-    gBgSync.entry.lastError = error;
-    appendManifestEntry(gBgSync.entry);
-}
-
-static bool loadBackgroundEntryForPath(const String &path, UploadEntry &entryOut) {
-    for (int i = 0; i < MAX_UPLOAD_ENTRIES; i++) {
-        gUploadEntries[i] = UploadEntry();
-    }
-    int entryCount = loadManifestEntries(gUploadEntries, MAX_UPLOAD_ENTRIES);
-    for (int i = 0; i < entryCount; i++) {
-        if (gUploadEntries[i].path == path && gUploadEntries[i].type == "log") {
-            entryOut = gUploadEntries[i];
-            break;
-        }
-    }
-
-    if (entryOut.path.length() == 0) {
-        File file = SD.open(path, FILE_READ);
-        if (!file) return false;
-        entryOut.path = path;
-        entryOut.type = "log";
-        entryOut.state = UPLOAD_PENDING;
-        entryOut.sizeBytes = file.size();
-        file.close();
-        appendManifestEntry(entryOut);
-    }
-
-    return entryOut.state != UPLOAD_COMMITTED;
-}
-
-static bool selectNextBackgroundFile() {
-    String path;
-    if (!getNextUnsyncedClosedLogFile(&path, gBgSync.activeLogPath)) {
-        return false;
-    }
-
-    UploadEntry entry = {};
-    if (!loadBackgroundEntryForPath(path, entry)) {
-        return false;
-    }
-    if (entry.state == UPLOAD_COMMITTED) {
-        return false;
-    }
-
-    gBgSync.entry = entry;
-    gBgSync.fileSize = entry.sizeBytes;
-    return true;
-}
-
-static bool requestBackgroundUploadAssignment() {
-    UploadEntry *entries[1] = { &gBgSync.entry };
-    int readyCount = requestUploadAssignmentsBatch(gBgSync.deviceId, gBgSync.mac, "log", entries, 1);
-    if (gBgSync.entry.state == UPLOAD_COMMITTED) {
-        return false;
-    }
-    if (readyCount != 1) {
-        return false;
-    }
-    appendManifestEntry(gBgSync.entry);
-    return true;
-}
-
-static bool finishPutResponse() {
-    String statusLine = gBgSync.client.readStringUntil('\n');
-    const bool ok =
-        statusLine.indexOf("200") >= 0 || statusLine.indexOf("201") >= 0 || statusLine.indexOf("204") >= 0;
-    gBgSync.client.stop();
-    return ok;
-}
-
-static void maybeUpdateStationaryTimer() {
-    const unsigned long now = millis();
-    if (gBgSync.latestGpsValid && gBgSync.latestSpeedMph <= STATIONARY_SPEED_THRESHOLD_MPH) {
-        gBgSync.movingSinceMs = 0;
-        if (gBgSync.stationarySinceMs == 0) {
-            gBgSync.stationarySinceMs = now;
-        }
-    } else {
-        gBgSync.stationarySinceMs = 0;
-    }
 }
 
 static int pickNetworkFromScan(const WiFiCredential *networks, size_t count) {
@@ -1545,6 +1329,123 @@ static int pickNetworkFromScan(const WiFiCredential *networks, size_t count) {
 }
 
 }  // namespace
+
+namespace {
+static String activeLogJournalPath() { return getClosedFileCatalogRoot() + "/active-v3.journal"; }
+static String gJournalledActivePath;
+static String activeJournalLine(const String &prefix) {
+    char crcText[9];
+    snprintf(crcText, sizeof(crcText), "%08lx",
+             static_cast<unsigned long>(catalogCrc32(prefix.c_str(), prefix.length())));
+    return prefix + ",\"line_crc32\":\"" + String(crcText) + "\"}\n";
+}
+static bool activeJournalLineIsValid(const String &line) {
+    static const char *marker = ",\"line_crc32\":\"";
+    const int markerAt = line.indexOf(marker);
+    if (markerAt < 0 || !line.endsWith("\"}")) return false;
+    const unsigned int valueAt = static_cast<unsigned int>(markerAt + strlen(marker));
+    const String encoded = line.substring(valueAt, valueAt + 8);
+    if (encoded.length() != 8 || line.substring(valueAt + 8) != "\"}") return false;
+    char *end = nullptr;
+    const uint32_t expected = static_cast<uint32_t>(strtoul(encoded.c_str(), &end, 16));
+    if (!end || *end != '\0') return false;
+    const String prefix = line.substring(0, static_cast<unsigned int>(markerAt));
+    return expected == catalogCrc32(prefix.c_str(), prefix.length());
+}
+static bool parseJournalInt64(const String &line, const char *key, int64_t &out) {
+    String encoded;
+    if (!extractJsonString(line, key, encoded) || encoded.length() == 0) return false;
+    char *end = nullptr;
+    const long long value = strtoll(encoded.c_str(), &end, 10);
+    if (!end || *end != '\0') return false;
+    out = static_cast<int64_t>(value);
+    return true;
+}
+static bool appendActiveJournalLine(const String &line) {
+    File file = SD.open(activeLogJournalPath(), FILE_APPEND);
+    if (!file) file = SD.open(activeLogJournalPath(), FILE_WRITE);
+    if (!file) return false;
+    const bool ok = file.write(reinterpret_cast<const uint8_t *>(line.c_str()), line.length()) == line.length();
+    file.flush(); file.close(); return ok;
+}
+struct ActiveJournalRecord { String path; uint32_t firstSeq=0,lastSeq=0,recordCount=0; int64_t firstTsMs=0,lastTsMs=0; bool sealed=false; };
+static bool parseActiveJournal(ActiveJournalRecord &out) {
+    File file=SD.open(activeLogJournalPath(),FILE_READ); if(!file) return false;
+    const String contents = file.readString();
+    file.close();
+    bool sawOpen=false;
+    unsigned int start = 0;
+    while (start < contents.length()) {
+        const int newline = contents.indexOf("\n", start);
+        if (newline < 0) break;  // a torn trailing line is never authoritative
+        const String line = contents.substring(start, static_cast<unsigned int>(newline));
+        start = static_cast<unsigned int>(newline) + 1U;
+        String kind,path;
+        if(!activeJournalLineIsValid(line)||!extractJsonString(line,"kind",kind)||!extractJsonString(line,"path",path)) continue;
+        if(kind=="open") { out=ActiveJournalRecord(); out.path=path; sawOpen=true; }
+        else if(kind=="closed" && sawOpen && path==out.path) {
+            ActiveJournalRecord closed = out;
+            if (extractJsonUInt(line,"first_seq",closed.firstSeq) &&
+                extractJsonUInt(line,"last_seq",closed.lastSeq) &&
+                extractJsonUInt(line,"record_count",closed.recordCount) &&
+                parseJournalInt64(line,"first_ts_ms",closed.firstTsMs) &&
+                parseJournalInt64(line,"last_ts_ms",closed.lastTsMs)) {
+                closed.sealed=true;
+                out=closed;
+            }
+        }
+    }
+    return sawOpen && out.path.length()>0;
+}
+}
+bool beginActiveLogJournal(const String &path) {
+    if(!isSDMounted() || path.length()==0) return false;
+    if (gJournalledActivePath == path && SD.exists(activeLogJournalPath().c_str())) return true;
+    if (SD.exists(activeLogJournalPath().c_str())) return false;
+    const String prefix=String("{\"kind\":\"open\",\"path\":\"")+escapeJson(path)+"\"";
+    if(!appendActiveJournalLine(activeJournalLine(prefix))) return false;
+    gJournalledActivePath=path; return true;
+}
+bool sealActiveLogJournal(const String &path,const LogSlotSummary &summary) {
+    if(gJournalledActivePath!=path) return false;
+    const String prefix=String("{\"kind\":\"closed\",\"path\":\"")+escapeJson(path)+"\",\"first_seq\":"+String((unsigned long)summary.firstSeq)+",\"last_seq\":"+String((unsigned long)summary.lastSeq)+",\"first_ts_ms\":\""+String((long long)summary.firstTsMs)+"\",\"last_ts_ms\":\""+String((long long)summary.lastTsMs)+"\",\"record_count\":"+String((unsigned long)summary.recordCount);
+    return appendActiveJournalLine(activeJournalLine(prefix));
+}
+void clearActiveLogJournal(const String &path) { if(gJournalledActivePath==path) { SD.remove(activeLogJournalPath().c_str()); gJournalledActivePath=""; } }
+// Once this function has decided it cannot act on the journal, the journal is
+// removed anyway. That is deliberate and load-bearing: beginActiveLogJournal
+// refuses to open ANY new log while a journal naming a different path exists,
+// so a journal that can never be acted on takes logging down permanently --
+// every write fails its open, three consecutive failures trip
+// disableSdLoggingForSession, the device restarts into the qualification
+// ladder, this function fails identically, and the loop never breaks. A
+// zero-length log is the easy way in, since finalizeInterruptedLogFileAuto
+// rejects anything too short to hold an IV (storage.cpp).
+//
+// Discarding it costs nothing. The log file itself is never touched here, and
+// the boot integrity sweep's orphan path rebuilds any sealed log that is
+// missing from the catalogue -- so the recovery this journal was meant to
+// provide still happens, one boot stage later, without the deadlock.
+void recoverActiveLogJournal(ActiveJournalRecoveredFn recovered,void *ctx) {
+    if(!isSDMounted() || !SD.exists(activeLogJournalPath().c_str())) return;
+    ActiveJournalRecord record;
+    if(!parseActiveJournal(record) || !SD.exists(record.path.c_str())) {
+        Serial.println("Active log journal: unreadable or its log file is gone, discarding");
+    } else {
+        const bool finalised=record.sealed?finalizeInterruptedLogFile(record.path,record.recordCount*RECORD_BYTES):finalizeInterruptedLogFileAuto(record.path);
+        if(!finalised) {
+            Serial.printf("Active log journal: %s could not be finalised, leaving it to the integrity sweep\n",
+                          record.path.c_str());
+        } else if(recovered) {
+            LogSlotSummary summary; summary.firstSeq=record.firstSeq; summary.lastSeq=record.lastSeq; summary.firstTsMs=record.firstTsMs; summary.lastTsMs=record.lastTsMs; summary.recordCount=record.sealed?record.recordCount:0;
+            if(!recovered(record.path,summary,ctx)) {
+                Serial.printf("Active log journal: %s finalised but not catalogued, leaving it to the integrity sweep\n",
+                              record.path.c_str());
+            }
+        }
+    }
+    SD.remove(activeLogJournalPath().c_str());
+}
 
 void setSyncBaseUrl(const String &baseUrl) {
     gSyncBaseUrl = baseUrl;
@@ -1607,248 +1508,12 @@ int syncLogFiles(const String &deviceId, const String &mac,
         Serial.println("Sync skipped: no sync_base_url configured");
         return 0;
     }
-    int totalLocalFiles = countUnsyncedFiles();
+    if (!gClosedFileWifiQueue.begin(getClosedFileCatalogRoot())) {
+        Serial.println("Sync skipped: closed-file catalogue unavailable");
+        return 0;
+    }
+    int totalLocalFiles = 0;
     return syncEntriesOfType(deviceId, mac, "log", totalLocalFiles, getUnsyncedFilesPage, displayCallback);
-}
-
-void initBackgroundSync(const String &deviceId, const String &mac,
-                        const WiFiCredential *networks, size_t count) {
-    gBgSync = BackgroundSyncRuntime();
-    gBgSync.deviceId = deviceId;
-    gBgSync.mac = mac;
-    if (networks != nullptr) {
-        for (size_t i = 0; i < count && i < WIFI_MAX_NETWORKS; i++) {
-            gBgSync.networks[i] = networks[i];
-            gBgSync.networkCount++;
-        }
-    }
-    gBgSync.state = BG_SYNC_WAIT_STATIONARY;
-    backgroundSyncActive = false;
-    recordsSyncedToday = 0;
-}
-
-void updateBackgroundSyncInputs(float speedMph, bool gpsValid,
-                                const String &activeLogPath,
-                                unsigned long lastLoopElapsedMs) {
-    gBgSync.latestSpeedMph = speedMph;
-    gBgSync.latestGpsValid = gpsValid;
-    gBgSync.activeLogPath = activeLogPath;
-    gBgSync.lastLoopElapsedMs = lastLoopElapsedMs;
-    maybeUpdateStationaryTimer();
-}
-
-void syncTick() {
-    if (!ENABLE_BACKGROUND_SYNC) return;
-    if (gSyncBaseUrl.length() == 0) return;
-    if (gBgSync.networkCount == 0 || !isSDMounted()) return;
-    if (sdBusy) return;
-
-    if (gBgSync.state >= BG_SYNC_WIFI_SCAN && shouldAbortForMovement()) {
-        markPendingFailure("aborted_motion");
-        startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-        return;
-    }
-
-    switch (gBgSync.state) {
-        case BG_SYNC_IDLE:
-        case BG_SYNC_WAIT_STATIONARY: {
-            backgroundSyncActive = false;
-            if (gBgSync.backoffUntilMs != 0 && millis() < gBgSync.backoffUntilMs) {
-                setBackgroundState(BG_SYNC_BACKOFF);
-                return;
-            }
-            if (gBgSync.stationarySinceMs == 0) {
-                setBackgroundState(BG_SYNC_WAIT_STATIONARY);
-                return;
-            }
-            if ((millis() - gBgSync.stationarySinceMs) < (STATIONARY_ENTER_SECONDS * 1000UL)) {
-                setBackgroundState(BG_SYNC_WAIT_STATIONARY);
-                return;
-            }
-            if (!selectNextBackgroundFile()) {
-                setBackgroundState(BG_SYNC_IDLE);
-                return;
-            }
-            WiFi.mode(WIFI_STA);
-            WiFi.disconnect(false);
-            WiFi.scanNetworks(true);
-            setBackgroundState(BG_SYNC_WIFI_SCAN);
-            return;
-        }
-
-        case BG_SYNC_WIFI_SCAN: {
-            int result = WiFi.scanComplete();
-            if (result == WIFI_SCAN_RUNNING) return;
-
-            int idx = pickNetworkFromScan(gBgSync.networks, gBgSync.networkCount);
-            WiFi.scanDelete();
-
-            if (idx < 0) {
-                startBackoff(backoffMs(SYNC_CONNECT_BACKOFF_S));
-                return;
-            }
-            gBgSync.wifiIndex = (size_t)idx;
-            gBgSync.wifiAttemptStarted = false;
-            setBackgroundState(BG_SYNC_WIFI_CONNECT);
-            return;
-        }
-
-        case BG_SYNC_WIFI_CONNECT: {
-            if (!gBgSync.wifiAttemptStarted) {
-                WiFi.begin(gBgSync.networks[gBgSync.wifiIndex].ssid.c_str(),
-                           gBgSync.networks[gBgSync.wifiIndex].password.c_str());
-                gBgSync.wifiAttemptStarted = true;
-                gBgSync.stateStartedMs = millis();
-                return;
-            }
-
-            if (WiFi.status() == WL_CONNECTED) {
-                setBackgroundState(BG_SYNC_SESSION_REQUEST);
-                return;
-            }
-
-            if ((millis() - gBgSync.stateStartedMs) >= BACKGROUND_SYNC_CONNECT_TIMEOUT_MS) {
-                startBackoff(backoffMs(SYNC_CONNECT_BACKOFF_S));
-            }
-            return;
-        }
-
-        case BG_SYNC_SESSION_REQUEST:
-            if (!requestBackgroundUploadAssignment()) {
-                if (gBgSync.entry.state == UPLOAD_COMMITTED) {
-                    setBackgroundState(BG_SYNC_CLEANUP);
-                } else {
-                    markPendingFailure("session_failed");
-                    startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-                }
-                return;
-            }
-            setBackgroundState(BG_SYNC_FILE_OPEN);
-            return;
-
-        case BG_SYNC_FILE_OPEN:
-            gBgSync.file = SD.open(gBgSync.entry.path, FILE_READ);
-            if (!gBgSync.file) {
-                markPendingFailure("file_open_failed");
-                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-                return;
-            }
-            gBgSync.fileSize = gBgSync.entry.sizeBytes;
-            setBackgroundState(BG_SYNC_PUT_CONNECT);
-            return;
-
-        case BG_SYNC_PUT_CONNECT:
-            if (!parseUrl(gBgSync.entry.putUrl, gBgSync.putHost, gBgSync.putPath, gBgSync.putPort)) {
-                markPendingFailure("url_parse_failed");
-                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-                return;
-            }
-            configureSecureClient(gBgSync.client);
-            if (!gBgSync.client.connect(gBgSync.putHost.c_str(), gBgSync.putPort)) {
-                markPendingFailure("put_connect_failed");
-                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-                return;
-            }
-            setBackgroundState(BG_SYNC_PUT_HEADERS);
-            return;
-
-        case BG_SYNC_PUT_HEADERS:
-            if (!writeStringFully(gBgSync.client,
-                                  String("PUT ") + gBgSync.putPath + " HTTP/1.1\r\n" +
-                                  "Host: " + gBgSync.putHost + "\r\n" +
-                                  "Content-Length: " + String((unsigned long)gBgSync.fileSize) + "\r\n" +
-                                  "Content-Type: application/octet-stream\r\n" +
-                                  "Connection: close\r\n\r\n",
-                                  SYNC_HTTP_TIMEOUT_MS)) {
-                markPendingFailure("put_header_write_failed");
-                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-                return;
-            }
-            gBgSync.headersSent = true;
-            setBackgroundState(BG_SYNC_PUT_BODY);
-            return;
-
-        case BG_SYNC_PUT_BODY: {
-            size_t chunkSize = chooseChunkSize();
-            if (chunkSize == 0) {
-                return;
-            }
-
-            if (!gBgSync.file.available()) {
-                setBackgroundState(BG_SYNC_PUT_RESPONSE);
-                return;
-            }
-
-            int readBytes = gBgSync.file.read(gSyncUploadBuffer, chunkSize);
-            if (readBytes <= 0) {
-                markPendingFailure("put_read_failed");
-                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-                return;
-            }
-            if (!writeFully(gBgSync.client,
-                            gSyncUploadBuffer,
-                            (size_t)readBytes,
-                            SYNC_HTTP_TIMEOUT_MS)) {
-                markPendingFailure("put_write_failed");
-                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-                return;
-            }
-            gBgSync.bytesSent += (uint32_t)readBytes;
-            if (!gBgSync.file.available()) {
-                setBackgroundState(BG_SYNC_PUT_RESPONSE);
-            }
-            return;
-        }
-
-        case BG_SYNC_PUT_RESPONSE:
-            if (!finishPutResponse()) {
-                markPendingFailure("put_failed");
-                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-                return;
-            }
-            gBgSync.entry.state = UPLOAD_PUT_OK;
-            gBgSync.entry.putUrl = "";
-            gBgSync.entry.lastError = "";
-            appendManifestEntry(gBgSync.entry);
-            setBackgroundState(BG_SYNC_COMMIT);
-            return;
-
-        case BG_SYNC_COMMIT: {
-            UploadEntry *entries[1] = { &gBgSync.entry };
-            if (!commitUploadBatch(gBgSync.deviceId, "log", entries, 1)) {
-                markPendingFailure("commit_failed");
-                startBackoff(backoffMs(SYNC_RETRY_BACKOFF_S));
-                return;
-            }
-            recordsSyncedToday++;
-            setBackgroundState(BG_SYNC_CLEANUP);
-            return;
-        }
-
-        case BG_SYNC_CLEANUP:
-            clearActiveUploadState();
-            WiFi.disconnect(false);
-            gBgSync.entry = UploadEntry();
-            if (gBgSync.stationarySinceMs != 0 &&
-                (millis() - gBgSync.stationarySinceMs) >= (STATIONARY_ENTER_SECONDS * 1000UL) &&
-                selectNextBackgroundFile()) {
-                gBgSync.wifiAttemptStarted = false;
-                gBgSync.wifiIndex = 0;
-                setBackgroundState(BG_SYNC_WIFI_CONNECT);
-                return;
-            }
-            setBackgroundState(BG_SYNC_WAIT_STATIONARY);
-            return;
-
-        case BG_SYNC_BACKOFF:
-            backgroundSyncActive = false;
-            if (millis() >= gBgSync.backoffUntilMs) {
-                gBgSync.backoffUntilMs = 0;
-                gBgSync.entry = UploadEntry();
-                setBackgroundState(BG_SYNC_WAIT_STATIONARY);
-            }
-            return;
-    }
 }
 
 void resetSyncOffset(int year, uint8_t month, uint8_t day) {
@@ -1874,6 +1539,3 @@ void ensureSyncDate(int year, uint8_t month, uint8_t day) {
     }
     prefs.end();
 }
-
-bool backgroundSyncActive = false;
-uint32_t recordsSyncedToday = 0;

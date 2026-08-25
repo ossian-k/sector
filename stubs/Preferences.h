@@ -19,9 +19,11 @@ struct _PrefsUintEntry {
 
 static _PrefsStrEntry  _mock_prefs_str[PREFS_MAX_ENTRIES];
 static _PrefsUintEntry _mock_prefs_uint[PREFS_MAX_ENTRIES];
+static bool _mock_prefs_fail_put_uint = false;
 
 // Called from setUp() to reset the store between tests.
 static void _prefs_clear() {
+    _mock_prefs_fail_put_uint = false;
     for (int i = 0; i < PREFS_MAX_ENTRIES; i++) {
         _mock_prefs_str[i].used  = false;
         _mock_prefs_uint[i].used = false;
@@ -106,6 +108,7 @@ public:
     }
 
     bool putUInt(const char* key, uint32_t value) {
+        if (_mock_prefs_fail_put_uint) return false;
         int i = _prefs_uint_find(key);
         if (i < 0) {
             i = _prefs_uint_alloc();

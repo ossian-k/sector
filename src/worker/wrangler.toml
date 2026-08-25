@@ -12,11 +12,13 @@ R2_BUCKET_NAME = "sector-raw-uploads"
 [observability]
 enabled = true
 
+[triggers]
+crons = ["0 * * * *"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "sector-prod-db"
 database_id = "21542517-1215-460d-bf79-301ec800ebb9"
-migrations_dir = "migrations"
 
 [[r2_buckets]]
 binding = "RAW_UPLOADS"

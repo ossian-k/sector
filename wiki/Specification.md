@@ -78,7 +78,9 @@ Current boot order from [`src/embedded/boot.cpp`](../src/embedded/boot.cpp):
 8. Start SD and create per-device directories.
 9. Start the IMU.
 10. Attempt boot-time WiFi sync of closed log files.
-11. Initialise optional background sync state.
+11. Bring up ESP-NOW (`initEspNowSync`), which claims the shared static arena
+    the upload path in step 10 was using. These two steps are strictly
+    sequential and share one block of RAM — see [`HEAP_BUDGET_PLAN.md`](../archive/HEAP_BUDGET_PLAN.md) §2b.
 12. Start GPS and configure the receiver for 10 Hz UBX output.
 13. Wait up to 5 minutes for an initial fix.
 14. Initialise metrics and begin the main logging loop.
@@ -167,7 +169,27 @@ Encryption is AES-CTR with the per-device AES key from NVS. The HMAC covers `IV 
 
 ### 4.3 Packed record schema
 
-Version `0x02` records are `68` bytes. After Worker decrypt/parse, each row becomes:
+Three versions exist. The Worker decoder selects the layout from the record's
+own version byte, never from payload divisibility — different versions can
+produce identical file lengths (`lcm(68,56) = 952`, so a 952-byte payload is
+both 14 v2 records and 17 v3 records).
+
+| Version | Bytes | Notes |
+|---|---:|---|
+| `0x01` | 66 | original layout |
+| `0x02` | 68 | adds the `peak_jerk` scalar at offset 66 |
+| `0x03` | 56 | **current.** Drops all on-device orientation state; adds a peak-jerk vector and `accel_path` |
+
+**Version `0x03`** (current firmware). After Worker decrypt/parse:
+
+```text
+seq,timestamp,latitude,longitude,altitude,speed,heading,satellites,hdop,
+gps_valid,max_g_force,rms_vibration,
+avg_x,avg_y,avg_z,gyro_x,gyro_y,gyro_z,
+peak_jerk_x,peak_jerk_y,peak_jerk_z,accel_path
+```
+
+**Versions `0x01`/`0x02`** (historical, still ingested):
 
 ```text
 seq,timestamp,latitude,longitude,altitude,speed,heading,satellites,hdop,
@@ -182,8 +204,33 @@ Notes:
 
 - `timestamp` is epoch-derived UTC with millisecond precision.
 - `hdop` uses `-1` when unavailable.
-- `mount_*` and `mount_status_bits` are firmware-produced calibration/debug fields.
-- `peak_jerk` exists only in record version `0x02`.
+- All measurement columns are nullable. A v3 row writes SQL `NULL` into every
+  v1/v2-only column and vice versa — never `0`, which would be
+  indistinguishable from a real reading.
+- **v3 removed** `max_lateral_g`, `avg_g_force`, the corrected
+  longitudinal/lateral/vertical triple, `yaw_rate_dps`, the three `mount_*`
+  angles, and `mount_status_bits`. Firmware no longer estimates a mount
+  transform: the persisted quaternion's yaw was blended toward absolute GPS
+  course (a world-frame heading, not a fixed mounting offset) and was never
+  applied to the reported G values anyway. The server derives the
+  sensor-to-vehicle rotation from many independent stops and turns, where it
+  can reject underpowered estimates and attach confidence. See
+  [`IMU_ORIENTATION_CORRECTION_PLAN.md`](../IMU_ORIENTATION_CORRECTION_PLAN.md).
+- **v3 axes are the remapped sensor frame**: `config.h`'s compile-time
+  permutation and signs are applied, nothing else. A level device at rest reads
+  approximately `[0, 0, +1] G`.
+- `peak_jerk_x/y/z` is the full three-axis reading at the sample where the jerk
+  magnitude peaked, in G/s. It is stored as a vector, not a magnitude, because
+  rotation is linear: an arrow survives the server's later mount rotation
+  exactly, whereas a scalar has already discarded the direction no rotation can
+  recover. These must **never** be backfilled from v2's `peak_jerk`, which is a
+  magnitude-of-derivative carrying uncorrectable tilt contamination.
+- `accel_path` is the summed `‖Δa‖` across the window's 50 Hz steps, in G.
+  Rotations preserve distances, so it is correct with no mount knowledge at all.
+- Byte 55 is reserved, written as zero, and must be ignored by decoders.
+- 56 bytes rather than the 49 the field removals alone would give:
+  `lcm(56,16) = 112`, so every second record starts on an AES block boundary.
+  At 49 the seek-by-record-index CTR arithmetic desynchronises silently.
 
 ### 4.4 Log rotation
 
@@ -215,7 +262,10 @@ Important details from [`src/embedded/sync.cpp`](../src/embedded/sync.cpp):
 - the root CA PEM is embedded in the firmware; sync does not use `setInsecure()`
 - boot sync scans closed files and uploads them in batches
 
-Background sync code still exists, but `ENABLE_BACKGROUND_SYNC` defaults to `0` in the firmware.
+Background sync (the opportunistic stationary-only closed-file upload state machine) was **removed
+2026-08-12**. It had been compiled out on every shipping image since ESP-NOW relay replaced it, and
+it was the only path that could run an upload during logging — which is what blocked the upload and
+ESP-NOW buffers from sharing memory. See [`HEAP_BUDGET_PLAN.md`](../archive/HEAP_BUDGET_PLAN.md).
 
 ### 5.2 Worker endpoints
 
@@ -229,9 +279,14 @@ Current Worker routes from [`src/worker/index.js`](../src/worker/index.js):
 | `POST` | `/query` | read-only SQL against MotherDuck |
 | `OPTIONS` | `/query` | CORS preflight |
 
+An hourly cron trigger (`scheduled()` in `index.js`) additionally runs
+`runReconciliation` ([`src/worker/reconcile.js`](../src/worker/reconcile.js)),
+which re-checks `upload_objects` rows that never reached a terminal ingest
+status and records its health in the `reconciler_state` table below.
+
 ### 5.3 D1
 
-Current D1 tables from [`src/worker/migrations/001_d1_schema.sql`](../src/worker/migrations/001_d1_schema.sql):
+Current D1 tables from [`src/worker/d1/schema.sql`](../src/worker/d1/schema.sql):
 
 - `devices`
 - `gps_logs`
@@ -239,10 +294,18 @@ Current D1 tables from [`src/worker/migrations/001_d1_schema.sql`](../src/worker
 - `motherduck_sync_state`
 - `motherduck_dirty_scopes`
 - `upload_objects`
+- `upload_identity_conflicts`
 - `device_keys`
+- `gateway_sources`
 - `sync_auth_challenges`
+- `reconciler_state`
 
 `gps_logs` uses `UNIQUE(device_id, seq, timestamp)` for idempotent ingest.
+Closed-file v3 delivery indexes `(identity_device_id, file_id)` for integrity
+checks while retaining separate physical upload rows and R2 objects for the car
+and gateway routes. Matching size/CRC is safe to ingest twice; mismatching bytes
+are retained in `upload_identity_conflicts`. Gateway attribution and content-key
+selection must name the same car and require an explicit `gateway_sources` row.
 
 ### 5.4 Queue ingest
 

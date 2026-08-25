@@ -18,6 +18,10 @@ const GPS_LOGS_COLUMNS = [
   "gyro_x", "gyro_y", "gyro_z", "longitudinal_g", "lateral_g", "vertical_g",
   "yaw_rate_dps", "mount_yaw_offset_deg", "mount_roll_offset_deg",
   "mount_pitch_offset_deg", "mount_status_bits", "peak_jerk",
+  // Record v3 additions. Null for every v1/v2 row; peak_jerk_* must never be
+  // backfilled from the v2 peak_jerk scalar (magnitude-of-derivative, tilt
+  // contaminated — see IMU_ORIENTATION_CORRECTION_PLAN.md).
+  "record_version", "peak_jerk_x", "peak_jerk_y", "peak_jerk_z", "accel_path",
 ];
 
 const GPS_LOGS_COLUMN_TYPES = [
@@ -26,6 +30,7 @@ const GPS_LOGS_COLUMN_TYPES = [
   "FLOAT", "FLOAT", "BOOLEAN", "FLOAT", "FLOAT", "FLOAT",
   "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT",
   "FLOAT", "FLOAT", "FLOAT", "FLOAT", "INTEGER", "FLOAT",
+  "INTEGER", "FLOAT", "FLOAT", "FLOAT", "FLOAT",
 ];
 
 function buildGpsLogsUpsert() {
@@ -74,6 +79,22 @@ export async function handleSyncWakeup(env) {
       if (gpsLogsPaused) {
         await releaseDirtyScopes(env.DB, pendingScopes);
       } else {
+        // Order is load-bearing. These are TABLES that the next macro down
+        // reads AS A TABLE, not as a macro, so a stale one is not merely stale
+        // — omitting gps_logs_corrected here meant newly synced sessions never
+        // reached the leaderboard at all until someone re-ran
+        // motherduck_macros.sql by hand. Measured 2026-08-16: ~829k source rows
+        // absent from gps_logs_corrected, including two whole track days.
+        //
+        // orientation_calibration comes first: it is one row per device-day, but
+        // gps_logs_corrected joins it to rotate every row, so a new session's
+        // stops and turns must be folded into the estimate before the transform
+        // is applied. Skipping it would correct today's data with yesterday's
+        // mount angle.
+        console.log("MotherDuck: rebuilding orientation_calibration");
+        await client.query(`CREATE OR REPLACE TABLE orientation_calibration AS SELECT * FROM orientation_calibration()`);
+        console.log("MotherDuck: rebuilding gps_logs_corrected");
+        await client.query(`CREATE OR REPLACE TABLE gps_logs_corrected AS SELECT * FROM gps_logs_corrected()`);
         console.log("MotherDuck: rebuilding trip_metrics");
         await client.query(`CREATE OR REPLACE TABLE trip_metrics AS SELECT * FROM trip_metrics()`);
         console.log("MotherDuck: rebuilding corners_detected");

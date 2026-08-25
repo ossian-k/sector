@@ -9,16 +9,47 @@
 
 #include "config.h"
 #include "power.h"
+#include "closed_file_integrity.h"
+#include "closed_file_catalog_store.h"
 #include "gps.h"
 #include "accel.h"
 #include "storage.h"
 #include "metrics.h"
 #include "display.h"
 #include "sync.h"
-#include "wifi_config.h"
+#include "provisioning.h"
+#include "espnow_sync.h"
+#include "runtime.h"
 
 namespace {
 static constexpr int FALLBACK_LOG_YEAR = 2026;
+
+static bool registerRecoveredJournalFile(const String &path, const LogSlotSummary &summary, void *ctx) {
+    return runtime::registerRecoveredClosedFile(path, *static_cast<ProvisioningState *>(ctx), summary);
+}
+
+static void compactClosedFileCatalogAtBoot() {
+    ClosedFileCatalogStore catalog;
+    if (!catalog.begin(getClosedFileCatalogRoot())) {
+        Serial.println("Closed-file catalogue compaction skipped: catalogue unavailable");
+        return;
+    }
+    if (!catalog.compactIfNeeded()) {
+        Serial.println("Closed-file catalogue compaction deferred after metadata fault");
+    }
+    // Reported here because the catalogue is already open and the integrity
+    // sweep has just run, so the count reflects this boot's findings. An
+    // integrity_blocked row is withheld from *both* delivery routes forever
+    // and is never tombstoned, so this line is the only routine signal that
+    // a file has stopped being deliverable. Non-zero means read the row's
+    // diagnostics text ("sweep file mismatch" / "sweep orphan unreadable").
+    const int blocked =
+        catalog.countActiveEspNowState(CatalogEspNowState::integrity_blocked);
+    if (blocked > 0) {
+        Serial.printf("Closed-file integrity: %d file(s) blocked from all delivery routes\n",
+                      blocked);
+    }
+}
 
 static void bootError(const HardwareState &hardware, const char *msg, int flashCount) {
     Serial.printf("BOOT ERROR: %s\n", msg);
@@ -55,14 +86,6 @@ static void setFallbackLogDate(LogClockState &logClock) {
     logClock.currentMonth = 1;
     logClock.currentDay = 1;
     logClock.currentHour = 0;
-}
-
-static uint32_t reserveBootSessionId(ProvisioningState &provisioning) {
-    provisioning.preferences.begin(NVS_NAMESPACE, false);
-    uint32_t nextBootId = provisioning.preferences.getUInt(NVS_KEY_BOOT_COUNT, 0) + 1;
-    provisioning.preferences.putUInt(NVS_KEY_BOOT_COUNT, nextBootId);
-    provisioning.preferences.end();
-    return nextBootId;
 }
 
 static void syncRTCFromGPS(const GPSRecord &gps) {
@@ -129,41 +152,6 @@ static void initI2CAndDisplay(HardwareState &hardware) {
 #endif
 }
 
-static void loadProvisioning(ProvisioningState &provisioning) {
-    provisioning.preferences.begin(NVS_NAMESPACE, true);
-    provisioning.deviceId    = provisioning.preferences.getString(NVS_KEY_DEVICE_ID, "");
-    provisioning.deviceIdAlt = provisioning.preferences.getString(NVS_KEY_DEVICE_ID_ALT, "");
-    provisioning.syncBaseUrl = provisioning.preferences.getString(NVS_KEY_SYNC_BASE_URL, "");
-    loadWiFiNetworks(provisioning.preferences,
-                     provisioning.wifiNetworks,
-                     WIFI_MAX_NETWORKS,
-                     provisioning.wifiNetworkCount);
-    provisioning.aesKeyHex = provisioning.preferences.getString(NVS_KEY_AES_KEY, "");
-    provisioning.preferences.end();
-
-    provisioning.bootSessionId = reserveBootSessionId(provisioning);
-    Serial.printf("Boot session: %lu\n", static_cast<unsigned long>(provisioning.bootSessionId));
-
-    if (provisioning.deviceId.length() == 0 || provisioning.wifiNetworkCount == 0) {
-        // First boot / core config missing — full interactive provisioning
-        // (run on the bench with a serial console attached).
-        runWiFiProvisioning(provisioning.preferences,
-                            provisioning.deviceId,
-                            provisioning.deviceIdAlt,
-                            provisioning.syncBaseUrl,
-                            provisioning.wifiNetworks,
-                            WIFI_MAX_NETWORKS,
-                            provisioning.wifiNetworkCount);
-    } else if (provisioning.syncBaseUrl.length() == 0) {
-        // Otherwise provisioned but missing only the sync URL (e.g. firmware
-        // reflashed over pre-sync-URL NVS). Prompt if a console is attached,
-        // but don't block the boot forever — a car with no serial still logs.
-        runSyncUrlProvisioning(provisioning.preferences, provisioning.syncBaseUrl);
-    }
-
-    setSyncBaseUrl(provisioning.syncBaseUrl);
-}
-
 static void deriveDeviceMac(ProvisioningState &provisioning) {
     uint64_t efuseMac = ESP.getEfuseMac();
     char macBuf[13];
@@ -220,8 +208,14 @@ static void initStorage(HardwareState &hardware) {
         delay(2000);
         if (hardware.displayAvailable) displayBootSplash();
     } else {
-        hardware.sdLoggingDisabledForSession = false;
-        Serial.println("SD card OK");
+        hardware.sdLoggingDisabledForSession = !getSdInitStatus().writable();
+        if (!getSdInitStatus().writable()) {
+            Serial.printf("WARNING: SD is read-only (%s), logging disabled\n",
+                          getSdInitStatus().failureReason.c_str());
+            if (hardware.displayAvailable) displayError("SD READ ONLY");
+            return;
+        }
+        Serial.println("SD card qualified for read-write logging");
         if (!initLogsDir()) {
             hardware.sdAvailable = false;
             hardware.sdLoggingDisabledForSession = true;
@@ -233,6 +227,11 @@ static void initStorage(HardwareState &hardware) {
         }
         hardware.cachedSDFreeSpaceGb = getSDFreeSpaceGB();
         Serial.println("/logs directory OK");
+
+        // Boot-once manifest reconcile + RAM log index (sync.h) — must run
+        // before runBootWifiSync/initEspNowSync below, both of which now
+        // trust it instead of scanning the SD directory on every tick (the
+        // root cause of a 2.8s-per-tick stall confirmed live 2026-07-30).
     }
 #endif
 }
@@ -279,6 +278,10 @@ static void runBootWifiSync(const ProvisioningState &provisioning,
 #if GPS_ISOLATION_MODE
     Serial.println("GPS isolation mode: WiFi/sync disabled");
 #else
+    if (!hardware.sdAvailable || !getSdInitStatus().writable()) {
+        Serial.println("WiFi sync skipped: SD is not qualified for writes");
+        return;
+    }
     for (size_t i = 0; i < provisioning.wifiNetworkCount; i++) {
         Serial.printf("Stored WiFi %u: %s\n",
                       static_cast<unsigned int>(i + 1),
@@ -328,13 +331,15 @@ static void runBootWifiSync(const ProvisioningState &provisioning,
 #endif
 }
 
-static void initBackgroundSyncState(const ProvisioningState &provisioning) {
-#if ENABLE_BACKGROUND_SYNC
-    initBackgroundSync(provisioning.activeDeviceId,
-                       provisioning.deviceMac,
-                       provisioning.wifiNetworks,
-                       provisioning.wifiNetworkCount);
-#endif
+// Radio up + channel pin + link init. Runs after the boot WiFi sync so its
+// connect/disconnect cycle isn't fighting over the radio channel with the
+// fleet's fixed ESP-NOW channel.
+static void initEspNowSync(const ProvisioningState &provisioning) {
+    if (espnowSync::init(provisioning.bootSessionId)) {
+        Serial.println("ESP-NOW peer link up");
+    } else {
+        Serial.println("ESP-NOW not provisioned, radio off");
+    }
 }
 
 static void initGpsAvailability(HardwareState &hardware) {
@@ -496,6 +501,9 @@ void run(AppState &state) {
 
     initI2CAndDisplay(state.hardware);
     loadProvisioning(state.provisioning);
+    if (!state.provisioning.bootSessionIdValid) {
+        bootError(state.hardware, "BOOT ID NVS", 7);
+    }
 
     if (state.displaySwitch.rawState == LOW && state.provisioning.deviceIdAlt.length() > 0) {
         state.provisioning.activeDeviceId = state.provisioning.deviceIdAlt;
@@ -512,9 +520,31 @@ void run(AppState &state) {
     initEncryptionOrFail(state.provisioning, state.hardware);
     initPowerOrFail(state.hardware);
     initStorage(state.hardware);
+    if (state.hardware.sdAvailable && getSdInitStatus().writable()) {
+        // Makes the SD manifest authoritative before either Wi-Fi sync or the
+        // ESP-NOW index sees it, without a full log-directory scan.
+        recoverActiveLogJournal(registerRecoveredJournalFile, &state.provisioning);
+        if (state.provisioning.integritySweepDue) {
+            Serial.printf("Closed-file integrity sweep due (%s previous session)\n",
+                          state.provisioning.previousSessionClean ? "scheduled" : "unclean");
+            if (!runClosedFileIntegritySweep(state.provisioning)) {
+                Serial.println("Closed-file integrity sweep will resume next boot");
+            }
+        }
+        compactClosedFileCatalogAtBoot();
+    } else {
+        // No SD state was mutated this session, so it is safe to discharge
+        // the marker immediately. A writable session marks clean only after
+        // the active file has been durably sealed during orderly shutdown.
+        markClosedFileSessionClean(state.provisioning);
+    }
     initImu(state.hardware);
     runBootWifiSync(state.provisioning, state.hardware);
-    initBackgroundSyncState(state.provisioning);
+    if (state.hardware.sdAvailable && getSdInitStatus().writable()) {
+        initEspNowSync(state.provisioning);
+    } else {
+        Serial.println("ESP-NOW sync disabled: SD is not qualified for writes");
+    }
     initGpsAvailability(state.hardware);
     acquireInitialFixAndClock(state.hardware, state.logClock);
     startLoggingSession(state.hardware, state.logClock, state.provisioning);

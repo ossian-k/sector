@@ -216,6 +216,9 @@ static HardwareSerial Serial(0);
 // ── ESP32 attributes ──────────────────────────────────────────────────────────
 #ifndef IRAM_ATTR
 #define IRAM_ATTR
+// Real firmware keeps this in RTC memory across esp_restart(); on the host
+// the variable is an ordinary static, which tests reset explicitly.
+#define RTC_DATA_ATTR
 #endif
 
 // ── GPIO constants ────────────────────────────────────────────────────────────

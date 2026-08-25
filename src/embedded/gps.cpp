@@ -143,10 +143,6 @@ static int32_t readLeI4(const uint8_t *buf, size_t offset) {
     return (int32_t)readLeU4(buf, offset);
 }
 
-static int16_t readLeI2(const uint8_t *buf, size_t offset) {
-    return (int16_t)readLeU2(buf, offset);
-}
-
 static void clearRecordDynamicFields(GPSRecord &record) {
     record.latitude = 0.0;
     record.longitude = 0.0;
@@ -344,23 +340,6 @@ static bool sendValsetU1(uint32_t keyId, uint8_t value) {
     };
     writeLeU4(cmd, 10, keyId);
     appendUbxChecksum(cmd, 9);
-    return sendUbxCommandAndWaitForAck(cmd, sizeof(cmd));
-}
-
-static bool sendValsetU2(uint32_t keyId, uint16_t value) {
-    uint8_t cmd[18] = {
-        UBX_SYNC_1, UBX_SYNC_2,
-        UBX_CLASS_CFG, UBX_ID_CFG_VALSET,
-        0x0A, 0x00,
-        UBX_VALSET_VERSION, UBX_VALSET_LAYER_RAM,
-        UBX_VALSET_TRANSACTION_NONE, 0x00,
-        0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00,
-        0x00, 0x00
-    };
-    writeLeU4(cmd, 10, keyId);
-    writeLeU2(cmd, 14, value);
-    appendUbxChecksum(cmd, 10);
     return sendUbxCommandAndWaitForAck(cmd, sizeof(cmd));
 }
 

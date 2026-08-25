@@ -21,11 +21,23 @@ import {
   issueSyncChallenge,
   verifySignedSyncRequest,
 } from "./auth.js";
+import { runReconciliation } from "./reconcile.js";
 
 
 export default {
   async queue(batch, env, ctx) {
     ctx.waitUntil(handleUploadQueue(batch, env));
+  },
+
+  // Unlike queue()'s fire-and-forget ctx.waitUntil, this is awaited directly
+  // and deliberately left unguarded: a thrown error must propagate so
+  // Cloudflare's Cron Triggers dashboard reports the run as failed. Catching
+  // it here would report every failed run as a success. runReconciliation
+  // has already logged and recorded it to reconciler_state.last_error before
+  // rethrowing — that's the health surface for humans; this rethrow is the
+  // health surface for Cloudflare's own tooling.
+  async scheduled(event, env, ctx) {
+    await runReconciliation(env);
   },
 
   async fetch(request, env) {
@@ -63,27 +75,6 @@ export default {
     return new Response("Not Found", { status: 404 });
   },
 };
-
-// ---------------------------------------------------------------------------
-// upsertDevice
-//
-// Each unique (device_id, mac) pair gets its own row — so reflashing a
-// device with a new name, or provisioning a new device with an existing
-// name, both produce a new row. INSERT OR IGNORE preserves first_seen;
-// the UPDATE refreshes last_seen for that exact provisioning pair.
-// ---------------------------------------------------------------------------
-async function upsertDevice(db, deviceId, mac) {
-  const now = new Date().toISOString();
-  await db.batch([
-    db.prepare(
-      `INSERT OR IGNORE INTO devices (device_id, mac, first_seen, last_seen)
-       VALUES (?, ?, ?, ?)`
-    ).bind(deviceId, mac ?? null, now, now),
-    db.prepare(
-      `UPDATE devices SET last_seen = ? WHERE device_id = ? AND mac IS ?`
-    ).bind(now, deviceId, mac ?? null),
-  ]);
-}
 
 // ---------------------------------------------------------------------------
 // POST /query
