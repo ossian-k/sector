@@ -1,0 +1,199 @@
+"""
+Synthetic check for the mount-orientation macros.
+
+Builds made-up cars in an in-memory DuckDB, runs the text of
+motherduck_macros.sql over them on the real gps_logs DDL, and asserts on the
+result. Nothing here connects to MotherDuck or D1.
+
+Usage, from the repo root:
+
+    uv run --no-project --with duckdb==2.0.1 python tools/check_orientation_epochs.py [macros.sql] [--record]
+
+The DuckDB version is pinned to the one MotherDuck runs.
+
+--record prints the rows test_noop compares against, then exits without testing.
+"""
+
+import argparse
+import datetime
+import functools
+import sys
+from pathlib import Path
+
+import duckdb
+
+SQL_DIR = Path(__file__).resolve().parent.parent / "src" / "worker" / "motherduck"
+SCHEMA_PATH = SQL_DIR / "motherduck_schema.sql"
+macros_path = SQL_DIR / "motherduck_macros.sql"  # replaced by the command-line argument
+
+# Everything from this statement on is not needed for orientation correction.
+MACROS_END = "CREATE OR REPLACE MACRO trip_metrics()"
+
+# (day of May 2026, roll, pitch, yaw, stationary rows, turning rows[, has_gyro=True])
+F, T = 600, 3000
+DEVICES = {
+    "solid": [(1, 3, 1, 5, F, T), (2, 3.5, 1.5, 6, 50, T), (3, 2.5, 0.5, 4, F, T), (4, 3.2, 1.2, 5, F, 100),
+              (5, 3, 1, 5, 30, 0), (6, 3, 1, 5, 0, T), (7, 3, 1, 5, F, T, False)],
+    "one-change": [(1, 0, 0, 0, F, T), (2, 0, 0, 0, 50, 0), (3, 10, 0, 30, F, T), (4, 0, 0, 0, 50, 0), (5, 10, 0, 30, F, 100)],
+    "gap": [(1, 0, 0, 0, F, T), (2, 0, 0, 0, 50, 0), (3, 10, 0, 30, F, 100), (4, 10, 0, 30, 50, T),
+            (5, 10, 0, 30, 0, T), (6, 10, 0, 30, F, T)],
+    "every-day": [(1, 0, 0, 0, F, T), (2, 10, 0, 30, F, T), (3, -10, 0, -30, F, T)],
+    "there-and-back": [(1, 0, 0, 0, F, T), (2, 10, 0, 30, F, T), (3, -1.5, 0, -3, F, T), (4, 50, 0, 0, 50, 0)],
+    "inverted": [(1, 179.5, 0, 5, F, T), (2, -179.5, 0, 175, F, T), (3, 179.5, 0, -179, F, T)],
+    "no-anchor": [(1, 5, 0, 5, F, 0), (2, 7, 0, 5, 50, 0)],
+    "roll-only": [(1, 0, 0, 0, F, T), (2, 10, 0, 0, F, T)],
+    "pitch-only": [(1, 0, 0, 0, F, T), (2, 0, 10, 0, F, T), (3, 0, 0, 0, 50, 0)],
+    "yaw-only": [(1, 0, 0, 0, F, T), (2, 0, 0, 30, F, T)],
+    "small-tilt": [(1, 0, 0, 0, F, T), (2, 4, 3, 0, F, T)],   # 5.0 deg total: under the limit
+    "small-both": [(1, 0, 0, 0, F, T), (2, 3, 0, 10, F, T)],  # the only fixture that needs the roll-and-yaw rule
+}
+
+# Runs the pipeline's levelling backwards, with a 0.97 accelerometer scale and a
+# fixed gyro bias. The varying longitudinal term is required: without it the yaw
+# regression is singular.
+GENERATE_GPS_LOGS = """
+INSERT INTO gps_logs BY NAME
+WITH s AS (
+  SELECT *, 0.0 AS mph, 0.0 AS wz, 0.0 AS lng, i AS k FROM spec, LATERAL (SELECT UNNEST(range(nstop)) i)
+  UNION ALL
+  SELECT *, 20 + (i%15)*1.5, (CASE WHEN i%2=0 THEN 1 ELSE -1 END)*(5.5 + (i%11)*2.0), 0.15*((i%7)-3.0), nstop+i
+  FROM spec, LATERAL (SELECT UNNEST(range(nturn)) i)
+),
+v AS (SELECT *, mph*0.44704*RADIANS(wz)/9.80665 AS lat, RADIANS(roll) r, RADIANS(pitch) p, RADIANS(yaw) y FROM s),
+l AS (SELECT *, COS(y)*lng - SIN(y)*lat AS lx, SIN(y)*lng + COS(y)*lat AS ly FROM v)
+SELECT (ROW_NUMBER() OVER ())::INT AS id, device_id, k AS seq,
+  day::TIMESTAMP + INTERVAL 10 HOUR + to_milliseconds(k*100) AS timestamp,
+  mph AS speed, TRUE AS gps_valid, 0.0 AS rms_vibration,
+  0.97*(COS(p)*lx - SIN(p))                                   AS avg_x,
+  0.97*(SIN(p)*SIN(r)*lx + COS(r)*ly + COS(p)*SIN(r))         AS avg_y,
+  0.97*(SIN(p)*COS(r)*lx - SIN(r)*ly + COS(p)*COS(r))         AS avg_z,
+  CASE WHEN gyro THEN 0.3 - SIN(p)*wz END                     AS gyro_x,
+  CASE WHEN gyro THEN -0.2 + COS(p)*SIN(r)*wz END             AS gyro_y,
+  CASE WHEN gyro THEN 0.1 + COS(p)*COS(r)*wz END              AS gyro_z
+FROM l
+"""
+
+# orientation_calibration()'s columns before orientation epochs, in order.
+EXISTING_COLUMNS = (
+    "device_id", "day", "roll_rad", "pitch_rad", "gravity_scale", "roll_deg", "pitch_deg",
+    "stop_rows", "tilt_source", "gyro_bias_x", "gyro_bias_y", "gyro_bias_z", "gyro_bias_source",
+    "turn_rows", "regression_gain", "regression_r2", "turn_balance",
+    "yaw_rad_applied", "yaw_deg_applied", "yaw_deg_raw",
+    "correction_status", "correction_source", "roll_step_deg", "yaw_step_deg",
+)
+
+# The "solid" car as computed by the macros committed at 864892f (--record).
+SOLID_EXPECTED = [
+    ('solid', datetime.date(2026, 5, 1), 0.05235987606728171, 0.01745329226608511, 0.9700000450291574, 2.9999999144832885, 0.9999999854549975, 600, 'device_day', 0.30000001192092896, -0.20000000298023224, 0.10000000149011612, 'device_day', 3000, 1.000000033783386, 1.000000000000002, 1.0, 0.08726646287154549, 5.000000015574655, 5.000000015574655, 'ok', 'device_day_regression', 0.0, 4.749994975128402e-08),
+    ('solid', datetime.date(2026, 5, 2), 0.05235987606728171, 0.01745329226608511, 0.9700000450291574, 2.9999999144832885, 0.9999999854549975, 50, 'device_pooled', 0.30000001192092896, -0.20000000298023224, 0.10000000149011612, 'device_pooled', 3000, 0.9999698650279408, 0.9999999999999997, 1.0, 0.10494736702489146, 6.013041201536708, 6.013041201536708, 'ok', 'device_day_regression', 0.0, 1.013041233462002),
+    ('solid', datetime.date(2026, 5, 3), 0.04363323224102609, 0.008726646882952206, 0.9699999528570262, 2.500000053924946, 0.5000000356941567, 600, 'device_day', 0.30000001192092896, -0.20000000298023224, 0.10000000149011612, 'device_day', 3000, 0.9999999351859972, 1.0000000000000004, 1.0, 0.06981316993543073, 3.9999999917297866, 3.9999999917297866, 'ok', 'device_day_regression', 0.49999986055834267, 0.999999976344919),
+    ('solid', datetime.date(2026, 5, 4), 0.05585053541561689, 0.02094395155939038, 0.9700000143051146, 3.199999962860781, 1.200000030679508, 600, 'device_day', 0.30000001192092896, -0.20000000298023224, 0.10000000149011612, 'device_day', 100, 0.9999999838048593, 0.9999999999999982, 1.0, 0.08726646287154549, 5.000000015574655, 4.999999920574757, 'fallback_device_pooled', 'device_pooled_median', 0.2000000483774924, 4.74999488631056e-08),
+    ('solid', datetime.date(2026, 5, 5), 0.05235987606728171, 0.01745329226608511, 0.9700000450291574, 2.9999999144832885, 0.9999999854549975, 30, 'device_pooled', 0.30000001192092896, -0.20000000298023224, 0.10000000149011612, 'device_pooled', None, None, None, None, 0.08726646287154549, 5.000000015574655, None, 'fallback_device_pooled', 'device_pooled_median', 0.0, None),
+    ('solid', datetime.date(2026, 5, 6), 0.0, 0.0, 1.0, None, None, None, 'none', 0.0, 0.0, 0.0, 'none', None, None, None, None, 0.08726646287154549, 5.000000015574655, None, 'uncorrected', 'identity_no_stationary_data', None, None),
+    ('solid', datetime.date(2026, 5, 7), 0.05235987606728171, 0.01745329226608511, 0.9700000450291574, 2.9999999144832885, 0.9999999854549975, 600, 'device_day', 0.30000001192092896, -0.20000000298023224, 0.10000000149011612, 'device_pooled', None, None, None, None, 0.08726646287154549, 5.000000015574655, None, 'fallback_device_pooled', 'device_pooled_median', 0.0, None),
+]
+
+
+def build(devices):
+    """A fresh database holding `devices`, with both corrected tables rebuilt."""
+    con = duckdb.connect()
+    con.execute(SCHEMA_PATH.read_text(encoding="utf-8-sig"))
+
+    macros = macros_path.read_text(encoding="utf-8-sig")
+    con.execute(macros[:macros.index(MACROS_END)])
+
+    con.execute("CREATE TABLE spec(device_id VARCHAR, day DATE, roll DOUBLE, pitch DOUBLE,"
+                " yaw DOUBLE, nstop INT, nturn INT, gyro BOOLEAN)")
+    rows = []
+    for device_id, days in devices.items():
+        for day, roll, pitch, yaw, nstop, nturn, *gyro in days:
+            rows.append((device_id, datetime.date(2026, 5, day), roll, pitch, yaw, nstop, nturn,
+                         gyro[0] if gyro else True))
+    con.executemany("INSERT INTO spec VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    con.execute(GENERATE_GPS_LOGS)
+
+    for table in ("orientation_calibration", "gps_logs_corrected"):
+        con.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT * FROM {table}()")
+    return con
+
+
+@functools.cache
+def fleet():
+    """Every car in DEVICES, built once and shared. Tests must only read it."""
+    return build(DEVICES)
+
+
+def solid_rows():
+    return fleet().execute(
+        f"SELECT {', '.join(EXISTING_COLUMNS)} FROM orientation_calibration"
+        " WHERE device_id = 'solid' ORDER BY day").fetchall()
+
+
+def test_noop():
+    actual = solid_rows()
+    assert len(actual) == len(SOLID_EXPECTED), f"{len(actual)} rows, expected {len(SOLID_EXPECTED)}"
+
+    worst = 0.0
+    differences = []
+    for got_row, want_row in zip(actual, SOLID_EXPECTED):
+        for column, got, want in zip(EXISTING_COLUMNS, got_row, want_row):
+            if isinstance(want, float) and isinstance(got, float):
+                delta = abs(got - want)
+                worst = max(worst, delta)
+                same = delta <= 1e-9
+            else:
+                same = got == want
+            if not same:
+                differences.append(f"{want_row[1]} {column}: got {got!r}, expected {want!r}")
+    assert not differences, "; ".join(differences)
+    return f"{len(actual)} rows, largest float difference {worst:.1e}"
+
+
+def test_rows_preserved():
+    con = fleet()
+    per_day = ("SELECT device_id, timestamp::DATE AS day, COUNT(*) FROM {}"
+               " GROUP BY ALL ORDER BY ALL")
+    source = con.execute(per_day.format("gps_logs")).fetchall()
+    corrected = con.execute(per_day.format("gps_logs_corrected")).fetchall()
+    differing = sorted(set(source) ^ set(corrected))
+    assert not differing, f"per device-day counts differ, first of {len(differing)}: {differing[:4]}"
+
+    total = sum(count for _, _, count in corrected)
+    assert total == 108_730, f"{total} rows, expected 108730"
+
+    orphans = con.execute("SELECT COUNT(*) FROM gps_logs_corrected"
+                          " WHERE correction_status = 'no_calibration_row'").fetchone()[0]
+    assert orphans == 0, f"{orphans} rows have no calibration row"
+    return f"{total} rows over {len(corrected)} device-days"
+
+
+def main():
+    global macros_path
+    parser = argparse.ArgumentParser(description="Synthetic check for the orientation macros.")
+    parser.add_argument("macros", nargs="?", type=Path, default=macros_path,
+                        help="macros file to test (default: the repo's)")
+    parser.add_argument("--record", action="store_true",
+                        help="print the rows for SOLID_EXPECTED instead of testing")
+    args = parser.parse_args()
+    macros_path = args.macros
+
+    if args.record:
+        print("SOLID_EXPECTED = [")
+        for row in solid_rows():
+            print(f"    {row!r},")
+        print("]")
+        return 0
+
+    failed = False
+    tests = [(name, fn) for name, fn in globals().items() if name.startswith("test_")]
+    for name, test in tests:
+        try:
+            print(f"PASS {name}: {test()}")
+        except Exception as error:
+            failed = True
+            print(f"FAIL {name}: {type(error).__name__}: {error}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
