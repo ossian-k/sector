@@ -83,7 +83,7 @@ Current boot order from [`src/embedded/boot.cpp`](../src/embedded/boot.cpp):
 13. Initialise metrics and begin the main logging loop.
 
 The radio is off once step 10 ends. The ESP-NOW relay that used to start here was
-removed 2026-12-30 (local git tag `espnow-relay-final`). Its planned Slate Wi-Fi
+removed 2026-12-30 (git tag `espnow-relay-final`). Its planned Slate Wi-Fi
 replacement is not built, so cars currently upload only at boot.
 
 ### 3.2 Runtime loop

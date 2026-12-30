@@ -27,7 +27,7 @@ Where to look next:
   or the MotherDuck macros.
 - `TODO.md`: open work. `archive/README.md`: which archived plans still apply.
 - `SLATE_WIFI_GATEWAY.md`: planned upload-while-driving design, not built. It
-  replaces the ESP-NOW relay, removed 2026-12-30 (local git tag
+  replaces the ESP-NOW relay, removed 2026-12-30 (git tag
   `espnow-relay-final`).
 
 `MEMORY.md`, `TODO.md`, `SLATE_WIFI_GATEWAY.md` and `archive/` are gitignored
@@ -61,6 +61,14 @@ Web app, from `src/web`, using the Worker's copy of Wrangler:
 ```bash
 npx --prefix ../worker wrangler pages dev   # needs `wrangler dev` running for /query
 ```
+
+## Working with subagents
+
+- Use subagents where possible, especially for research, codebase searches,
+  reviews and independent pieces of work that can run in parallel.
+- Give each one a self-contained brief, and check its result before relying on
+  it.
+- Don't let two agents edit the same files at once.
 
 ## Code style
 
