@@ -212,7 +212,7 @@ void test_valid_rows_stay_selectable_throughout_a_multi_boot_sweep() {
         ClosedFileCatalogStore store;
         TEST_ASSERT_TRUE(store.begin(getClosedFileCatalogRoot()));
         CatalogRow oldest;
-        TEST_ASSERT_TRUE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi, oldest));
+        TEST_ASSERT_TRUE(store.loadOldestPending(oldest));
         // Selection order must stay stable mid-sweep, not drift as rows are
         // revisited.
         TEST_ASSERT_EQUAL_UINT32(1, oldest.bootId);
@@ -244,7 +244,7 @@ void test_unreadable_orphan_is_blocked_durably_without_wedging_the_sweep() {
     TEST_ASSERT_TRUE(complete);
     TEST_ASSERT_FALSE(provisioning.integritySweepDue);
 
-    // The orphan is now represented, and marked as unusable for relay.
+    // The orphan is now represented, and marked as unusable for upload.
     ClosedFileCatalogStore after;
     TEST_ASSERT_TRUE(after.begin(getClosedFileCatalogRoot()));
     TEST_ASSERT_TRUE(after.hasActiveCanonicalPath((String("car/log/") + gNames[3]).c_str()));

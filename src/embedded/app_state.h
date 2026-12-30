@@ -20,7 +20,7 @@ struct ProvisioningState {
     String aesKeyHex;
     uint32_t bootSessionId = 0;
     // False when the identity-critical NVS counter could not be advanced and
-    // read back. Logging/relay must not create a path with a reusable boot ID.
+    // read back. Logging must not create a path with a reusable boot ID.
     bool bootSessionIdValid = false;
     // Set before SD/catalogue work starts. A dirty previous session or every
     // eighth session requires the bounded catalogue integrity sweep.
@@ -59,7 +59,6 @@ struct LoopStats {
     uint32_t imuReadMsThisSecond = 0;
     uint32_t metricsMsThisSecond = 0;
     uint32_t sdWriteMsThisSecond = 0;
-    uint32_t espNowSyncMsThisSecond = 0;
     uint32_t displayMsThisSecond = 0;
     uint32_t loopMsThisSecond = 0;
     int loopCounter = 0;

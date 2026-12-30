@@ -15,8 +15,7 @@ CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
 # overflowed mid-handshake on a real multi-file sync (car, /sync/session for
 # a 2.4 MB file → "stack overflow in task loopTask"). mbedTLS peaks several KB
 # of stack during the handshake on top of the sync call chain, so give it
-# comfortable margin. Applies to every env (cars + gateway); the gateway ran
-# the identical TLS code and had already been bumped locally to 12288.
+# comfortable margin. Applies to every env.
 CONFIG_ARDUINO_LOOP_STACK_SIZE=16384
 
 # ── TLS bulk-cipher: force HW-accelerated AES-GCM on the ESP32-C3 ────────────
@@ -36,8 +35,9 @@ CONFIG_MBEDTLS_POLY1305_C=n
 CONFIG_MBEDTLS_CHACHAPOLY_C=n
 
 # ── TLS RX buffer: fit the handshake in a fragmented heap ────────────────────
-# The R2 upload PUT runs its TLS handshake with only ~48 KB free heap, further
-# fragmented by the 26 KB ESP-NOW send ring and the WiFi stack. mbedTLS's
+# When this was set, the R2 upload PUT ran its TLS handshake with only ~48 KB
+# free heap, fragmented by the WiFi stack and a 26 KB ESP-NOW send ring (the
+# ring is gone since the relay was removed; the setting stays). mbedTLS's
 # default 16 KB inbound content buffer needs a *contiguous* 16 KB block, which
 # isn't reliably available — client.connect() to R2 failed ("Sync TLS connect
 # failed", heap free 48464). Cloudflare's cert chain and our tiny HTTP
@@ -63,12 +63,13 @@ CONFIG_MBEDTLS_DYNAMIC_FREE_PEER_CERT=y
 # These were cut to 8/16 as a third lever above, on the reasoning that an
 # upload is almost all TX so the RX buffers were dead weight. Reverted, for
 # three reasons:
-#  1. It broke the gateway. On 8/16 it could see the hotspot in a scan and then
-#     fail to associate — joining is an inbound burst (beacon/auth/assoc), and
-#     a long-running relay node has a fragmented heap, so the dynamic-buffer
-#     fallback the smaller reserve depends on is exactly what isn't reliable
-#     there. A car uploads at boot off a clean heap and never hits this, which
-#     is why the same setting was fine on cars and not on the gateway.
+#  1. It broke the ESP-NOW gateway (removed 2026-12-30). On 8/16 it could see
+#     the hotspot in a scan and then fail to associate — joining is an inbound
+#     burst (beacon/auth/assoc), and a long-running node has a fragmented heap,
+#     so the dynamic-buffer fallback the smaller reserve depends on is exactly
+#     what isn't reliable there. That applies to any long-running Wi-Fi node.
+#     A car uploads at boot off a clean heap and never hits this, which is why
+#     the same setting was fine on cars and not on the gateway.
 #  2. Its premise is obsolete. It was justified by "2+ MB hour-bucket files";
 #     CLOSED_FILE_ROTATE_MAX_AGE_MS now rotates every 15 minutes, so files are
 #     ~500 KB. Measured free heap during real PUTs on 2026-08-19: 130,584 bytes

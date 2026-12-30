@@ -10,6 +10,10 @@ enum class CatalogWifiState : uint8_t {
     pending = 0,
     committed = 1,
 };
+// On-SD values: do not rename the numbers or reuse them. gateway_stored and
+// relay_blocked were written by the ESP-NOW relay (removed 2026-12-30) and can
+// still appear on existing cards, where they do not affect Wi-Fi upload.
+// integrity_blocked is live: the integrity sweep sets it and uploads honour it.
 enum class CatalogEspNowState : uint8_t { pending = 0, gateway_stored = 1, relay_blocked = 2, integrity_blocked = 3 };
 
 constexpr uint32_t CLOSED_FILE_CATALOG_MAGIC = 0x33435453UL; // "STC3"

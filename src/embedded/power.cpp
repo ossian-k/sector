@@ -4,19 +4,8 @@
 #include <esp_sleep.h>
 #include <math.h>
 
-// The gateway is a headless, always-on relay node — no OLED, no
-// display-enable switch — so [env:gateway] doesn't compile display.cpp/
-// metrics.cpp in (see platformio.ini). Guarding the dependency here (rather
-// than pulling the whole display stack into a build that never uses it) is
-// what lets [env:gateway] link with just +<power.cpp> added for
-// serviceStatusLed/setStatusLedSyncMode (sync.cpp's dependency).
-#if !GATEWAY_MODE
 #include "metrics.h"
 #include "display.h"
-#else
-// Always "on" — there's no display-off switch on the gateway to honor.
-static constexpr bool displayEnabled = true;
-#endif
 #if defined(ARDUINO_ARCH_ESP32) && !defined(PIO_UNIT_TESTING) && !defined(UNIT_TEST)
 #include <driver/adc.h>
 #endif
@@ -213,9 +202,7 @@ void executeShutdown() {
     Serial.printf("Shutdown initiated at %.2fV\n", shutdownVoltage);
     setLedMode(LedMode::Shutdown);
     ledOn();
-#if !GATEWAY_MODE
     displayShutdown(shutdownVoltage);
-#endif
     delay(SHUTDOWN_DISPLAY_HOLD_MS);
     ledOff();
     esp_deep_sleep_start();

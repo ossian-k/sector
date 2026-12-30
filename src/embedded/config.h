@@ -116,15 +116,10 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 
 // Retired 2026-08-12: the opportunistic stationary-only "background sync"
 // state machine (ENABLE_BACKGROUND_SYNC and its BACKGROUND_SYNC_*/STATIONARY_*
-// knobs) is gone — ESP-NOW relay replaced it, it was compiled out on every
-// shipping image, and it was the only thing that could have run an upload
-// *during* logging. Removing it is what makes the shared upload/ESP-NOW
-// buffer arena safe by construction rather than by convention. History is in
-// git; do not reintroduce a during-logging upload path without re-reading
-// HEAP_BUDGET_PLAN.md's arena section first. A per-tick SD budget scheme was
-// drafted alongside this retirement but never wired in — the relay's actual
-// per-tick bound is CLOSED_FILE_CAR_TICK_BUDGET_MS (below), and its per-tick
-// frame cap is SD-clock-tiered via espnow_sync.cpp's framesForSelectedClock.
+// knobs). The ESP-NOW relay that replaced it was itself removed 2026-12-30
+// (local git tag espnow-relay-final). Uploads now run only at boot, before
+// logging starts, so upload reads and log writes never compete for the SD card.
+// An upload during logging would need serialised SD access first.
 
 // ── Timing ──────────────────────────────────────────────────────────
 #define LOOP_INTERVAL_MS    100     // 10Hz main loop
@@ -230,9 +225,8 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define CLOSED_FILE_ROTATE_MAX_AGE_MS    (15UL * 60UL * 1000UL)
 
 // Number of concurrently open log-writer slots (storage.cpp LogWriterState).
-// Slot 0 is the car's own log. The gateway's v3 relay receiver doesn't use
-// LogWriterState at all (see storage.cpp's comment on the struct), so
-// [env:gateway] leaves this at the default — just enough to compile.
+// Slot 0 is the car's own log and the only one the firmware uses; the native
+// tests raise this to cover the multi-slot paths.
 #ifndef LOG_WRITER_SLOTS
 #define LOG_WRITER_SLOTS    1
 #endif
@@ -241,10 +235,9 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 // (storage.cpp initSD): must cover every LOG_WRITER_SLOTS writer plus the
 // closed-file catalogue, its WAL, a CRC verification handle and an upload
 // read handle, with margin. The Arduino SD library default (5) suits a car.
-// [env:gateway] overrides this to 16 for five concurrent raw .part handles
-// plus catalogue/WAL/CRC/upload operations (archive/CLOSED_FILE_SYNC_PLAN.md),
-// which was confirmed live on 2026-08-14: a real backlog exhausted 8 and took
-// the Wi-Fi catalogue's own SD.open() calls down with it.
+// Raise it if more files are ever held open at once: the removed ESP-NOW
+// gateway exhausted 8 on a real backlog (2026-08-14), which made unrelated
+// catalogue SD.open() calls fail.
 #ifndef SD_MAX_OPEN_FILES
 #define SD_MAX_OPEN_FILES   5
 #endif
@@ -289,97 +282,13 @@ constexpr bool LOG_RATE_DEBUG = true; // 1Hz loop-rate diagnostic print on Seria
 #define NVS_KEY_CLOSED_FILE_SWEEP_A "cf_sweep_a"
 #define NVS_KEY_CLOSED_FILE_SWEEP_B "cf_sweep_b"
 
-// ── ESP-NOW link ─────────────────────────────────────────────────────
-// v2's live per-record wire format (ESPNOW_PROTO_VERSION, ESPNOW_FRAME_TYPE_*,
-// header/ack byte layout) was removed with record v3 — the closed-file relay
-// below has its own CLOSED_FILE_FRAME_* framing and none of the v2
-// wire-format constants have a remaining code reference. Do not reintroduce
-// them "for symmetry".
-#define ESPNOW_MAX_FRAME_BYTES      CLOSED_FILE_DATA_MAX_BYTES
-// Gateway-side inbound frame ring. Raised 8 -> 32 (2026-08-11): RxFrame is
-// ~224B, so 32 slots is ~7KB — a car's backlog burst routinely overflowed an
-// 8-slot ring against the gateway's ~10-30ms drain interval, and an overflow
-// here *manufactures* the sequence gaps the rest of this system then has to
-// recover from. Watch rxOverflow= in the gateway stats line.
-#if GATEWAY_MODE
-#define ESPNOW_RX_RING_SIZE         96
-#else
-#define ESPNOW_RX_RING_SIZE         32
-#endif
-#define ESPNOW_KEY_LEN              16    // AES-128 CCMP key (PMK/LMK), 32-char hex in NVS
-#define ESPNOW_MAX_PEERS            5     // fleet size, gateway-side
-
-// Closed-file relay protocol v3.  These frames deliberately have their own
-// version byte: v2 was a live record stream and cannot safely be interpreted
-// as a closed-file transfer.  Every multibyte integer is little-endian.
-#define CLOSED_FILE_PROTO_VERSION          3
-#define CLOSED_FILE_FRAME_BEGIN            0x10
-#define CLOSED_FILE_FRAME_BEGIN_ACK        0x11
-#define CLOSED_FILE_FRAME_DATA             0x12
-#define CLOSED_FILE_FRAME_PROGRESS_ACK     0x13
-#define CLOSED_FILE_FRAME_COMPLETE         0x14
-#define CLOSED_FILE_FRAME_STORED_ACK       0x15
-#define CLOSED_FILE_FRAME_RESTART          0x16
+// ── Closed files ─────────────────────────────────────────────────────
 #define CLOSED_FILE_ID_BYTES               16
-#define CLOSED_FILE_DATA_BYTES             240
-#define CLOSED_FILE_BEGIN_BYTES            58
-#define CLOSED_FILE_BEGIN_ACK_BYTES        26
-#define CLOSED_FILE_DATA_MAX_BYTES         250
-#define CLOSED_FILE_PROGRESS_ACK_BYTES     10
-#define CLOSED_FILE_COMPLETE_BYTES         28
-#define CLOSED_FILE_STORED_ACK_BYTES       21
-#define CLOSED_FILE_RESTART_BYTES          25
-// Credits are an advertised per-session outstanding-frame window, not an
-// additive grant. Cars begin conservatively, then the gateway fairly expands
-// the five windows while keeping their sum below its receive-ring reserve.
-#define CLOSED_FILE_INITIAL_CREDITS         4
-#define CLOSED_FILE_SESSION_CREDITS         9
-#define CLOSED_FILE_GLOBAL_CREDITS         48
-#define CLOSED_FILE_SENDER_WINDOW_MAX      24
-#define CLOSED_FILE_READ_AHEAD_BYTES       4096
-#define CLOSED_FILE_CAR_TICK_BUDGET_MS     8
 // Default per-call time budget for runClosedFileIntegritySweep's resumable
 // verification pass (closed_file_integrity.cpp) — how long a single boot's
 // sweep step may run before checkpointing and deferring the rest to the
 // next boot.
 #define CLOSED_FILE_INTEGRITY_SWEEP_BUDGET_MS 5000
-
-// NVS keys (all ≤ 15 chars). Absence of the car keys means "not provisioned":
-// the car behaves exactly as today, radio off while logging.
-#define NVS_KEY_ESPNOW_CHANNEL  "espnow_channel"  // fleet channel (1/6/11), stored as UInt
-#define NVS_KEY_ESPNOW_PMK      "espnow_pmk"      // 32-char hex, all nodes
-#define NVS_KEY_ESPNOW_GW_MAC   "espnow_gw_mac"   // "AA:BB:CC:DD:EE:FF", cars only
-#define NVS_KEY_ESPNOW_LMK      "espnow_lmk"      // 32-char hex, this car's pairwise LMK
-// Gateway-only, per car slot (index 0..ESPNOW_MAX_PEERS-1 -> _1.._5):
-// espnow_peer_N = "MAC=device_id"; espnow_lmk_N = 32-char hex, matching that
-// car's own espnow_lmk. NVS_KEY_ESPNOW_LMK doubles as the "espnow_lmk"
-// prefix here since "<prefix>_N" happens to be exactly that.
-#define NVS_KEY_ESPNOW_PEER_PREFIX "espnow_peer"
-
-// Ceiling on frames handed to the radio in one espnowSync::tick() (the
-// closed-file relay's send loop, framesForSelectedClock) at the fastest SD
-// clock tier. Kept comfortably under ESPNOW_RX_RING_SIZE so several cars can
-// burst in the same window without overflowing the gateway's inbound ring.
-#define ESPNOW_MAX_FRAMES_PER_TICK_TOTAL 12
-
-// Cadence of the periodic "espnow_stats:" serial line (car tick + gateway
-// loop) — bring-up/monitoring only, no behavior impact. The car line prints
-// only while ESP-NOW is enabled, so un-provisioned/legacy cars stay silent.
-#define ESPNOW_STATS_PRINT_INTERVAL_MS      3000
-
-// ── ESP-NOW Gateway ───────────────────────────────────────────────────
-// Set by [env:gateway] in platformio.ini. File selection between the car's
-// main.cpp/boot.cpp/runtime.cpp and the gateway's gateway_main.cpp happens
-// at the PlatformIO level (env:gateway's build_src_filter); this flag is a
-// marker for tooling/diagnostics that want to know which image they're in.
-#ifndef GATEWAY_MODE
-#define GATEWAY_MODE 0
-#endif
-
-#define GATEWAY_PROBE_INTERVAL_S      60     // gateway upload/probe mode-switching cadence
-// Generous headroom over the upload window — a stuck TLS upload shouldn't
-// take the always-on gateway down with it.
-#define GATEWAY_TASK_WDT_S            300
 
 // ── Encryption ───────────────────────────────────────────────────────
 #define NVS_KEY_AES_KEY       "aes_key"   // 32-char hex string in NVS

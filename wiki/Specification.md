@@ -78,12 +78,13 @@ Current boot order from [`src/embedded/boot.cpp`](../src/embedded/boot.cpp):
 8. Start SD, create per-device directories and recover any log left open by an unclean shutdown.
 9. Start the IMU.
 10. Attempt boot-time WiFi sync of closed log files.
-11. Bring up ESP-NOW (`initEspNowSync`), which claims the shared static arena
-    the upload path in step 10 was using. These two steps are strictly
-    sequential and share one block of RAM — see [`HEAP_BUDGET_PLAN.md`](../archive/HEAP_BUDGET_PLAN.md) §2b.
-12. Start GPS and configure the receiver for 10 Hz UBX output.
-13. Wait up to 5 minutes for an initial fix.
-14. Initialise metrics and begin the main logging loop.
+11. Start GPS and configure the receiver for 10 Hz UBX output.
+12. Wait up to 5 minutes for an initial fix.
+13. Initialise metrics and begin the main logging loop.
+
+The radio is off once step 10 ends. The ESP-NOW relay that used to start here was
+removed 2026-12-30 (local git tag `espnow-relay-final`). Its planned Slate Wi-Fi
+replacement is not built, so cars currently upload only at boot.
 
 ### 3.2 Runtime loop
 
@@ -261,9 +262,9 @@ Important details from [`src/embedded/sync.cpp`](../src/embedded/sync.cpp):
 - boot sync scans closed files and uploads them in batches
 
 Background sync (the opportunistic stationary-only closed-file upload state machine) was **removed
-2026-08-12**. It had been compiled out on every shipping image since ESP-NOW relay replaced it, and
-it was the only path that could run an upload during logging — which is what blocked the upload and
-ESP-NOW buffers from sharing memory. See [`HEAP_BUDGET_PLAN.md`](../archive/HEAP_BUDGET_PLAN.md).
+2026-08-12**. The ESP-NOW relay that replaced it was removed 2026-12-30, so nothing uploads during
+logging today. See [`HEAP_BUDGET_PLAN.md`](../archive/HEAP_BUDGET_PLAN.md) for why the two could not
+safely share memory.
 
 ### 5.2 Worker endpoints
 

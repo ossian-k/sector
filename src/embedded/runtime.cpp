@@ -18,7 +18,6 @@
 #include "display.h"
 #include "sync.h"
 #include "provisioning.h"
-#include "espnow_sync.h"
 #include "closed_file_catalog_store.h"
 #include "closed_file_id.h"
 
@@ -149,7 +148,6 @@ static void resetPerSecondLoopStats(LoopStats &loopStats) {
     loopStats.imuReadMsThisSecond = 0;
     loopStats.metricsMsThisSecond = 0;
     loopStats.sdWriteMsThisSecond = 0;
-    loopStats.espNowSyncMsThisSecond = 0;
     loopStats.displayMsThisSecond = 0;
     loopStats.loopMsThisSecond = 0;
 }
@@ -296,8 +294,7 @@ static void maybeAcquirePostTimeoutFix(HardwareState &hardware, const GPSRecord 
 // Closes the active log segment, records its content summary, and opens the
 // next path for logClock's current date-hour. Within the same hour
 // getAvailableLogPath yields a -cNNN sibling, which carries the same
-// -b%08lu boot token, so espnow_sync's isThisBootFile/extractBootIdFromPath
-// match it either way.
+// -b%08lu boot token.
 static bool rotateLogSegment(LogClockState &logClock,
                              HardwareState &hardware,
                              const ProvisioningState &provisioning) {
@@ -388,19 +385,6 @@ static void maybeRotateLogSegment(LogClockState &logClock,
     }
 }
 
-// Honors espnow_sync's requestLogRotation (storage.h). Runs before
-// writeCurrentRecord so the write-first invariant below is preserved, and
-// needs no GPS fix of its own — it reuses logClock's already-established
-// date-hour rather than deriving a new one.
-static void honorRequestedLogRotation(LogClockState &logClock,
-                                      HardwareState &hardware,
-                                      const ProvisioningState &provisioning) {
-    if (!consumeLogRotationRequest()) return;
-    if (logClock.currentYear == 0) return;  // no date established yet: nothing to name a file after
-    Serial.println("On-demand log rotation requested");
-    rotateLogSegment(logClock, hardware, provisioning);
-}
-
 static void sampleImu(const HardwareState &hardware, LoopStats &loopStats) {
     if (hardware.imuAvailable) {
         unsigned long sectionStart = millis();
@@ -485,7 +469,7 @@ static void handlePerSecondTasks(HardwareState &hardware,
     if (LOG_RATE_DEBUG) {
         char sigHex[3 * 8] = {};
         formatNonUbxHex(loopStats.gpsDebugStatsThisSecond, sigHex, sizeof(sigHex));
-        Serial.printf("[%lu] log_rate: loop=%d gpsBaud=%lu gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu zero=%lu dollars=%lu sync2bad=%lu sig='%s' sigHex='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu openFail=%lu writeFail=%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu espNowMs=%lu displayMs=%lu loopMs=%lu\n",
+        Serial.printf("[%lu] log_rate: loop=%d gpsBaud=%lu gpsFresh=%lu gpsBytes=%lu pvt=%lu dop=%lu nonUbx=%lu zero=%lu dollars=%lu sync2bad=%lu sig='%s' sigHex='%s' cksumErr=%lu overlen=%lu writes=%lu/%lu openFail=%lu writeFail=%lu gpsMs=%lu imuMs=%lu metricsMs=%lu sdMs=%lu displayMs=%lu loopMs=%lu\n",
                       millis(),
                       loopStats.loopCounter,
                       getGPSUartBaud(),
@@ -509,7 +493,6 @@ static void handlePerSecondTasks(HardwareState &hardware,
                       static_cast<unsigned long>(loopStats.imuReadMsThisSecond),
                       static_cast<unsigned long>(loopStats.metricsMsThisSecond),
                       static_cast<unsigned long>(loopStats.sdWriteMsThisSecond),
-                      static_cast<unsigned long>(loopStats.espNowSyncMsThisSecond),
                       static_cast<unsigned long>(loopStats.displayMsThisSecond),
                       static_cast<unsigned long>(loopStats.loopMsThisSecond));
     }
@@ -596,25 +579,11 @@ void tick(AppState &state) {
     state.loopStats.loopCounter++;
     updatePerTickMetrics(state.loopStats, gpsRecord);
 
-    // Invariant: writeCurrentRecord always runs, and completes, before
-    // espnowSync::tick() on this one thread — an SD read inside tick()
-    // (sendData()/refillReadAhead(), which are SD-backed) can therefore
-    // never interleave with a log write within a tick. This is the real
-    // guarantee protecting the write; it holds as long as tick()'s reads
-    // stay synchronous on this thread — if they ever move to a background
-    // task, that would need a real mutex, not the sdBusy flag this codebase
-    // used to declare (removed: it was never actually set anywhere, see
-    // espnow_sync.cpp).
-    honorRequestedLogRotation(state.logClock, state.hardware, state.provisioning);
     bool logWriteSucceeded = writeCurrentRecord(state.hardware,
                                                 state.logClock,
                                                 state.loopStats,
                                                 gpsRecord);
     updateLoggingLed(logWriteSucceeded);
-
-    unsigned long espNowSyncStart = millis();
-    espnowSync::tick(loopStart);
-    state.loopStats.espNowSyncMsThisSecond += millis() - espNowSyncStart;
 
     handlePerSecondTasks(state.hardware, state.loopStats, gpsRecord);
     serviceDisplayQueue(state.hardware, state.loopStats);
