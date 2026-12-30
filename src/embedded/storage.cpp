@@ -30,16 +30,11 @@ static uint8_t aesKeyBytes[ENCRYPTION_KEY_LEN];
 static mbedtls_aes_context     aesCtrReadCtx;
 #endif
 
-// RECORD_BYTES is defined in config.h. It is no longer shared with any ESP-NOW
-// codec: the closed-file sender relays whole sealed files as opaque bytes, so
-// record size is transparent to the relay path.
+// RECORD_BYTES is defined in config.h.
 static const uint8_t RECORD_VERSION = 0x03;
 
 // Per-slot open-file write state. Slot 0 backs the single-file API
-// (openLogFile/writeRecord/closeLogFile); the gateway's v3 relay receiver
-// (gateway_store.cpp) doesn't use this mechanism at all — its .part handles
-// are plain raw-byte streams, not encrypted LogWriterState — so
-// [env:gateway] sets LOG_WRITER_SLOTS=1, just enough to compile.
+// (openLogFile/writeRecord/closeLogFile), the only slot the firmware uses.
 struct LogWriterState {
     bool isOpen = false;
     String path;
@@ -680,8 +675,8 @@ bool openLogSlot(int slot, const String &logPath) {
     // Do not use File::size() immediately after FILE_WRITE to decide whether
     // this is new. Arduino-ESP32's VFSFileImpl leaves its cached stat
     // uninitialised when fopen("w") created the path; size() only refreshes
-    // that cache after a write, so its initial value can be arbitrary. On the
-    // gateway that looked like a non-empty file, causing us to refuse the
+    // that cache after a write, so its initial value can be arbitrary. That
+    // once looked like a non-empty file, causing us to refuse the
     // filename we had just created and churn c001, c002, ... forever.
     //
     // pathExists() is queried *before* opening and has a FILE_READ fallback
@@ -1025,8 +1020,7 @@ bool writeRecord(const String &logPath, const GPSRecord &gps, const AccelSummary
 // on another file.
 //
 // seekRawRecordStream() was deleted with record v3. It had no production
-// caller — only a declaration, two #ifdef definitions, and a storage.h comment
-// citing espnow_sync.cpp's closeDrainScan, which no longer exists. It also
+// caller. It also
 // carried a latent hazard: it masked the record index with & ~3u and then
 // divided the byte offset by the AES block size, which is only exact while
 // alignedIndex * RECORD_BYTES stays a multiple of 16. That holds at 56
@@ -1197,7 +1191,7 @@ int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles) {
 // Opens dirPath exactly once and visits every matching file — no skip/reseek,
 // unlike getFilesPageWithExtension. Reads size from the directory entry
 // itself (it's already an open file handle from openNextFile()) rather than
-// a second SD.open — confirmed live on the gateway 2026-07-31: opening a
+// a second SD.open — confirmed live 2026-07-31: opening a
 // second file handle on the same volume while the directory listing (`dir`)
 // is still open corrupted String state deep in the SD library and crashed
 // (Guru Meditation, Load access fault inside String::len()) on the very
@@ -1217,10 +1211,9 @@ static int forEachFileWithExtensionInDir(const String &dirPath, const char *exte
     // does far more than name the next entry: VFSFileImpl's constructor runs
     // stat() *and* fopen() on the path (vfs_api.cpp), and each is a FatFs
     // lookup that linearly scans a directory holding n entries. That made
-    // this walk O(n^2): measured on the gateway 2026-08-11 at 195ms/file by
-    // file 250 and 561ms/file by file 750, 247s to reach file 800 and still
-    // climbing, all of it before the relay loop starts, so the whole fleet
-    // wedged against a gateway that looked dead.
+    // this walk O(n^2): measured 2026-08-11 at 195ms/file by file 250 and
+    // 561ms/file by file 750, 247s to reach file 800 and still climbing, all
+    // of it during boot.
     //
     // readdir() is one sequential pass over the directory and never looks up
     // a name, so the walk itself is O(n). A size still costs one lookup, so
@@ -1301,15 +1294,3 @@ int getUnsyncedFiles(String *paths, int maxFiles) {
 String getCurrentOpenLogPath() {
     return gWriters[0].isOpen ? gWriters[0].path : String();
 }
-
-static bool gLogRotationRequested = false;
-
-void requestLogRotation() { gLogRotationRequested = true; }
-
-bool consumeLogRotationRequest() {
-    if (!gLogRotationRequested) return false;
-    gLogRotationRequested = false;
-    return true;
-}
-
-// ── Gateway relay storage (Phase E) ────────────────────────────────────────

@@ -10,20 +10,18 @@ constexpr size_t kWalCommitOffset = kWalSlotBytes - sizeof(uint32_t);
 static_assert(kWalPrefixBytes <= kWalCommitOffset, "WAL slot must reserve a final commit CRC");
 // Tombstones needed before a boot-time compaction is worth republishing the
 // generation. This is not really a storage-size decision -- 512 bytes a row
-// means even 256 dead rows is only 128 KB. It is a *loop-time* decision:
+// means even 256 dead rows is only 128 KB. It is a *scan-time* decision:
 // loadOldestPending is a min-search with no early exit, so every pending walk
-// reads every slot in the file, tombstones included, and espnowSync::tick()
-// runs one such walk whenever it has no row in flight. A catalogue left to
-// grow makes that walk longer than the 100 ms loop budget, and the walk has no
-// internal deadline to stop it overrunning.
+// reads every slot in the file, tombstones included, and has no internal
+// deadline. Measured at ~14 ms fixed plus ~0.4 ms per slot.
 //
-// 64 keeps the worst-case walk near ~45 ms, comfortably inside the budget
-// alongside the ~17 ms the rest of the loop needs. At 15-minute rotation
-// (CLOSED_FILE_ROTATE_MAX_AGE_MS) that is roughly one compaction per 16 hours
-// of logging -- rare, and each one is cheaper than the 256-row compactions it
-// replaces. It was 256, which a multi-day trip could sit just under
-// indefinitely: 224 dead rows never triggered it and made every idle walk
-// ~116 ms.
+// 64 keeps the worst-case walk near ~45 ms. That was sized for the ESP-NOW
+// relay (removed 2026-12-30), which walked inside the 100 ms logging loop;
+// today only boot sync walks, but any future upload while logging needs the
+// same bound. At 15-minute rotation (CLOSED_FILE_ROTATE_MAX_AGE_MS) it is
+// roughly one compaction per 16 hours of logging. It was 256, which a
+// multi-day trip could sit just under indefinitely: 224 dead rows never
+// triggered it and made every idle walk ~116 ms.
 constexpr uint32_t kCompactionTombstoneThreshold = 64;
 constexpr uint32_t kGenerationMagic = 0x33475443UL;  // CTG3
 constexpr uint16_t kGenerationVersion = 1;
@@ -311,8 +309,8 @@ int ClosedFileCatalogStore::loadActive(CatalogRow *out, int capacity) const {
     return count;
 }
 
-// Diagnostic counter for states that permanently withhold a file from every
-// delivery route. Walks the same current-state rows loadActive does rather
+// Diagnostic counter for states that permanently withhold a file from
+// delivery. Walks the same current-state rows loadActive does rather
 // than materialising them, so a boot-time report costs one pass and no RAM.
 int ClosedFileCatalogStore::countActiveEspNowState(CatalogEspNowState state) const {
     File table = SD.open(catalogPath(), FILE_READ);
@@ -327,7 +325,7 @@ int ClosedFileCatalogStore::countActiveEspNowState(CatalogEspNowState state) con
     return count;
 }
 
-bool ClosedFileCatalogStore::loadOldestPending(PendingRoute route, CatalogRow &out,
+bool ClosedFileCatalogStore::loadOldestPending(CatalogRow &out,
                                                const CatalogRow *after) const {
     File table = SD.open(catalogPath(), FILE_READ);
     if (!table) return false;
@@ -339,30 +337,25 @@ bool ClosedFileCatalogStore::loadOldestPending(PendingRoute route, CatalogRow &o
         ++scanned;
         if (!catalogRowIsValid(candidate)) continue;
         if (!candidate.active) continue;
-        // integrity_blocked is a file-level fact, not a route-level one: the
-        // boot sweep's independent CRC recompute proved the on-SD bytes no
-        // longer match the catalogued metadata. Both selectors must honour it
-        // or Wi-Fi happily PUTs those bytes under stale size/crc32 metadata.
-        // One flag read by both routes is why there is no parallel
-        // CatalogWifiState::blocked value: two independently-set "blocked"
-        // enums for a single underlying truth would need every blocking site
-        // to remember to write both, and drift is inevitable.
+        // integrity_blocked is a fact about the file: the boot sweep's
+        // independent CRC recompute proved the on-SD bytes no longer match
+        // the catalogued metadata, so uploading them would publish them under
+        // stale size/crc32 values.
         //
-        // relay_blocked is deliberately NOT treated the same way. That is a
-        // route-specific delivery-proof failure (see espnow_sync.cpp), not
-        // evidence the bytes are corrupt, so it must stay ESP-NOW-only.
+        // The other CatalogEspNowState values are left over from the removed
+        // relay and say nothing about the bytes. relay_blocked in particular
+        // must NOT withhold a file: Wi-Fi is its only way off the device.
         const bool integrityBlocked = candidate.espNowState ==
             static_cast<uint8_t>(CatalogEspNowState::integrity_blocked);
         // A zero-length sealed log holds no IV, no records and no HMAC, so
-        // there is nothing to deliver by either route. Offering one wastes a
+        // there is nothing to deliver. Offering one wastes a
         // whole sync cycle every boot for ever: the Worker drops any offer
-        // with a falsy size_bytes before assigning an upload, so no route can
-        // ever retire the row by delivering it.
+        // with a falsy size_bytes before assigning an upload, so
+        // delivery can never retire the row.
         const bool empty = candidate.sizeBytes == 0;
-        const bool pending = route == PendingRoute::wifi
-            ? candidate.wifiState == static_cast<uint8_t>(CatalogWifiState::pending) &&
-              !integrityBlocked && !empty
-            : candidate.espNowState == static_cast<uint8_t>(CatalogEspNowState::pending) && !empty;
+        const bool pending =
+            candidate.wifiState == static_cast<uint8_t>(CatalogWifiState::pending) &&
+            !integrityBlocked && !empty;
         if (!pending) continue;
         if (after && !rowOrderLess(*after, candidate)) continue;
         if (!found || rowOrderLess(candidate, out)) {

@@ -2,13 +2,12 @@
 
 #include "app_state.h"
 
-// Provisioning load shared by the car boot path (boot.cpp) and the gateway
-// boot path (gateway_main.cpp).
+// Provisioning load for the boot path (boot.cpp).
 
 // Reads device_id/device_id_alt/sync_base_url/WiFi networks/AES key from NVS
 // and reserves a new boot session id (see reserveBootSessionId below). Core
-// config must already be present in NVS (see provisioning/gen_espnow_keys.py
-// or the fleet's flashing process) — there is no interactive fallback.
+// config must already be present in NVS (see
+// provisioning/generate_nvs.py) — there is no interactive fallback.
 void loadProvisioning(ProvisioningState &provisioning);
 
 // Increments and read-back-verifies NVS_KEY_BOOT_COUNT, returning the new
@@ -34,7 +33,7 @@ enum class ClosedFileSweepReason : uint8_t {
 
 // A/B NVS checkpoint for bounded, multi-boot integrity repair. `rowOffset`
 // is the catalogue byte cursor; `directory`/`ordinal` reserve independent
-// progress for the car/gateway orphan walks.
+// progress for the orphan walk.
 struct ClosedFileSweepCheckpoint {
     ClosedFileSweepReason reason = ClosedFileSweepReason::none;
     uint8_t directory = 0;

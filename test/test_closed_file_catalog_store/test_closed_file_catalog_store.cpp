@@ -87,28 +87,28 @@ void test_streaming_pending_selector_reaches_rows_beyond_sixty_four() {
     for (uint32_t i = 0; i < 70; ++i) {
         CatalogRow row; catalogInitializeRow(row); row.bootId = i + 1;
         row.sizeBytes = 128;  // selectors withhold zero-length rows
-        if (i < 64) row.espNowState = static_cast<uint8_t>(CatalogEspNowState::gateway_stored);
+        if (i < 64) row.wifiState = static_cast<uint8_t>(CatalogWifiState::committed);
         TEST_ASSERT_TRUE(store.commitNew(row));
     }
     CatalogRow selected = {};
-    TEST_ASSERT_TRUE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::esp_now, selected));
+    TEST_ASSERT_TRUE(store.loadOldestPending(selected));
     TEST_ASSERT_EQUAL_UINT32(65, selected.bootId);
 }
-void test_wifi_selector_withholds_integrity_blocked_but_not_relay_blocked() {
+void test_selector_withholds_integrity_blocked_but_not_legacy_relay_states() {
     // integrity_blocked means the boot sweep independently recomputed the CRC
     // and the on-SD bytes no longer match the catalogued size/crc32. Uploading
-    // those bytes would publish them under stale metadata, so the Wi-Fi
-    // selector must withhold them exactly as the ESP-NOW selector does.
-    // relay_blocked is a route-specific delivery-proof failure and must stay
-    // ESP-NOW-only: those bytes are still believed good and Wi-Fi is the only
-    // remaining way off the device.
+    // those bytes would publish them under stale metadata, so the selector
+    // must withhold them. relay_blocked and gateway_stored are left over from
+    // the removed ESP-NOW relay and can still be on existing cards: those
+    // bytes are still believed good, and Wi-Fi is the only way off the device.
     ClosedFileCatalogStore store; TEST_ASSERT_TRUE(store.begin("/car"));
-    const CatalogEspNowState states[3] = {
+    const CatalogEspNowState states[4] = {
         CatalogEspNowState::pending,
         CatalogEspNowState::integrity_blocked,
         CatalogEspNowState::relay_blocked,
+        CatalogEspNowState::gateway_stored,
     };
-    for (uint32_t i = 0; i < 3; ++i) {
+    for (uint32_t i = 0; i < 4; ++i) {
         CatalogRow row; catalogInitializeRow(row);
         row.bootId = i + 1;
         row.sizeBytes = 128;  // selectors withhold zero-length rows
@@ -117,27 +117,30 @@ void test_wifi_selector_withholds_integrity_blocked_but_not_relay_blocked() {
         TEST_ASSERT_TRUE(store.commitNew(row));
     }
     CatalogRow first = {};
-    TEST_ASSERT_TRUE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi, first));
+    TEST_ASSERT_TRUE(store.loadOldestPending(first));
     TEST_ASSERT_EQUAL_UINT32(1, first.bootId);
     CatalogRow second = {};
-    TEST_ASSERT_TRUE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi, second, &first));
+    TEST_ASSERT_TRUE(store.loadOldestPending(second, &first));
     TEST_ASSERT_EQUAL_UINT32(3, second.bootId);
     CatalogRow third = {};
-    TEST_ASSERT_FALSE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi, third, &second));
-
-    // The ESP-NOW selector is unchanged: it requires espNowState == pending,
-    // so both blocked values were already excluded there.
-    CatalogRow relay = {};
-    TEST_ASSERT_TRUE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::esp_now, relay));
-    TEST_ASSERT_EQUAL_UINT32(1, relay.bootId);
-    CatalogRow relayNext = {};
-    TEST_ASSERT_FALSE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::esp_now, relayNext, &relay));
+    TEST_ASSERT_TRUE(store.loadOldestPending(third, &second));
+    TEST_ASSERT_EQUAL_UINT32(4, third.bootId);
+    CatalogRow fourth = {};
+    TEST_ASSERT_FALSE(store.loadOldestPending(fourth, &third));
 }
-void test_zero_length_rows_are_withheld_from_both_routes() {
-    // Nothing in a zero-length log to deliver, and no route can ever retire
-    // the row by delivering it: the Worker drops offers with a falsy
+void test_on_sd_state_values_are_unchanged() {
+    // These numbers are written to cards already in the field.
+    TEST_ASSERT_EQUAL_UINT8(0, static_cast<uint8_t>(CatalogEspNowState::pending));
+    TEST_ASSERT_EQUAL_UINT8(1, static_cast<uint8_t>(CatalogEspNowState::gateway_stored));
+    TEST_ASSERT_EQUAL_UINT8(2, static_cast<uint8_t>(CatalogEspNowState::relay_blocked));
+    TEST_ASSERT_EQUAL_UINT8(3, static_cast<uint8_t>(CatalogEspNowState::integrity_blocked));
+    TEST_ASSERT_EQUAL(7, offsetof(CatalogRow, espNowState));
+}
+void test_zero_length_rows_are_withheld() {
+    // Nothing in a zero-length log to deliver, and delivery can never retire
+    // the row: the Worker drops offers with a falsy
     // size_bytes before assigning an upload, so the car would re-offer it
-    // every boot for ever. Withhold it from both selectors instead.
+    // every boot for ever. Withhold it instead.
     ClosedFileCatalogStore store; TEST_ASSERT_TRUE(store.begin("/car"));
     CatalogRow empty; catalogInitializeRow(empty);
     empty.bootId = 1; empty.sizeBytes = 0;
@@ -147,14 +150,10 @@ void test_zero_length_rows_are_withheld_from_both_routes() {
     TEST_ASSERT_TRUE(store.commitNew(real));
 
     CatalogRow selected = {};
-    TEST_ASSERT_TRUE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi, selected));
+    TEST_ASSERT_TRUE(store.loadOldestPending(selected));
     TEST_ASSERT_EQUAL_UINT32(2, selected.bootId);
     CatalogRow next = {};
-    TEST_ASSERT_FALSE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi, next, &selected));
-
-    CatalogRow relay = {};
-    TEST_ASSERT_TRUE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::esp_now, relay));
-    TEST_ASSERT_EQUAL_UINT32(2, relay.bootId);
+    TEST_ASSERT_FALSE(store.loadOldestPending(next, &selected));
 }
 void test_scan_cost_counts_every_slot_including_tombstones() {
     // The claim the compaction threshold rests on: the pending walk is a
@@ -169,7 +168,7 @@ void test_scan_cost_counts_every_slot_including_tombstones() {
         TEST_ASSERT_TRUE(store.commitNew(row));
     }
     CatalogRow selected = {};
-    TEST_ASSERT_TRUE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi, selected));
+    TEST_ASSERT_TRUE(store.loadOldestPending(selected));
     TEST_ASSERT_EQUAL_UINT32(10, store.lastScanRows());
 
     // Tombstone all but one. The walk still reads every slot.
@@ -179,12 +178,12 @@ void test_scan_cost_counts_every_slot_including_tombstones() {
         row.active = 0; ++row.revision;
         TEST_ASSERT_TRUE(store.commit(i, row));
     }
-    TEST_ASSERT_TRUE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi, selected));
+    TEST_ASSERT_TRUE(store.loadOldestPending(selected));
     TEST_ASSERT_EQUAL_UINT32(10, store.lastScanRows());
     TEST_ASSERT_EQUAL_UINT32(10, selected.bootId);
 }
 void test_blocked_row_count_is_reportable_and_ignores_tombstones() {
-    // A blocked file is withheld from every route and never tombstoned, so
+    // A blocked file is withheld from delivery and never tombstoned, so
     // this count is the only routine signal an operator gets at boot.
     ClosedFileCatalogStore store; TEST_ASSERT_TRUE(store.begin("/car"));
     CatalogRow blocked; catalogInitializeRow(blocked);
@@ -264,4 +263,4 @@ void test_catalogue_compaction_publishes_an_alternate_generation() {
     TEST_ASSERT_TRUE(afterBoot.commitNew(row));
     TEST_ASSERT_EQUAL(2, afterBoot.loadActive(selected, 2));
 }
-int main(int,char**){UNITY_BEGIN();RUN_TEST(test_catalog_store_commits_wal_then_selects_latest_active_rows);RUN_TEST(test_catalog_store_allocates_indices_persistently);RUN_TEST(test_catalog_store_replays_a_durable_wal_when_row_append_was_lost);RUN_TEST(test_catalog_store_reuses_fixed_wal_slots_and_latest_survives_table_loss);RUN_TEST(test_catalog_store_flags_corrupt_row_for_integrity_sweep);RUN_TEST(test_catalog_store_excludes_a_corrupt_row_when_no_committed_wal_can_repair_it);RUN_TEST(test_streaming_pending_selector_reaches_rows_beyond_sixty_four);RUN_TEST(test_wifi_selector_withholds_integrity_blocked_but_not_relay_blocked);RUN_TEST(test_zero_length_rows_are_withheld_from_both_routes);RUN_TEST(test_scan_cost_counts_every_slot_including_tombstones);RUN_TEST(test_blocked_row_count_is_reportable_and_ignores_tombstones);RUN_TEST(test_catalog_store_finds_only_latest_active_canonical_path);RUN_TEST(test_compaction_fires_at_the_tombstone_threshold);RUN_TEST(test_compaction_holds_off_below_the_tombstone_threshold);RUN_TEST(test_catalogue_compaction_publishes_an_alternate_generation);return UNITY_END();}
+int main(int,char**){UNITY_BEGIN();RUN_TEST(test_catalog_store_commits_wal_then_selects_latest_active_rows);RUN_TEST(test_catalog_store_allocates_indices_persistently);RUN_TEST(test_catalog_store_replays_a_durable_wal_when_row_append_was_lost);RUN_TEST(test_catalog_store_reuses_fixed_wal_slots_and_latest_survives_table_loss);RUN_TEST(test_catalog_store_flags_corrupt_row_for_integrity_sweep);RUN_TEST(test_catalog_store_excludes_a_corrupt_row_when_no_committed_wal_can_repair_it);RUN_TEST(test_streaming_pending_selector_reaches_rows_beyond_sixty_four);RUN_TEST(test_selector_withholds_integrity_blocked_but_not_legacy_relay_states);RUN_TEST(test_on_sd_state_values_are_unchanged);RUN_TEST(test_zero_length_rows_are_withheld);RUN_TEST(test_scan_cost_counts_every_slot_including_tombstones);RUN_TEST(test_blocked_row_count_is_reportable_and_ignores_tombstones);RUN_TEST(test_catalog_store_finds_only_latest_active_canonical_path);RUN_TEST(test_compaction_fires_at_the_tombstone_threshold);RUN_TEST(test_compaction_holds_off_below_the_tombstone_threshold);RUN_TEST(test_catalogue_compaction_publishes_an_alternate_generation);return UNITY_END();}

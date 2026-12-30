@@ -148,7 +148,7 @@ void test_for_each_log_file_visits_every_logenc_file_once_with_real_size() {
 
 // Each visited file costs two FatFs name lookups, each a linear scan of a
 // directory holding n entries, so continuing to walk after the visitor has
-// nothing left to do is what turned the gateway's boot reconcile into a
+// nothing left to do is what once turned a boot scan into a
 // 247s-and-climbing stall (storage.h, LogFileVisitor). A visitor that returns
 // false must actually stop the walk, not merely be ignored for the rest of it.
 void test_for_each_log_file_stops_walking_when_the_visitor_says_stop() {
@@ -341,7 +341,7 @@ void test_read_raw_record_rejects_undersized_buffer() {
 
 // Builds a raw record buffer with only the fields getLogSlotSummary cares
 // about set (seq at offset 1, epoch-ms at offset 5 — storage.cpp's own
-// layout, mirrored by gateway_store.cpp's parseRecordSeq/parseRecordEpochMs).
+// layout).
 static void buildSummaryProbeRecord(uint8_t *rec, uint32_t seq, int64_t epochMs) {
     memset(rec, 0, RECORD_BYTES);
     rec[0] = RECORD_VERSION;
@@ -389,13 +389,12 @@ void test_get_log_slot_summary_resets_on_new_file_open() {
     TEST_ASSERT_EQUAL(0, summary.recordCount);
 }
 
-// ── Gateway open-file budget (CLOSED_FILE_SYNC_PLAN.md) ─────────────────
+// ── Open-file budget (CLOSED_FILE_SYNC_PLAN.md) ─────────────────────────
 // SD_MAX_OPEN_FILES (passed to SD.begin()'s max_files, see initSD()) must
 // cover every LOG_WRITER_SLOTS writer plus the closed-file catalogue, its
 // WAL, a CRC verification handle and an upload read handle — this pins that
 // relationship so a future change to either constant can't silently
-// under-budget the gateway build and start seeing open() failures under
-// load, which is exactly what happened live on 2026-08-14 at a budget of 8.
+// under-budget a build and start seeing open() failures under load.
 void test_sd_max_open_files_covers_every_writer_slot_plus_margin() {
     TEST_ASSERT_GREATER_OR_EQUAL(LOG_WRITER_SLOTS + 3, SD_MAX_OPEN_FILES);
 }
@@ -466,22 +465,10 @@ void test_v3_hourly_log_path_zero_pads_when_boot_id_omitted() {
     TEST_ASSERT_EQUAL_STRING("/device-1/log/2026-01-05-03-v3.logenc", getLogPath(2026, 1, 5, 3).c_str());
 }
 
-// ── On-demand rotation seam (wiki/ESP_NOW_Sync_Plan.md §8, Phase 2) ──────
-
-void test_log_rotation_request_is_consumed_exactly_once() {
-    TEST_ASSERT_FALSE(consumeLogRotationRequest());
-
-    requestLogRotation();
-    requestLogRotation();  // idempotent while pending
-    TEST_ASSERT_TRUE(consumeLogRotationRequest());
-    TEST_ASSERT_FALSE(consumeLogRotationRequest());
-}
-
-// An early rotation lands within the same hour, so it takes a -cNNN sibling
-// of the current name. That name must still carry the -b<bootId> token, or
-// espnow_sync's isThisBootFile/extractBootIdFromPath would stop matching the
-// very file the rotation was requested to expose.
-void test_requested_rotation_yields_a_same_hour_collision_path_still_matching_the_boot_token() {
+// An early rotation (size, age or driver switch) lands within the same hour, so
+// it takes a -cNNN sibling of the current name. That name must still carry the
+// -b<bootId> token that keeps paths, and the file IDs derived from them, unique.
+void test_same_hour_rotation_yields_a_collision_path_with_the_boot_token() {
     const String primary = getLogPath(2026, 3, 18, 14, 42);
     File seed = SD.open(primary, FILE_WRITE);
     seed.close();
@@ -505,8 +492,6 @@ void test_active_log_rotation_uses_payload_not_file_geometry() {
     }
     TEST_ASSERT_TRUE(activeLogNeedsRotation(millis()));
 }
-
-// ── Gateway relay storage (Phase E) ──────────────────────────────────────
 
 int main(int, char**) {
     UNITY_BEGIN();
@@ -535,8 +520,7 @@ int main(int, char**) {
     RUN_TEST(test_get_current_open_log_path_tracks_slot0);
     RUN_TEST(test_boot_session_log_path_format);
     RUN_TEST(test_v3_hourly_log_path_zero_pads_when_boot_id_omitted);
-    RUN_TEST(test_log_rotation_request_is_consumed_exactly_once);
-    RUN_TEST(test_requested_rotation_yields_a_same_hour_collision_path_still_matching_the_boot_token);
+    RUN_TEST(test_same_hour_rotation_yields_a_collision_path_with_the_boot_token);
     RUN_TEST(test_active_log_rotation_uses_payload_not_file_geometry);
     return UNITY_END();
 }

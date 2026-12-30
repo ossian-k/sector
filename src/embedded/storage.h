@@ -108,7 +108,7 @@ int getUnsyncedFilesPage(String *paths, int maxFiles, int skipFiles);
 // detail — the walk is O(n^2), because each entry costs two FatFs
 // name lookups (stat + fopen inside VFSFileImpl's constructor, one per
 // openNextFile) and each lookup linearly scans a directory holding n
-// entries. Measured on the gateway 2026-08-11: 195ms/file at file 250,
+// entries. Measured on the (since removed) ESP-NOW gateway 2026-08-11: 195ms/file at file 250,
 // 561ms/file at file 750, 247s to reach file 800 and still climbing. A
 // visitor that knows it can no longer do anything useful (registerCarOrphan
 // once its entry table is full) must say so rather than let the caller pay
@@ -135,38 +135,16 @@ int forEachLogFile(LogFileVisitor fn, LogFilePathFilter filter, void *ctx);
 
 String getCurrentOpenLogPath();
 
-// ── On-demand log rotation seam (wiki/ESP_NOW_Sync_Plan.md §8, Phase 2,
-// Change 6) ────────────────────────────────────────────────────────────────
-// Files otherwise only rotate on the hour or by size — but neither drain
-// (espnow_sync.cpp) ever reads the still-open active file, so content
-// written there is invisible to the backlog lane until it happens to close.
-// Lets espnow_sync request an early rotation once it's caught up with
-// nothing else to drain, so a car with fresh current-boot data and slack
-// airtime doesn't have to wait out the rest of the hour to offer it.
-
-// Requests that runtime::tick rotate the active log segment before its next
-// write. Idempotent: a second call before the first is consumed is a no-op.
-void requestLogRotation();
-
-// Consumes (clears) a pending rotation request. Returns true exactly once
-// per requestLogRotation() call — false otherwise.
-bool consumeLogRotationRequest();
-
 bool initEncryption(const String &aesKeyHex);
 
 // ── AES-CTR read state (one per open reader) ─────────────────────────────
 // This used to be four file-scope globals in storage.cpp, re-keyed whenever a
 // read landed at file position 0, on the documented assumption that "only one
-// file is ever read at a time". That stopped being true once the prior-boot
-// backlog drain started running alongside the current-boot ring-recovery
-// drain (espnow_sync.cpp): the backlog lane holds its File open across ticks,
-// so a tick where the ring drops an un-ACKed record closes the caught-up gate,
-// driveDrain opens its own file at position 0 and re-keys the shared state,
-// and the backlog lane's next read then decrypts against the wrong keystream
-// — silently yielding garbage plaintext (wrong seq, wrong timestamp, feeding
-// the gateway's badTs/gap counters) with a record total that belongs to the
-// other file, so EOF detection is wrong too. Both preconditions held
-// continuously during the 2026-08-11 soak.
+// file is ever read at a time". Two readers open at once broke that: opening
+// the second re-keyed the shared state, and the first one's next read then
+// decrypted against the wrong keystream — silently yielding garbage plaintext
+// (wrong seq, wrong timestamp) with a record total that belonged to the other
+// file, so EOF detection was wrong too. Confirmed in the 2026-08-11 soak.
 //
 // Each reader now owns its stream, so two concurrently open readers cannot
 // alias. Reset a stream (assign a default-constructed one) whenever its File
@@ -187,11 +165,11 @@ struct CtrReadStream {
     int32_t streamId = -1;
 };
 
-// ── Writer slots (wiki/ESP_NOW_Sync_Plan.md §6, Phase C) ─────────────────
+// ── Writer slots ─────────────────────────────────────────────────────────
 // Slot 0 backs the single-file API above — openLogFile/writeRecord/
-// flushLogFile/closeLogFile all delegate to it, so existing call sites are
-// unaffected. Gateway builds raise LOG_WRITER_SLOTS (config.h) to hold one
-// open file per source car.
+// flushLogFile/closeLogFile all delegate to it, so the car only ever uses
+// slot 0. LOG_WRITER_SLOTS (config.h) is 1 in every firmware image; the native
+// tests raise it to keep the multi-slot paths covered.
 
 // Opens logPath into the given slot. Same rules as openLogFile: re-opening
 // the slot's current path is a no-op success; a non-empty file is refused
@@ -250,9 +228,8 @@ String formatEpochMsToIso8601(int64_t epochMs);
 // bytes instead of a CSV line.
 int readRawRecord(File &file, CtrReadStream &stream, uint8_t *outBuf, size_t outBufLen);
 
-// seekRawRecordStream() was removed with record v3. Its only consumer was
-// espnow_sync.cpp's closeDrainScan on the live record lane, which no longer
-// exists — the closed-file sender relays whole sealed files as opaque bytes.
+// seekRawRecordStream() was removed with record v3; uploads treat sealed files
+// as opaque bytes and never seek by record.
 // See the note above its former definition in storage.cpp before
 // reintroducing any seek-by-record-index helper: the CTR counter it derived
 // from the byte offset is only exact for record sizes whose 4-record stride is

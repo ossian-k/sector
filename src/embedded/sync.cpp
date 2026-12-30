@@ -1,6 +1,5 @@
 #include "sync.h"
 #include "config.h"
-#include "heap_arena.h"
 #include "power.h"
 #include "storage.h"
 #include "closed_file_upload_txn.h"
@@ -318,9 +317,7 @@ static const int MAX_UPLOAD_ENTRIES = 8;
 static const int SYNC_FILE_BATCH_SIZE = 32;
 static const int SYNC_CONTROL_BATCH_SIZE = 8;
 static UploadEntry gUploadEntries[MAX_UPLOAD_ENTRIES];
-#if !SYNC_PIPELINED_UPLOAD && SECTOR_HEAP_ARENA
-static uint8_t (&gSyncUploadBuffer)[SYNC_UPLOAD_BUFFER_SIZE] = heapArena::arena().upload.buffer;
-#elif !SYNC_PIPELINED_UPLOAD
+#if !SYNC_PIPELINED_UPLOAD
 static uint8_t gSyncUploadBuffer[SYNC_UPLOAD_BUFFER_SIZE];
 #endif
 
@@ -584,13 +581,13 @@ struct StreamMetrics {
 // the producer and the logging task must be serialised with a mutex — not needed
 // today because foreground sync runs only while logging is paused.
 
-#if SECTOR_HEAP_ARENA
-using heapArena::PipelineBuffer;
-static PipelineBuffer (&gPipelineBuffers)[SYNC_PIPELINE_BUFFERS] = heapArena::arena().upload.pipeline;
-#else
-using heapArena::PipelineBuffer;
+struct PipelineBuffer {
+    uint8_t data[SYNC_UPLOAD_BUFFER_SIZE];
+    size_t  len;
+    bool    eof;
+    bool    error;
+};
 static PipelineBuffer gPipelineBuffers[SYNC_PIPELINE_BUFFERS];
-#endif
 static QueueHandle_t  gPipelineFreeQ  = nullptr;  // empty buffers -> producer
 static QueueHandle_t  gPipelineReadyQ = nullptr;  // filled buffers -> consumer
 
@@ -953,9 +950,10 @@ static int requestUploadAssignmentsBatch(const String &deviceId, const String &m
                     "\",\"last_ts\":\"" + escapeJson(entry.lastTs) +
                     "\",\"record_count\":" + String((unsigned long)entry.recordCount).c_str();
             // A car uploads under its own authenticated identity and omits
-            // relay attribution. A gateway uploads opaque car ciphertext, so
-            // both attribution and key ownership must name the same explicitly
-            // authorized source car.
+            // source attribution. The fields are sent only when a row names a
+            // different source device, which the Worker accepts only from an
+            // authorized gateway; none has existed since the ESP-NOW gateway
+            // was removed.
             if (memchr(entry.catalogRow.source, '\0', sizeof(entry.catalogRow.source)) != nullptr) {
                 const String source(entry.catalogRow.source);
                 if (source.length() > 0 && source != deviceId) {
@@ -1078,7 +1076,6 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
         Serial.printf("Sync %s skipped: SD not mounted\n", type.c_str());
         return 0;
     }
-    if (!heapArena::claim(heapArena::OWNER_UPLOAD)) return 0;
 
     for (int i = 0; i < MAX_UPLOAD_ENTRIES; i++) {
         gUploadEntries[i] = UploadEntry();
@@ -1102,7 +1099,6 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
     ClosedFileUploadTxnStore uploadTransactions;
     if (!uploadTransactions.begin(getClosedFileCatalogRoot())) {
         Serial.println("Sync skipped: WiFi transaction store unavailable");
-        heapArena::release(heapArena::OWNER_UPLOAD);
         return 0;
     }
     const CatalogRow *pendingRows[MAX_UPLOAD_ENTRIES] = {};
@@ -1297,7 +1293,6 @@ static int syncEntriesOfType(const String &deviceId, const String &mac, const St
                   SYNC_UPLOAD_BUFFER_SIZE, SYNC_CONTROL_BATCH_SIZE);
     Serial.printf("Sync %s complete: %d/%d file(s) synced this run\n",
                   type.c_str(), synced, total);
-    heapArena::release(heapArena::OWNER_UPLOAD);
     return synced;
 }
 

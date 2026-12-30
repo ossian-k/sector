@@ -24,16 +24,13 @@ bool ClosedFileWifiQueue::begin(const String &root){
         String path(row.canonicalPath);if(!path.startsWith("/"))path="/"+path;const String done=path+".done";
         if(SD.exists(path.c_str())){
             if(SD.exists(done.c_str())){
-                // A duplicate/redundant relay-receive recreated the plain
-                // file after this row had already gone through Wi-Fi commit
-                // + rename once (e.g. a stray FILE_BEGIN restarting an
-                // already-far-along gateway session, since begin() only
-                // checks the plain final path, not .done). The canonical
-                // path deterministically derives the file_id, so a matching
-                // path is always the same content — the plain copy is a safe
-                // duplicate to discard, not an unrecoverable inconsistency
-                // that should wedge every future Wi-Fi sync attempt behind
-                // this one row.
+                // Both names exist for one row. The removed ESP-NOW gateway
+                // could cause this by receiving an already-uploaded file
+                // again. The canonical path deterministically derives the
+                // file_id, so a matching path is always the same content —
+                // the plain copy is a safe duplicate to discard, not an
+                // unrecoverable inconsistency that should wedge every future
+                // Wi-Fi sync attempt behind this one row.
                 Serial.printf("ClosedFileWifiQueue::begin: %s duplicated by an already-.done file, discarding\n", path.c_str());
                 SD.remove(path.c_str());
             } else if(!SD.rename(path.c_str(),done.c_str())){
@@ -53,13 +50,7 @@ bool ClosedFileWifiQueue::begin(const String &root){
     }
     return true;
 }
-bool ClosedFileWifiQueue::loadNextPending(CatalogRow &out,const CatalogRow *after)const { return catalog_.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi,out,after); }
+bool ClosedFileWifiQueue::loadNextPending(CatalogRow &out,const CatalogRow *after)const { return catalog_.loadOldestPending(out,after); }
 int ClosedFileWifiQueue::loadPending(CatalogRow*out,int capacity)const { if(!out||capacity<=0)return 0; int selected=0; while(selected<capacity&&loadNextPending(out[selected],selected?&out[selected-1]:nullptr))++selected; return selected; }
 bool ClosedFileWifiQueue::markCommitted(CatalogRow row){String path(row.canonicalPath);if(!path.startsWith("/"))path="/"+path;const String done=path+".done";if(row.wifiState!=(uint8_t)CatalogWifiState::committed){row.wifiState=(uint8_t)CatalogWifiState::committed;++row.revision;if(!catalog_.commit(indexOf(row),row))return false;}if(SD.exists(path.c_str())){if(SD.exists(done.c_str())){SD.remove(path.c_str());}else if(!SD.rename(path.c_str(),done.c_str()))return false;}else if(!SD.exists(done.c_str()))return false;row.active=0;++row.revision;return catalog_.commit(indexOf(row),row);}
-bool closedFileWifiQueueHasPending(const String &root){
-    ClosedFileCatalogStore catalog;
-    if(!catalog.begin(root))return true;
-    CatalogRow row={};
-    return catalog.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi,row);
-}
 bool ClosedFileWifiQueue::recordIdentityConflict(CatalogRow row,const char *reason){++row.revision;if(!catalogSetText(row.diagnostics,sizeof(row.diagnostics),reason?reason:"identity_conflict"))return false;return catalog_.commit(indexOf(row),row);}

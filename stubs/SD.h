@@ -73,8 +73,7 @@ extern unsigned long _mock_millis_val;
 static void _mock_sd_charge(unsigned long ms) { _mock_millis_val += ms; }
 
 // Per-path directory registry: additive to the single shared listing above.
-// Tests that need multiple distinct directories "open" at once (e.g. the
-// gateway's per-source relay subdirectories) register entries per path with
+// Tests that need multiple distinct directories "open" at once register entries per path with
 // _mock_set_dir(); SD.open() on an unregistered path falls back to the
 // legacy shared _mock_dir_entries listing so existing single-directory tests
 // are unaffected.
@@ -345,8 +344,7 @@ struct File {
     }
 
     String name() const { return _entry_name; }
-    // Counted so a test can tell an ACK apart from the SD flush that used to
-    // be welded to it (gateway_store.cpp throttles the two independently now).
+    // Counted so tests can assert on flush behaviour.
     void flush() { _mock_flush_calls++; }
     void close() {}
 

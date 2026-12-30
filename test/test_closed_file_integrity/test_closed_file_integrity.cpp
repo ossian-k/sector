@@ -80,8 +80,7 @@ void test_zero_length_orphan_is_catalogued_but_never_offered() {
     TEST_ASSERT_EQUAL_UINT32(0, rows[0].sizeBytes);
 
     CatalogRow selected = {};
-    TEST_ASSERT_FALSE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::wifi, selected));
-    TEST_ASSERT_FALSE(store.loadOldestPending(ClosedFileCatalogStore::PendingRoute::esp_now, selected));
+    TEST_ASSERT_FALSE(store.loadOldestPending(selected));
 }
 
 void test_sweep_checkpoints_an_unfinished_orphan_walk() {
