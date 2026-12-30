@@ -46,6 +46,14 @@ DEVICES = {
     "yaw-only": [(1, 0, 0, 0, F, T), (2, 0, 0, 30, F, T)],
     "small-tilt": [(1, 0, 0, 0, F, T), (2, 4, 3, 0, F, T)],   # 5.0 deg total: under the limit
     "small-both": [(1, 0, 0, 0, F, T), (2, 3, 0, 10, F, T)],  # the only fixture that needs the roll-and-yaw rule
+    # Pins the circular yaw difference: 179 to -179 is 2 deg, not 358.
+    "yaw-wrap": [(1, 0, 0, 179, F, T), (2, 3, 0, -179, F, T)],
+    # Pins tilt_step_threshold_deg from below: 5.8 deg is not a change.
+    "tilt-under": [(1, 0, 0, 0, F, T), (2, 5.8, 0, 0, F, T)],
+    # Pins tilt_step_threshold_deg from above: 7 deg is a change.
+    "tilt-over": [(1, 0, 0, 0, F, T), (2, 7, 0, 0, F, T)],
+    # Pins yaw_step_threshold_deg from above: 5 deg with a roll jump is a change.
+    "yaw-over": [(1, 0, 0, 0, F, T), (2, 3, 0, 5, F, T)],
 }
 
 # Runs the pipeline's levelling backwards, with a 0.97 accelerometer scale and a
@@ -108,6 +116,10 @@ EPOCHS = {  # device: (orientation_epoch per day, days with mount_change_detecte
     "yaw-only": ([1, 1], []),
     "small-tilt": ([1, 1], []),
     "small-both": ([1, 2], [2]),
+    "yaw-wrap": ([1, 1], []),
+    "tilt-under": ([1, 1], []),
+    "tilt-over": ([1, 2], [2]),
+    "yaw-over": ([1, 2], [2]),
 }
 
 
@@ -176,11 +188,12 @@ def test_rows_preserved():
     assert not differing, f"per device-day counts differ, first of {len(differing)}: {differing[:4]}"
 
     total = sum(count for _, _, count in corrected)
-    assert total == 108_730, f"{total} rows, expected 108730"
+    assert total == 137_530, f"{total} rows, expected 137530"
 
     orphans = con.execute("SELECT COUNT(*) FROM gps_logs_corrected"
-                          " WHERE correction_status = 'no_calibration_row'").fetchone()[0]
-    assert orphans == 0, f"{orphans} rows have no calibration row"
+                          " WHERE correction_status IS NULL"
+                          " OR correction_status = 'no_calibration_row'").fetchone()[0]
+    assert orphans == 0, f"{orphans} rows have no status or no calibration row"
     return f"{total} rows over {len(corrected)} device-days"
 
 

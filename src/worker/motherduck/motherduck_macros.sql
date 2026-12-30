@@ -339,6 +339,9 @@ compared AS (
     ABS(((yaw_deg  - LAG(yaw_deg)  OVER w) + 540.0) % 360.0 - 180.0) AS yaw_delta_deg,
     -- Clamped because rounding can push the dot product just past 1, which
     -- ACOS rejects (1.5) or turns into a NaN that exceeds any threshold (2.0).
+    -- A device's first anchor has a NULL LAG. LEAST/GREATEST skip NULLs, so
+    -- this nesting gives 0 and no boundary. Swapped, it would give 180 deg and
+    -- a false boundary.
     DEGREES(ACOS(GREATEST(-1.0, LEAST(1.0,
       ux*LAG(ux) OVER w + uy*LAG(uy) OVER w + uz*LAG(uz) OVER w)))) AS tilt_delta_deg
   FROM anchors
@@ -377,8 +380,11 @@ GROUP BY d.device_id, d.day;
 -- sensor. A piecewise-static model has no term for the latter.
 --
 -- A day with too few rows of its own borrows from its orientation epoch only,
--- never across a mount change. With a NULL epoch there is nothing to borrow
--- from: angles and scale are NULL and tilt_source is 'none'.
+-- never across a detected mount change. With a NULL epoch there is nothing to
+-- borrow from: angles and scale are NULL and tilt_source is 'none'.
+-- Only days with both their own tilt and an accepted yaw are compared, so a day
+-- with good tilt but no accepted yaw can still be pooled with days from another
+-- mount position.
 CREATE OR REPLACE MACRO mount_tilt() AS TABLE
 WITH epochs AS MATERIALIZED (SELECT * FROM orientation_epochs()),
 epoch_level AS (
@@ -456,9 +462,10 @@ pooled AS (
 )
 SELECT
   j.device_id, j.day,
-  -- Identity defaults so a day with no stationary data is passed through
-  -- unrotated and unscaled rather than turned into NULLs. correction_status
-  -- below is what makes that visible; it must never be read as "corrected".
+  -- Identity defaults so a day with no tilt is passed through unrotated and
+  -- unscaled rather than turned into NULLs: a day with no stationary data, or a
+  -- sparse one in the gap around a mount change. correction_status below is
+  -- what makes that visible; it must never be read as "corrected".
   COALESCE(j.roll_rad,  0.0)                          AS roll_rad,
   COALESCE(j.pitch_rad, 0.0)                          AS pitch_rad,
   COALESCE(j.gravity_scale, 1.0)                      AS gravity_scale,
@@ -482,8 +489,9 @@ SELECT
   ))                                                  AS yaw_deg_applied,
   j.yaw_deg                                           AS yaw_deg_raw,
   -- Four distinct outcomes, not two. 'yaw_unavailable' is levelled and scaled
-  -- but unrotated; 'uncorrected' is raw passthrough. Collapsing them would hide
-  -- the difference between "we know which way is down" and "we know nothing".
+  -- but unrotated; 'uncorrected' is neither rotated nor scaled, though a day in
+  -- the gap around a mount change still has gyro bias removed. Collapsing them
+  -- would hide the difference between "we know which way is down" and "we don't".
   CASE
     WHEN j.roll_rad IS NULL             THEN 'uncorrected'
     WHEN j.yaw_accepted                 THEN 'ok'
