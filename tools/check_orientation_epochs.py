@@ -94,6 +94,23 @@ SOLID_EXPECTED = [
 ]
 
 
+# What orientation_epochs() should say about each car in DEVICES.
+EPOCHS = {  # device: (orientation_epoch per day, days with mount_change_detected)
+    "solid": ([1] * 7, []),
+    "one-change": ([1, None, 2, 2, 2], [3]),
+    "gap": ([1, None, None, None, None, 2], [6]),
+    "every-day": ([1, 2, 3], [2, 3]),
+    "there-and-back": ([1, 2, 3, 3], [2, 3]),
+    "inverted": ([1, 1, 1], []),
+    "no-anchor": ([1, 1], []),
+    "roll-only": ([1, 2], [2]),
+    "pitch-only": ([1, 2, 2], [2]),
+    "yaw-only": ([1, 1], []),
+    "small-tilt": ([1, 1], []),
+    "small-both": ([1, 2], [2]),
+}
+
+
 def build(devices):
     """A fresh database holding `devices`, with both corrected tables rebuilt."""
     con = duckdb.connect()
@@ -165,6 +182,25 @@ def test_rows_preserved():
                           " WHERE correction_status = 'no_calibration_row'").fetchone()[0]
     assert orphans == 0, f"{orphans} rows have no calibration row"
     return f"{total} rows over {len(corrected)} device-days"
+
+
+def test_epochs():
+    rows = fleet().execute(
+        "SELECT device_id, day, orientation_epoch, mount_change_detected"
+        " FROM orientation_epochs() ORDER BY device_id, day").fetchall()
+    differences = []
+    for device_id, (epochs, change_days) in EPOCHS.items():
+        got = [row for row in rows if row[0] == device_id]
+        got_epochs = [epoch for _, _, epoch, _ in got]
+        # "is not False" so a NULL flag shows up as a wrong day.
+        got_changes = [day.day for _, day, _, changed in got if changed is not False]
+        if (got_epochs, got_changes) != (epochs, change_days):
+            differences.append(f"{device_id}: got {got_epochs} changes {got_changes},"
+                               f" expected {epochs} changes {change_days}")
+    assert not differences, "; ".join(differences)
+    days = sum(len(epochs) for epochs, _ in EPOCHS.values())
+    assert len(rows) == days, f"{len(rows)} rows, expected {days}"
+    return f"{len(rows)} device-days over {len(EPOCHS)} cars"
 
 
 def main():

@@ -23,9 +23,12 @@
 --   1a. correction_settings        (tunables)
 --   1b. stationary_episodes        <- gps_logs
 --   1c. gyro_bias                  <- stationary_episodes
---   1d. mount_tilt                 <- stationary_episodes
---   1e. mount_yaw                  <- gps_logs, mount_tilt, gyro_bias
---   1f. orientation_calibration    <- gps_logs, mount_tilt, gyro_bias, mount_yaw
+--   1d. mount_tilt_day             <- stationary_episodes
+--   1e. mount_yaw(tilts)           <- gps_logs, gyro_bias
+--   1e-bis. orientation_epochs     <- gps_logs, mount_tilt_day, mount_yaw
+--   1e-ter. mount_tilt             <- mount_tilt_day
+--   1f. orientation_calibration    <- gps_logs, gyro_bias, mount_tilt_day,
+--                                     mount_yaw, orientation_epochs, mount_tilt
 --                                     MATERIALISED as a table here
 --   1g. orientation_diagnostics    <- orientation_calibration (table)
 --   1h. gps_logs_corrected         <- gps_logs, orientation_calibration (table)
@@ -99,6 +102,10 @@
 -- deg of day-to-day yaw spread, plus ~1-2 deg of roll spread from
 -- route-correlated stop camber. A step threshold below those fires constantly
 -- on stationary hardware.
+--
+-- tilt_step_threshold_deg is the total tilt change that counts on its own:
+-- solid mounts reach 3.56 deg between anchor days, and the loose mount's
+-- smallest change is 11.26 deg.
 CREATE OR REPLACE MACRO correction_settings() AS TABLE
 SELECT
   0.4    AS stationary_max_speed_mph,
@@ -113,7 +120,8 @@ SELECT
   1.15   AS max_regression_gain,
   0.60   AS min_regression_r2,
   4.0    AS yaw_step_threshold_deg,       -- > measured 2.3-3.4 deg rigid floor
-  2.0    AS roll_step_threshold_deg;      -- > measured ~1-2 deg camber floor
+  2.0    AS roll_step_threshold_deg,      -- > measured ~1-2 deg camber floor
+  6.0    AS tilt_step_threshold_deg;
 
 
 -- ── 1a. Stationary episodes ─────────────────────────────────────────────────
@@ -181,7 +189,181 @@ JOIN device_level v USING (device_id)
 CROSS JOIN correction_settings() s;
 
 
--- ── 1c. Roll, pitch, and accelerometer scale ────────────────────────────────
+-- ── 1c. Per-day tilt ────────────────────────────────────────────────────────
+-- Each day's tilt from its own stationary rows, with no pooling. Separate from
+-- mount_tilt() because deciding which days may share a pool needs the unpooled
+-- values first. A day that is not `powered` has too few rows to be believed.
+CREATE OR REPLACE MACRO mount_tilt_day() AS TABLE
+WITH day_level AS (
+  SELECT device_id, day,
+    MEDIAN(avg_x) AS gx, MEDIAN(avg_y) AS gy, MEDIAN(avg_z) AS gz,
+    COUNT(*) AS stop_rows,
+    STDDEV(avg_y) AS spread_y, STDDEV(avg_x) AS spread_x
+  FROM stationary_episodes()
+  GROUP BY device_id, day
+)
+SELECT
+  d.device_id, d.day, d.gx, d.gy, d.gz, d.stop_rows, d.spread_y, d.spread_x,
+  d.stop_rows >= s.min_stationary_rows              AS powered,
+  SQRT(gx*gx + gy*gy + gz*gz)                       AS gravity_scale,
+  ATAN2(gy, gz)                                     AS roll_rad,
+  ATAN2(-gx, SQRT(gy*gy + gz*gz))                   AS pitch_rad
+FROM day_level d
+CROSS JOIN correction_settings() s;
+
+
+-- ── 1d. Yaw ─────────────────────────────────────────────────────────────────
+-- The ordering — bias, then roll/pitch, then yaw — is NOT circular, and the
+-- reason is load-bearing: yaw rate about the vehicle vertical axis is invariant
+-- to the unknown yaw mount offset, because a rotation about Z cannot change a
+-- vector's Z component. So once roll/pitch have levelled the frame, the levelled
+-- gyro Z *is* the vehicle yaw rate, and the lateral reference is computable
+-- before the yaw angle is known. Any implementation that needs yaw to compute
+-- the yaw reference has a bug.
+--
+-- Gravity also resolves the Z-sign ambiguity in the same step, so an inverted
+-- mount yields a correctly signed solution rather than a mirrored one.
+--
+-- Estimator: solve the full 2x2 normal equations for
+--     a_lat_ref ~ b_x * x_level + b_y * y_level
+-- then psi = atan2(-b_x, b_y). Neither atan2(CORR,..) nor a naive
+-- atan2(COVAR,..) is correct — both ignore cov(x,y), and CORR additionally
+-- divides out exactly the relative magnitude the angle depends on.
+--
+-- Record v1 has no gyro, so no yaw is produced for it. That is correct rather
+-- than a gap: without a rate signal there is no independent reference to
+-- regress against, and a fabricated angle would be worse than none.
+--
+-- The tilt to level with is passed in, as a list of {device_id, day,
+-- gravity_scale, roll_rad, pitch_rad}: orientation_epochs() needs yaw from
+-- per-day tilt, before mount_tilt() exists.
+CREATE OR REPLACE MACRO mount_yaw(tilts) AS TABLE
+WITH levelled AS (
+  SELECT
+    g.device_id, g.timestamp::DATE AS day, g.speed,
+    -- Level the accelerometer: roll about X, then pitch about Y.
+    ( g.avg_x / t.gravity_scale) * COS(t.pitch_rad)
+      + (( g.avg_y / t.gravity_scale) * SIN(t.roll_rad)
+       + ( g.avg_z / t.gravity_scale) * COS(t.roll_rad)) * SIN(t.pitch_rad)   AS lx,
+    ( g.avg_y / t.gravity_scale) * COS(t.roll_rad)
+      - ( g.avg_z / t.gravity_scale) * SIN(t.roll_rad)                        AS ly,
+    -- Level the gyro identically. No gravity_scale: it is an accelerometer
+    -- error and has no bearing on rate output. Z is the vehicle yaw rate.
+    -(g.gyro_x - COALESCE(b.gyro_bias_x, 0.0)) * SIN(t.pitch_rad)
+      + ((g.gyro_y - COALESCE(b.gyro_bias_y, 0.0)) * SIN(t.roll_rad)
+       + (g.gyro_z - COALESCE(b.gyro_bias_z, 0.0)) * COS(t.roll_rad)) * COS(t.pitch_rad)  AS wz
+  FROM gps_logs g
+  JOIN (SELECT UNNEST(tilts, recursive := true)) t
+    ON t.device_id = g.device_id AND t.day = g.timestamp::DATE
+  LEFT JOIN gyro_bias() b ON b.device_id = g.device_id AND b.day = g.timestamp::DATE
+  WHERE g.gps_valid = 1 AND g.avg_x IS NOT NULL AND g.gyro_x IS NOT NULL
+),
+turning AS (
+  SELECT l.*,
+    -- Vehicle lateral-acceleration reference from GPS speed and yaw rate.
+    -- Shares NO input with the accelerometer path, which is what makes it a
+    -- valid comparator. Bicycle-model approximation: neglects tyre slip angle.
+    l.speed * 0.44704 * RADIANS(l.wz) / 9.80665 AS ref
+  FROM levelled l
+  CROSS JOIN correction_settings() s
+  WHERE l.speed > s.turn_min_speed_mph
+    AND ABS(l.wz) > s.turn_min_yaw_rate_dps
+),
+moments AS (
+  SELECT device_id, day, COUNT(*) AS turn_rows,
+    VAR_POP(lx) AS vxx, VAR_POP(ly) AS vyy, COVAR_POP(lx, ly) AS vxy,
+    COVAR_POP(ref, lx) AS crx, COVAR_POP(ref, ly) AS cry, VAR_POP(ref) AS vrr,
+    SUM(CASE WHEN wz > 0 THEN 1 ELSE 0 END) AS left_rows,
+    SUM(CASE WHEN wz < 0 THEN 1 ELSE 0 END) AS right_rows
+  FROM turning
+  GROUP BY device_id, day
+),
+solved AS (
+  SELECT *,
+    (vxx*vyy - vxy*vxy)                                AS det,
+    (vyy*crx - vxy*cry) / NULLIF(vxx*vyy - vxy*vxy, 0) AS bx,
+    (vxx*cry - vxy*crx) / NULLIF(vxx*vyy - vxy*vxy, 0) AS by_
+  FROM moments
+)
+SELECT
+  device_id, day, turn_rows, left_rows, right_rows,
+  DEGREES(ATAN2(-bx, by_))                          AS yaw_deg,
+  ATAN2(-bx, by_)                                   AS yaw_rad,
+  SQRT(bx*bx + by_*by_)                             AS regression_gain,
+  (bx*crx + by_*cry) / NULLIF(vrr, 0)               AS regression_r2,
+  -- Left/right balance: a day of only left turns cannot separate a genuine
+  -- mount yaw from a systematic cornering asymmetry.
+  LEAST(left_rows, right_rows) / NULLIF(GREATEST(left_rows, right_rows), 0)
+                                                    AS turn_balance,
+  -- Whether this day's own estimate can be believed. See the gain check in the
+  -- comment on orientation_calibration() below.
+  COALESCE(
+        turn_rows       >= s.min_turn_rows
+    AND regression_gain BETWEEN s.min_regression_gain AND s.max_regression_gain
+    AND regression_r2   >= s.min_regression_r2,
+    FALSE)                                          AS yaw_accepted
+FROM solved CROSS JOIN correction_settings() s;
+
+
+-- ── 1d-bis. Orientation epochs ──────────────────────────────────────────────
+-- Which days share a mount position. Only anchors, days with their own good
+-- tilt and yaw, are compared, each with the one before it. A change is either
+-- roll AND yaw both moving, or total tilt moving further than a solid mount does.
+--
+-- A day strictly between two anchors that disagree gets a NULL epoch: the mount
+-- moved somewhere in that gap and nothing says on which side of the day.
+CREATE OR REPLACE MACRO orientation_epochs() AS TABLE
+WITH anchors AS (
+  SELECT t.device_id, t.day,
+    DEGREES(t.roll_rad)       AS roll_deg,
+    y.yaw_deg,
+    -- Unit gravity vector, so the accelerometer scale cannot look like tilt.
+    t.gx / t.gravity_scale    AS ux,
+    t.gy / t.gravity_scale    AS uy,
+    t.gz / t.gravity_scale    AS uz
+  FROM mount_tilt_day() t
+  JOIN mount_yaw((
+    SELECT LIST({'device_id': device_id, 'day': day, 'gravity_scale': gravity_scale,
+                 'roll_rad': roll_rad, 'pitch_rad': pitch_rad})
+    FROM mount_tilt_day() WHERE powered
+  )) y ON y.device_id = t.device_id AND y.day = t.day
+  WHERE t.powered AND y.yaw_accepted
+),
+compared AS (
+  SELECT device_id,
+    LAG(day) OVER w AS prev_day,
+    day             AS new_day,
+    -- Wrap-safe circular differences, so 179 deg -> -179 deg reads as 2.
+    ABS(((roll_deg - LAG(roll_deg) OVER w) + 540.0) % 360.0 - 180.0) AS roll_delta_deg,
+    ABS(((yaw_deg  - LAG(yaw_deg)  OVER w) + 540.0) % 360.0 - 180.0) AS yaw_delta_deg,
+    -- Clamped because rounding can push the dot product just past 1, which
+    -- ACOS rejects (1.5) or turns into a NaN that exceeds any threshold (2.0).
+    DEGREES(ACOS(GREATEST(-1.0, LEAST(1.0,
+      ux*LAG(ux) OVER w + uy*LAG(uy) OVER w + uz*LAG(uz) OVER w)))) AS tilt_delta_deg
+  FROM anchors
+  WINDOW w AS (PARTITION BY device_id ORDER BY day)
+),
+boundaries AS (
+  SELECT device_id, prev_day, new_day
+  FROM compared CROSS JOIN correction_settings() s
+  WHERE (roll_delta_deg > s.roll_step_threshold_deg
+         AND yaw_delta_deg > s.yaw_step_threshold_deg)
+     OR tilt_delta_deg > s.tilt_step_threshold_deg
+),
+all_days AS (
+  SELECT DISTINCT device_id, timestamp::DATE AS day FROM gps_logs
+)
+SELECT
+  d.device_id, d.day,
+  CASE WHEN COALESCE(BOOL_OR(d.day > b.prev_day AND d.day < b.new_day), FALSE) THEN NULL
+       ELSE 1 + COUNT(*) FILTER (b.new_day <= d.day) END AS orientation_epoch,
+  COALESCE(BOOL_OR(d.day = b.new_day), FALSE)            AS mount_change_detected
+FROM all_days d
+LEFT JOIN boundaries b ON b.device_id = d.device_id
+GROUP BY d.device_id, d.day;
+
+
+-- ── 1d-ter. Roll, pitch, and accelerometer scale ────────────────────────────
 -- gravity_scale is the magnitude the stationary vector is normalised BY, and it
 -- is kept rather than discarded. Measured across the fleet: car3 0.952-0.970
 -- (-4%, stable), car2 1.013-1.027, car1 0.991-1.010 and drifting ~1.9% over
@@ -227,87 +409,6 @@ SELECT
 FROM picked;
 
 
--- ── 1d. Yaw ─────────────────────────────────────────────────────────────────
--- The ordering — bias, then roll/pitch, then yaw — is NOT circular, and the
--- reason is load-bearing: yaw rate about the vehicle vertical axis is invariant
--- to the unknown yaw mount offset, because a rotation about Z cannot change a
--- vector's Z component. So once roll/pitch have levelled the frame, the levelled
--- gyro Z *is* the vehicle yaw rate, and the lateral reference is computable
--- before the yaw angle is known. Any implementation that needs yaw to compute
--- the yaw reference has a bug.
---
--- Gravity also resolves the Z-sign ambiguity in the same step, so an inverted
--- mount yields a correctly signed solution rather than a mirrored one.
---
--- Estimator: solve the full 2x2 normal equations for
---     a_lat_ref ~ b_x * x_level + b_y * y_level
--- then psi = atan2(-b_x, b_y). Neither atan2(CORR,..) nor a naive
--- atan2(COVAR,..) is correct — both ignore cov(x,y), and CORR additionally
--- divides out exactly the relative magnitude the angle depends on.
---
--- Record v1 has no gyro, so no yaw is produced for it. That is correct rather
--- than a gap: without a rate signal there is no independent reference to
--- regress against, and a fabricated angle would be worse than none.
-CREATE OR REPLACE MACRO mount_yaw() AS TABLE
-WITH levelled AS (
-  SELECT
-    g.device_id, g.timestamp::DATE AS day, g.speed,
-    -- Level the accelerometer: roll about X, then pitch about Y.
-    ( g.avg_x / t.gravity_scale) * COS(t.pitch_rad)
-      + (( g.avg_y / t.gravity_scale) * SIN(t.roll_rad)
-       + ( g.avg_z / t.gravity_scale) * COS(t.roll_rad)) * SIN(t.pitch_rad)   AS lx,
-    ( g.avg_y / t.gravity_scale) * COS(t.roll_rad)
-      - ( g.avg_z / t.gravity_scale) * SIN(t.roll_rad)                        AS ly,
-    -- Level the gyro identically. No gravity_scale: it is an accelerometer
-    -- error and has no bearing on rate output. Z is the vehicle yaw rate.
-    -(g.gyro_x - COALESCE(b.gyro_bias_x, 0.0)) * SIN(t.pitch_rad)
-      + ((g.gyro_y - COALESCE(b.gyro_bias_y, 0.0)) * SIN(t.roll_rad)
-       + (g.gyro_z - COALESCE(b.gyro_bias_z, 0.0)) * COS(t.roll_rad)) * COS(t.pitch_rad)  AS wz
-  FROM gps_logs g
-  JOIN mount_tilt() t ON t.device_id = g.device_id AND t.day = g.timestamp::DATE
-  LEFT JOIN gyro_bias() b ON b.device_id = g.device_id AND b.day = g.timestamp::DATE
-  WHERE g.gps_valid = 1 AND g.avg_x IS NOT NULL AND g.gyro_x IS NOT NULL
-),
-turning AS (
-  SELECT l.*,
-    -- Vehicle lateral-acceleration reference from GPS speed and yaw rate.
-    -- Shares NO input with the accelerometer path, which is what makes it a
-    -- valid comparator. Bicycle-model approximation: neglects tyre slip angle.
-    l.speed * 0.44704 * RADIANS(l.wz) / 9.80665 AS ref
-  FROM levelled l
-  CROSS JOIN correction_settings() s
-  WHERE l.speed > s.turn_min_speed_mph
-    AND ABS(l.wz) > s.turn_min_yaw_rate_dps
-),
-moments AS (
-  SELECT device_id, day, COUNT(*) AS turn_rows,
-    VAR_POP(lx) AS vxx, VAR_POP(ly) AS vyy, COVAR_POP(lx, ly) AS vxy,
-    COVAR_POP(ref, lx) AS crx, COVAR_POP(ref, ly) AS cry, VAR_POP(ref) AS vrr,
-    SUM(CASE WHEN wz > 0 THEN 1 ELSE 0 END) AS left_rows,
-    SUM(CASE WHEN wz < 0 THEN 1 ELSE 0 END) AS right_rows
-  FROM turning
-  GROUP BY device_id, day
-),
-solved AS (
-  SELECT *,
-    (vxx*vyy - vxy*vxy)                                AS det,
-    (vyy*crx - vxy*cry) / NULLIF(vxx*vyy - vxy*vxy, 0) AS bx,
-    (vxx*cry - vxy*crx) / NULLIF(vxx*vyy - vxy*vxy, 0) AS by_
-  FROM moments
-)
-SELECT
-  device_id, day, turn_rows, left_rows, right_rows,
-  DEGREES(ATAN2(-bx, by_))                          AS yaw_deg,
-  ATAN2(-bx, by_)                                   AS yaw_rad,
-  SQRT(bx*bx + by_*by_)                             AS regression_gain,
-  (bx*crx + by_*cry) / NULLIF(vrr, 0)               AS regression_r2,
-  -- Left/right balance: a day of only left turns cannot separate a genuine
-  -- mount yaw from a systematic cornering asymmetry.
-  LEAST(left_rows, right_rows) / NULLIF(GREATEST(left_rows, right_rows), 0)
-                                                    AS turn_balance
-FROM solved;
-
-
 -- ── 1e. Calibration, confidence, and the fallback hierarchy ─────────────────
 -- EVERY device-day present in gps_logs gets exactly one row here, including one
 -- with no usable stationary data at all. Starting this macro FROM mount_tilt()
@@ -320,7 +421,16 @@ FROM solved;
 -- ~1 because both sides of the regression are accelerations in G. A segment that
 -- "corrects well" at a gain of 1.4 is misspecified, not merely uncertain.
 CREATE OR REPLACE MACRO orientation_calibration() AS TABLE
-WITH all_days AS (
+WITH tilt AS MATERIALIZED (SELECT * FROM mount_tilt()),
+-- Built in a CTE, not inline in the mount_yaw() argument. mount_tilt() reaches
+-- mount_yaw() through orientation_epochs(), and DuckDB 2.x rejects a macro
+-- nested inside its own argument as infinite recursion.
+tilt_list AS MATERIALIZED (
+  SELECT LIST({'device_id': device_id, 'day': day, 'gravity_scale': gravity_scale,
+               'roll_rad': roll_rad, 'pitch_rad': pitch_rad}) AS tilts
+  FROM tilt
+),
+all_days AS (
   SELECT DISTINCT device_id, timestamp::DATE AS day FROM gps_logs
 ),
 base AS (
@@ -329,25 +439,18 @@ base AS (
     t.roll_rad, t.pitch_rad, t.roll_deg, t.pitch_deg,
     t.gravity_scale, t.stop_rows, t.tilt_source,
     b.gyro_bias_x, b.gyro_bias_y, b.gyro_bias_z, b.gyro_bias_source,
-    y.yaw_rad, y.yaw_deg, y.turn_rows, y.regression_gain, y.regression_r2, y.turn_balance
+    y.yaw_rad, y.yaw_deg, y.turn_rows, y.regression_gain, y.regression_r2, y.turn_balance,
+    COALESCE(y.yaw_accepted, FALSE) AS yaw_accepted
   FROM all_days a
-  LEFT JOIN mount_tilt() t ON t.device_id = a.device_id AND t.day = a.day
+  LEFT JOIN tilt t ON t.device_id = a.device_id AND t.day = a.day
   LEFT JOIN gyro_bias()  b ON b.device_id = a.device_id AND b.day = a.day
-  LEFT JOIN mount_yaw()  y ON y.device_id = a.device_id AND y.day = a.day
-),
-judged AS (
-  SELECT base.*,
-    (base.yaw_rad IS NOT NULL
-      AND base.turn_rows        >= s.min_turn_rows
-      AND base.regression_gain  BETWEEN s.min_regression_gain AND s.max_regression_gain
-      AND base.regression_r2    >= s.min_regression_r2)                AS yaw_accepted
-  FROM base CROSS JOIN correction_settings() s
+  LEFT JOIN mount_yaw((SELECT tilts FROM tilt_list)) y ON y.device_id = a.device_id AND y.day = a.day
 ),
 -- Device-level pooled yaw, used only where a day's own estimate is rejected.
 -- Bounded to accepted days so a bad day cannot poison the pool.
 pooled AS (
   SELECT device_id, MEDIAN(yaw_rad) AS yaw_rad_pooled, COUNT(*) AS accepted_days
-  FROM judged WHERE yaw_accepted GROUP BY device_id
+  FROM base WHERE yaw_accepted GROUP BY device_id
 )
 SELECT
   j.device_id, j.day,
@@ -399,7 +502,7 @@ SELECT
                                                       AS roll_step_deg,
   ABS(j.yaw_deg  - MEDIAN(j.yaw_deg)  OVER (PARTITION BY j.device_id))
                                                       AS yaw_step_deg
-FROM judged j
+FROM base j
 LEFT JOIN pooled p USING (device_id);
 
 
