@@ -12,6 +12,8 @@
 --      Verify the result in the GUI (schema browser / a SELECT) before
 --      moving on. Do this locally first if you want a dry run
 --      (`wrangler d1 execute sector-prod-db --local --file d1/schema.sql`).
+--      A coding agent may run the delta itself only with the user's direct
+--      permission for that change.
 --   3. Never blindly re-run this whole file against an already-provisioned
 --      database. `CREATE TABLE IF NOT EXISTS` is safe to repeat, but plain
 --      SQLite has no `ADD COLUMN IF NOT EXISTS` — re-running an `ALTER

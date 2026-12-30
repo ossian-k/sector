@@ -214,7 +214,7 @@ Notes:
   applied to the reported G values anyway. The server derives the
   sensor-to-vehicle rotation from many independent stops and turns, where it
   can reject underpowered estimates and attach confidence. See
-  [`IMU_ORIENTATION_CORRECTION_PLAN.md`](../IMU_ORIENTATION_CORRECTION_PLAN.md).
+  [`IMU_ORIENTATION_CORRECTION_PLAN.md`](../archive/IMU_ORIENTATION_CORRECTION_PLAN.md).
 - **v3 axes are the remapped sensor frame**: `config.h`'s compile-time
   permutation and signs are applied, nothing else. A level device at rest reads
   approximately `[0, 0, +1] G`.
