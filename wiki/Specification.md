@@ -1,6 +1,6 @@
 # Sector
 ## Technical Specification
-### Version 4.0 | April 16, 2026
+### Version 4.2 | December 30, 2026
 
 This document describes the code currently in `src/embedded` and `src/worker`.
 
@@ -12,7 +12,7 @@ Sector is an ESP32-C3 vehicle data logger. The device:
 
 - reads GPS at 10 Hz over a dedicated UART
 - samples a BMI160 IMU at 50 Hz over I2C
-- writes encrypted hourly `.logenc` files to SD
+- writes encrypted `.logenc` files to SD, closing one at least every 15 minutes
 - uploads closed log files to Cloudflare R2 using a `challenge -> session -> signed PUT -> commit` flow
 - ingests uploaded files into Cloudflare D1
 - triggers debounced queue-driven D1 -> MotherDuck sync waves for analytics tables
@@ -70,12 +70,12 @@ Current boot order from [`src/embedded/boot.cpp`](../src/embedded/boot.cpp):
 
 1. Start Serial and read the display switch.
 2. Start I2C and probe the OLED.
-3. Load provisioning from NVS (`device_id`, `device_id_alt`, WiFi credentials, AES key).
+3. Load provisioning from NVS (`device_id`, `device_id_alt`, `sync_base_url`, WiFi credentials, AES key).
 4. Select the active driver: switch HIGH → `device_id` (driver 1); switch LOW → `device_id_alt` (driver 2). Falls back to driver 1 if no alt ID is stored.
 5. Derive a per-boot session id and device MAC string.
 6. Load and validate the AES key used for log encryption and sync auth.
 7. Start the power monitor and status LED.
-8. Start SD and create per-device directories.
+8. Start SD, create per-device directories and recover any log left open by an unclean shutdown.
 9. Start the IMU.
 10. Attempt boot-time WiFi sync of closed log files.
 11. Bring up ESP-NOW (`initEspNowSync`), which claims the shared static arena
@@ -91,11 +91,10 @@ The main loop runs every `100 ms` in [`src/embedded/runtime.cpp`](../src/embedde
 
 Per tick it:
 
-- polls the display switch with debounce; on a stable transition, switches the active driver (closes current log, reconfigures storage paths, opens new log, restarts background sync with the new ID)
+- polls the display switch with debounce; on a stable transition, switches the active driver (closes current log, reconfigures storage paths, opens new log)
 - aborts immediately on power loss
-- advances background sync if enabled
 - reads GPS bytes and consumes fresh UBX solutions
-- rotates log files on hour/day boundaries
+- rotates log files (see [4.4](#44-log-rotation))
 - reads IMU samples and computes one summary window
 - updates in-memory trip metrics
 - writes one packed encrypted record when GPS is fresh or IMU data is available
@@ -152,8 +151,7 @@ Current modes from [`src/embedded/power.cpp`](../src/embedded/power.cpp):
 
 The firmware stores logs under per-device directories:
 
-- `/<device-id>/log/YYYY-MM-DD-HH-bNNNNNNNN.logenc`
-- `/<device-id>/upload_manifest.jsonl`
+- `/<device-id>/log/YYYY-MM-DD-HH-bNNNNNNNN-v3.logenc`, where `bNNNNNNNN` is the boot counter
 
 Legacy fallback reads from `/logs`, but new writes use the per-device path shape above.
 
@@ -165,7 +163,7 @@ Current device-side format from [`src/embedded/storage.cpp`](../src/embedded/sto
 - encrypted packed binary records
 - optional trailing 32-byte HMAC-SHA256
 
-Encryption is AES-CTR with the per-device AES key from NVS. The HMAC covers `IV + ciphertext`. Files missing the final HMAC are still tolerated by the Worker so partially written files can be salvaged after power loss.
+Encryption is AES-128-CTR with the per-device AES key from NVS. The HMAC covers `IV + ciphertext`. Files missing the final HMAC are still tolerated by the Worker so partially written files can be salvaged after power loss.
 
 ### 4.3 Packed record schema
 
@@ -234,9 +232,9 @@ Notes:
 
 ### 4.4 Log rotation
 
-- Files rotate on hour changes when a fresh GPS timestamp crosses into a new hour.
+- A file closes when a fresh GPS timestamp crosses into a new hour, when it reaches 512 KiB of records, or after 15 minutes, whichever comes first.
 - A day rollover resets daily metrics state.
-- The active current-hour file is excluded from background sync and should not be treated as uploadable until closed.
+- The active file must not be treated as uploadable until it has been closed.
 
 ---
 
@@ -271,13 +269,23 @@ ESP-NOW buffers from sharing memory. See [`HEAP_BUDGET_PLAN.md`](../archive/HEAP
 
 Current Worker routes from [`src/worker/index.js`](../src/worker/index.js):
 
-| Method | Path | Purpose |
-|---|---|---|
-| `POST` | `/sync/challenge` | issue one-time auth challenge |
-| `POST` | `/sync/session` | authenticate device and mint presigned upload assignments |
-| `POST` | `/sync/commit` | verify uploaded objects and queue ingest |
-| `POST` | `/query` | read-only SQL against MotherDuck |
-| `OPTIONS` | `/query` | CORS preflight |
+| Method | Path | Purpose | Body | Auth |
+|---|---|---|---|---|
+| `POST` | `/sync/challenge` | issue one-time auth challenge | `{device_id}` | none |
+| `POST` | `/sync/session` | authenticate device and mint presigned upload assignments | manifest of closed `.logenc` files | HMAC derived from the device AES key |
+| `PUT` | presigned R2 URL | upload one file, direct to R2 | raw file bytes | query-string signature |
+| `POST` | `/sync/commit` | verify uploaded objects and queue ingest | uploaded files + `commit_token` | commit token tied to the session |
+| `POST` | `/query` | read-only SQL against MotherDuck | SQL string (`text/plain`) | `X-Query-Password` |
+| `OPTIONS` | `/query` | CORS preflight | none | none |
+
+Presigned upload URLs expire 15 minutes after they're issued. `/sync/commit`
+checks that each uploaded object exists and has the expected size before it
+queues ingest.
+
+R2 object keys nest the device path under the file's content-identity hash
+(`<device_id>/closed-v3/<file_id>/...`), so a car-direct upload and a gateway
+upload of the same bytes land at different keys rather than overwriting each
+other.
 
 An hourly cron trigger (`scheduled()` in `index.js`) additionally runs
 `runReconciliation` ([`src/worker/reconcile.js`](../src/worker/reconcile.js)),
@@ -326,7 +334,9 @@ Current behavior from [`src/worker/sync.js`](../src/worker/sync.js):
 - a debounced queue wakeup is scheduled after 60 seconds
 - a single running wave claims pending scopes
 - the wave syncs `devices` and `gps_logs` from D1 to MotherDuck
-- the wave rebuilds:
+- the wave rebuilds, in this order:
+  - `orientation_calibration`
+  - `gps_logs_corrected`
   - `trip_metrics`
   - `corners_detected`
   - `corners_matched`
@@ -342,19 +352,19 @@ Firmware provisioning currently requires:
 
 - `device_id` — driver 1 identifier
 - `device_id_alt` — driver 2 identifier (optional)
-- one or more WiFi credential pairs in NVS
+- `sync_base_url` — the Worker's base URL; without it the car logs but doesn't upload
+- one or more WiFi credential pairs (`wifi_ssid_<n>`, `wifi_pass_<n>`)
 - `aes_key` as a 32-character hex string
 
-If `device_id` or WiFi credentials are missing, the firmware falls back to serial provisioning via [`src/embedded/wifi_config.cpp`](../src/embedded/wifi_config.cpp). During this flow the user is also prompted for an optional `device_id_alt`; pressing Enter skips it.
+All of these are flashed as an NVS partition built by [`provisioning/generate_nvs.py`](../provisioning/generate_nvs.py); there is no serial prompt. See [Flashing a car](../README.md#flashing-a-car).
 
-If the device is already provisioned but has no `device_id_alt`, a lighter serial prompt fires once at the next boot to collect only the alt ID.
+At boot the firmware scans once and joins the strongest visible network it has credentials for.
 
 ---
 
 ## 7. Known current caveats
 
 - The wiki should assume per-device `/device-id/log` storage, not `/logs` as the primary path.
-- The active open log file is intentionally skipped by background sync.
 - SD absence and IMU absence are warning paths; the firmware can continue in degraded mode.
 - If GPS never becomes valid, logging can still continue with IMU-only records and fallback timestamps.
 - The Worker accepts files without a trailing HMAC to salvage power-loss-truncated uploads.
@@ -365,5 +375,6 @@ If the device is already provisioned but has no `device_id_alt`, a lighter seria
 
 | Version | Date | Notes |
 |---|---|---|
+| 4.2 | December 30, 2026 | Corrected log rotation, file naming and provisioning. Added endpoint bodies and auth, moved from the README. |
 | 4.1 | June 8, 2026 | Added dual-driver support: `device_id_alt` NVS key, boot-time and live driver selection via GPIO 10, alt-ID serial provisioning. |
 | 4.0 | April 16, 2026 | Rewritten to match the current embedded firmware, storage format, pin map, and Cloudflare/MotherDuck pipeline. |
