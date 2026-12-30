@@ -203,6 +203,139 @@ def test_epochs():
     return f"{len(rows)} device-days over {len(EPOCHS)} cars"
 
 
+def rows_by_day(con, *columns):
+    """orientation_calibration as {(device_id, day of May): {column: value}}."""
+    cursor = con.execute(f"SELECT device_id, day, {', '.join(columns)} FROM orientation_calibration")
+    return {(device_id, day.day): dict(zip(columns, values))
+            for device_id, day, *values in cursor.fetchall()}
+
+
+def near(got, want):
+    """Equality, with angles and scales allowed 0.01."""
+    if isinstance(want, (int, float)) and not isinstance(want, bool):
+        return got is not None and abs(got - want) <= 0.01
+    return got == want
+
+
+def check_cells(con, expected):
+    """Assert {(device_id, day): {column: value}} against orientation_calibration."""
+    columns = sorted({column for cells in expected.values() for column in cells})
+    actual = rows_by_day(con, *columns)
+    differences = []
+    for (device_id, day), cells in expected.items():
+        for column, want in cells.items():
+            got = actual[device_id, day][column]
+            if not near(got, want):
+                differences.append(f"{device_id} {day} {column}: got {got!r}, expected {want!r}")
+    assert not differences, "; ".join(differences)
+
+
+OUTCOME = ("roll_deg", "yaw_deg_applied", "tilt_source", "correction_status", "correction_source")
+AMBIGUOUS = (None, 0, "none", "uncorrected", "identity_mount_change_ambiguous")
+
+
+def outcomes(rows):
+    return {key: dict(zip(OUTCOME, values)) for key, values in rows.items()}
+
+
+def test_one_change():
+    check_cells(fleet(), outcomes({
+        ("one-change", 2): AMBIGUOUS,
+        ("one-change", 4): (10, 30, "device_pooled", "fallback_device_pooled", "device_pooled_median"),
+        ("one-change", 5): (10, 30, "device_day", "fallback_device_pooled", "device_pooled_median"),
+    }))
+    return "days after the change borrow only from their own epoch"
+
+
+def test_gap():
+    expected = outcomes({
+        ("gap", 2): AMBIGUOUS,
+        ("gap", 3): (10, 0, "device_day", "yaw_unavailable", "level_only_no_yaw"),
+        ("gap", 4): AMBIGUOUS,
+        ("gap", 5): (None, 0, "none", "uncorrected", "identity_no_stationary_data"),
+    })
+    expected["gap", 2].update(stop_rows=50, gravity_scale=1.0)
+    for day in (2, 3, 4, 5):
+        expected["gap", day].update(roll_step_deg=None, yaw_step_deg=None)
+    check_cells(fleet(), expected)
+    return "nothing is pooled into the gap"
+
+
+def test_every_day():
+    expected = outcomes({
+        ("every-day", day): (angle, 3 * angle, "device_day", "ok", "device_day_regression")
+        for day, angle in ((1, 0), (2, 10), (3, -10))
+    })
+    for cells in expected.values():
+        cells.update(roll_step_deg=0, yaw_step_deg=0)
+    check_cells(fleet(), expected)
+    return "each day is its own epoch"
+
+
+def test_there_and_back():
+    check_cells(fleet(), outcomes({
+        ("there-and-back", 4): (-1.5, -3, "device_pooled", "fallback_device_pooled", "device_pooled_median"),
+    }))
+    return "a returned mount is not rejoined to its first epoch"
+
+
+def test_inverted():
+    check_cells(fleet(), outcomes({
+        ("inverted", day): (roll, yaw, "device_day", "ok", "device_day_regression")
+        for day, roll, yaw in ((1, 179.5, 5), (2, -179.5, 175), (3, 179.5, -179))
+    }))
+    return "angles either side of 180 deg keep their own values"
+
+
+def test_no_anchor():
+    check_cells(fleet(), outcomes({
+        ("no-anchor", 2): (5, 0, "device_pooled", "yaw_unavailable", "level_only_no_yaw"),
+    }))
+    return "a car with no anchor still pools its tilt"
+
+
+def test_pitch_only():
+    check_cells(fleet(), {("pitch-only", 3): {
+        "pitch_deg": 10, "roll_deg": 0, "yaw_deg_applied": 0,
+        "tilt_source": "device_pooled", "orientation_epoch": 2}})
+    return "a pitch-only move bounds the tilt pool"
+
+
+def test_no_powered_day_anywhere():
+    # The list of tilts that anchors are solved with is NULL here.
+    con = build({"sparse": [(1, 5, 0, 5, 50, 0), (2, 5, 0, 5, 60, T)]})
+    common = {"orientation_epoch": 1, "tilt_source": "device_pooled", "roll_deg": 5, "yaw_deg_applied": 5}
+    check_cells(con, {
+        ("sparse", 1): {**common, "correction_status": "fallback_device_pooled"},
+        ("sparse", 2): {**common, "correction_status": "ok"},
+    })
+    count = con.execute("SELECT COUNT(*) FROM orientation_calibration").fetchone()[0]
+    assert count == 2, f"{count} rows, expected 2"
+    return "builds and pools as one epoch"
+
+
+def test_diagnostics():
+    query = ("SELECT device_id, day, orientation_epoch, mount_change_detected"
+             " FROM {} ORDER BY device_id, day")
+    table = fleet().execute(query.format("orientation_calibration")).fetchall()
+    diagnostics = fleet().execute(query.format("orientation_diagnostics()")).fetchall()
+    assert diagnostics == table, f"{len(diagnostics)} rows differ from the table's {len(table)}"
+    return f"{len(diagnostics)} rows match the table"
+
+
+def test_columns():
+    added = ["orientation_epoch", "mount_change_detected"]
+
+    def columns(table):
+        return [column[0] for column in fleet().execute(f"SELECT * FROM {table} LIMIT 0").description]
+
+    got = columns("orientation_calibration")
+    assert got == list(EXISTING_COLUMNS) + added, f"calibration columns: {got}"
+    leaked = set(added) & set(columns("gps_logs_corrected"))
+    assert not leaked, f"gps_logs_corrected gained {sorted(leaked)}"
+    return f"{len(got)} columns"
+
+
 def main():
     global macros_path
     parser = argparse.ArgumentParser(description="Synthetic check for the orientation macros.")

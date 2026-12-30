@@ -26,9 +26,10 @@
 --   1d. mount_tilt_day             <- stationary_episodes
 --   1e. mount_yaw(tilts)           <- gps_logs, gyro_bias
 --   1e-bis. orientation_epochs     <- gps_logs, mount_tilt_day, mount_yaw
---   1e-ter. mount_tilt             <- mount_tilt_day
---   1f. orientation_calibration    <- gps_logs, gyro_bias, mount_tilt_day,
---                                     mount_yaw, orientation_epochs, mount_tilt
+--   1e-ter. mount_tilt             <- stationary_episodes, mount_tilt_day,
+--                                     orientation_epochs
+--   1f. orientation_calibration    <- gyro_bias, mount_yaw, orientation_epochs,
+--                                     mount_tilt
 --                                     MATERIALISED as a table here
 --   1g. orientation_diagnostics    <- orientation_calibration (table)
 --   1h. gps_logs_corrected         <- gps_logs, orientation_calibration (table)
@@ -374,30 +375,33 @@ GROUP BY d.device_id, d.day;
 -- rotation-invariant, so it CANNOT move when a mount rotates. A change in
 -- direction at constant magnitude is geometry; a change in magnitude is the
 -- sensor. A piecewise-static model has no term for the latter.
+--
+-- A day with too few rows of its own borrows from its orientation epoch only,
+-- never across a mount change. With a NULL epoch there is nothing to borrow
+-- from: angles and scale are NULL and tilt_source is 'none'.
 CREATE OR REPLACE MACRO mount_tilt() AS TABLE
-WITH day_level AS (
-  SELECT device_id, day,
-    MEDIAN(avg_x) AS gx, MEDIAN(avg_y) AS gy, MEDIAN(avg_z) AS gz,
-    COUNT(*) AS stop_rows,
-    STDDEV(avg_y) AS spread_y, STDDEV(avg_x) AS spread_x
-  FROM stationary_episodes()
-  GROUP BY device_id, day
-),
-device_level AS (
-  SELECT device_id,
-    MEDIAN(avg_x) AS gx, MEDIAN(avg_y) AS gy, MEDIAN(avg_z) AS gz, COUNT(*) AS stop_rows
-  FROM stationary_episodes()
-  GROUP BY device_id
+WITH epochs AS MATERIALIZED (SELECT * FROM orientation_epochs()),
+epoch_level AS (
+  SELECT e.device_id, e.orientation_epoch,
+    MEDIAN(se.avg_x) AS gx, MEDIAN(se.avg_y) AS gy, MEDIAN(se.avg_z) AS gz
+  FROM stationary_episodes() se
+  JOIN epochs e ON e.device_id = se.device_id AND e.day = se.day
+  WHERE e.orientation_epoch IS NOT NULL
+  GROUP BY e.device_id, e.orientation_epoch
 ),
 picked AS (
   SELECT d.device_id, d.day, d.stop_rows, d.spread_x, d.spread_y,
-    CASE WHEN d.stop_rows >= s.min_stationary_rows THEN d.gx ELSE v.gx END AS gx,
-    CASE WHEN d.stop_rows >= s.min_stationary_rows THEN d.gy ELSE v.gy END AS gy,
-    CASE WHEN d.stop_rows >= s.min_stationary_rows THEN d.gz ELSE v.gz END AS gz,
-    CASE WHEN d.stop_rows >= s.min_stationary_rows THEN 'device_day' ELSE 'device_pooled' END AS tilt_source
-  FROM day_level d
-  JOIN device_level v USING (device_id)
-  CROSS JOIN correction_settings() s
+    CASE WHEN d.powered THEN d.gx ELSE v.gx END AS gx,
+    CASE WHEN d.powered THEN d.gy ELSE v.gy END AS gy,
+    CASE WHEN d.powered THEN d.gz ELSE v.gz END AS gz,
+    CASE WHEN d.powered                 THEN 'device_day'
+         WHEN v.device_id IS NOT NULL   THEN 'device_pooled'
+         ELSE                                'none' END AS tilt_source
+  FROM mount_tilt_day() d
+  JOIN epochs e ON e.device_id = d.device_id AND e.day = d.day
+  -- LEFT: a powered day with a NULL epoch has no pool but keeps its own tilt.
+  LEFT JOIN epoch_level v
+    ON v.device_id = e.device_id AND v.orientation_epoch = e.orientation_epoch
 )
 SELECT
   device_id, day, stop_rows, spread_x, spread_y, tilt_source,
@@ -430,27 +434,25 @@ tilt_list AS MATERIALIZED (
                'roll_rad': roll_rad, 'pitch_rad': pitch_rad}) AS tilts
   FROM tilt
 ),
-all_days AS (
-  SELECT DISTINCT device_id, timestamp::DATE AS day FROM gps_logs
-),
 base AS (
   SELECT
-    a.device_id, a.day,
+    a.device_id, a.day, a.orientation_epoch, a.mount_change_detected,
     t.roll_rad, t.pitch_rad, t.roll_deg, t.pitch_deg,
     t.gravity_scale, t.stop_rows, t.tilt_source,
     b.gyro_bias_x, b.gyro_bias_y, b.gyro_bias_z, b.gyro_bias_source,
     y.yaw_rad, y.yaw_deg, y.turn_rows, y.regression_gain, y.regression_r2, y.turn_balance,
     COALESCE(y.yaw_accepted, FALSE) AS yaw_accepted
-  FROM all_days a
+  FROM orientation_epochs() a    -- one row for every device-day in gps_logs
   LEFT JOIN tilt t ON t.device_id = a.device_id AND t.day = a.day
   LEFT JOIN gyro_bias()  b ON b.device_id = a.device_id AND b.day = a.day
   LEFT JOIN mount_yaw((SELECT tilts FROM tilt_list)) y ON y.device_id = a.device_id AND y.day = a.day
 ),
--- Device-level pooled yaw, used only where a day's own estimate is rejected.
--- Bounded to accepted days so a bad day cannot poison the pool.
+-- Pooled yaw per orientation epoch, used only where a day's own estimate is
+-- rejected. Bounded to accepted days so a bad day cannot poison the pool.
 pooled AS (
-  SELECT device_id, MEDIAN(yaw_rad) AS yaw_rad_pooled, COUNT(*) AS accepted_days
-  FROM base WHERE yaw_accepted GROUP BY device_id
+  SELECT device_id, orientation_epoch, MEDIAN(yaw_rad) AS yaw_rad_pooled, COUNT(*) AS accepted_days
+  FROM base WHERE yaw_accepted AND orientation_epoch IS NOT NULL
+  GROUP BY device_id, orientation_epoch
 )
 SELECT
   j.device_id, j.day,
@@ -489,21 +491,28 @@ SELECT
     ELSE                                     'yaw_unavailable'
   END                                                 AS correction_status,
   CASE
+    -- Stationary rows exist, but the day sits in the gap around a mount change.
+    WHEN j.roll_rad IS NULL AND j.orientation_epoch IS NULL AND j.stop_rows > 0
+                                        THEN 'identity_mount_change_ambiguous'
     WHEN j.roll_rad IS NULL             THEN 'identity_no_stationary_data'
     WHEN j.yaw_accepted                 THEN 'device_day_regression'
     WHEN p.yaw_rad_pooled IS NOT NULL   THEN 'device_pooled_median'
     ELSE                                     'level_only_no_yaw'
   END                                                 AS correction_source,
-  -- Diagnostic only, not a gate. Distance of this day's tilt from the device's
-  -- own median across days. Above roll_step_threshold_deg it is a mount-change
-  -- CANDIDATE, to be corroborated before it is believed — a stable-but-biased
-  -- estimator must not be its own ground truth.
-  ABS(j.roll_deg - MEDIAN(j.roll_deg) OVER (PARTITION BY j.device_id))
-                                                      AS roll_step_deg,
-  ABS(j.yaw_deg  - MEDIAN(j.yaw_deg)  OVER (PARTITION BY j.device_id))
-                                                      AS yaw_step_deg
+  -- Diagnostic only, not a gate. Distance of this day's tilt from the median
+  -- across the days of its orientation epoch. Above roll_step_threshold_deg it
+  -- is a mount-change CANDIDATE, to be corroborated before it is believed — a
+  -- stable-but-biased estimator must not be its own ground truth.
+  CASE WHEN j.orientation_epoch IS NOT NULL THEN
+    ABS(j.roll_deg - MEDIAN(j.roll_deg) OVER (PARTITION BY j.device_id, j.orientation_epoch))
+  END                                                 AS roll_step_deg,
+  CASE WHEN j.orientation_epoch IS NOT NULL THEN
+    ABS(j.yaw_deg  - MEDIAN(j.yaw_deg)  OVER (PARTITION BY j.device_id, j.orientation_epoch))
+  END                                                 AS yaw_step_deg,
+  j.orientation_epoch, j.mount_change_detected
 FROM base j
-LEFT JOIN pooled p USING (device_id);
+LEFT JOIN pooled p
+  ON p.device_id = j.device_id AND p.orientation_epoch = j.orientation_epoch;
 
 
 -- Materialised deliberately. It is one row per device-day (tens of rows), but
@@ -528,7 +537,8 @@ SELECT
   stop_rows, turn_rows,
   gyro_bias_x, gyro_bias_y, gyro_bias_z, gyro_bias_source, tilt_source,
   roll_step_deg, yaw_step_deg,
-  correction_status, correction_source
+  correction_status, correction_source,
+  orientation_epoch, mount_change_detected
 FROM orientation_calibration;
 
 
